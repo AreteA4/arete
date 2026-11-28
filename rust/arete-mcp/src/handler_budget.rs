@@ -5,18 +5,18 @@
 //! `notifications/cancelled` only cancels the request's token, which the
 //! handlers here do not watch, so the handler runs on to its end, and its
 //! reply is then dropped unsent. The stdio transport forgets a cancelled
-//! request at once, as no reply will answer it, so its place under the
-//! transport's cap on requests awaiting a reply is free again while its
-//! handler still runs. Nothing is written for such a handler either, so a
-//! stdout the client does not read holds nothing back. A client that sent
+//! request at once, as no reply will answer it, so its place among the
+//! requests the transport has in flight is free again while its handler
+//! still runs. Nothing is written for such a handler either, so a stdout
+//! the client does not read holds nothing back. A client that sent
 //! requests to a slow tool and cancelled each one could so start handlers
 //! without end, each with a task and the memory its call holds.
 //!
 //! A [`Budget`] holds [`MAX_RUNNING_HANDLERS`] places. The stdio transport
 //! takes one as it admits a request ([`StdioTransport::with_budget`]) and
 //! answers a request it finds none for with a `Server busy` error (code
-//! -32000) itself, written before any further input is read, as it answers
-//! one over its own cap: refusals so never pile up behind a stalled stdout.
+//! -32000) itself, written before any further input is decoded: refusals
+//! so never pile up behind a stalled stdout.
 //! The place, an [`Admission`], rides on the request to its handler, and is
 //! given back only once the handler has finished, whether or not the
 //! request was cancelled, and the transport is done with the request: its
@@ -62,8 +62,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Cap on requests whose handler is running or whose reply is not yet
 /// written, cancelled requests' included until their handler finishes and
-/// their reply is dropped. The same as the stdio transport's cap on
-/// requests awaiting a reply, which counts only requests not cancelled.
+/// their reply is dropped. Far above the stdio transport's cap on requests
+/// in flight, which counts only requests not cancelled: what fills this
+/// one is cancelled requests whose handler runs on.
 pub const MAX_RUNNING_HANDLERS: usize = 1024;
 
 /// The code of the error answering a request over the cap: the one the
@@ -271,10 +272,13 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::*;
+    use crate::stdio_framing::{MAX_MESSAGE_BYTES, MAX_REQUESTS_IN_FLIGHT, REPLY_TOO_LONG};
 
     /// A server whose `slow` tool runs until `release` turns true, counted
     /// in `running` while it does, and whose other tools answer at once,
-    /// but for those of [`Tools`].
+    /// but for those of [`Tools`]. `slow_big`, `slow_near` and `slow_over`
+    /// run as `slow` does, then answer with 64 KiB of text, with text just
+    /// within the limit on a message, and with text over it.
     struct Slow {
         running: Arc<AtomicUsize>,
         release: watch::Receiver<bool>,
@@ -286,12 +290,13 @@ mod tests {
     /// the most tasks alive as one starts; `panic`, which panics; and
     /// `big`, which answers with a MiB of text. `cancelled` counts the
     /// `slow` and `hold` calls that found their token cancelled as they
-    /// finished.
+    /// finished, and `started` every such call that started.
     struct Tools {
         held: Arc<AtomicUsize>,
         hold: watch::Receiver<bool>,
         peak_tasks: Arc<AtomicUsize>,
         cancelled: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
     }
 
     impl Default for Tools {
@@ -301,6 +306,7 @@ mod tests {
                 hold: watch::channel(true).1,
                 peak_tasks: Arc::default(),
                 cancelled: Arc::default(),
+                started: Arc::default(),
             }
         }
     }
@@ -348,29 +354,33 @@ mod tests {
             context: RequestContext<RoleServer>,
         ) -> Result<CallToolResponse, ErrorData> {
             let tools = &self.tools;
-            let gate = match &*request.name {
-                "slow" => Some((&self.running, &self.release)),
+            let slow = Some((&self.running, &self.release));
+            let (gate, text) = match &*request.name {
+                "slow" => (slow, 0),
+                "slow_big" => (slow, 64 * 1024),
+                "slow_near" => (slow, MAX_MESSAGE_BYTES - 1024),
+                "slow_over" => (slow, MAX_MESSAGE_BYTES),
                 "hold" => {
                     tools.peak_tasks.fetch_max(alive_tasks(), Ordering::SeqCst);
-                    Some((&tools.held, &tools.hold))
+                    (Some((&tools.held, &tools.hold)), 0)
                 }
                 "panic" => panic!("a tool that panics"),
-                "big" => {
-                    let text = ContentBlock::text("x".repeat(1 << 20));
-                    return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                        text,
-                    ])));
-                }
-                _ => None,
+                "big" => (None, 1 << 20),
+                _ => (None, 0),
             };
             if let Some((count, gate)) = gate {
+                tools.started.fetch_add(1, Ordering::SeqCst);
                 let _running = Running::new(count);
                 let _ = gate.clone().wait_for(|open| *open).await;
                 if context.ct.is_cancelled() {
                     tools.cancelled.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            Ok(CallToolResponse::Complete(CallToolResult::success(vec![])))
+            let content = match text {
+                0 => vec![],
+                bytes => vec![ContentBlock::text("x".repeat(bytes))],
+            };
+            Ok(CallToolResponse::Complete(CallToolResult::success(content)))
         }
     }
 
@@ -535,20 +545,23 @@ mod tests {
         );
 
         // Once the slow calls finish and their replies are dropped, every
-        // place is free again, and those replies are never written: a second
-        // batch of slow calls, none cancelled, is all admitted at once, and
-        // each is answered with its result once released.
+        // place is free again, and those replies are never written. Of a
+        // second batch of slow calls, none cancelled, as many are passed on
+        // as the transport has places in flight, the rest as their replies
+        // are written, and each is answered with its result once released.
         release.send(true).unwrap();
         until_running(&running, |running| running == 0).await;
         until_free(&budget).await;
         release.send(false).unwrap();
-        let batch = flood + 2..flood + 2 + MAX_RUNNING_HANDLERS;
+        let batch = flood + 2..flood + 2 + 3 * MAX_REQUESTS_IN_FLIGHT;
         let second: String = batch.clone().map(|id| call(id, "slow")).collect();
         client_write.write_all(second.as_bytes()).await.unwrap();
-        until_running(&running, |running| running == MAX_RUNNING_HANDLERS).await;
+        until_running(&running, |running| running >= MAX_REQUESTS_IN_FLIGHT).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(running.load(Ordering::SeqCst), MAX_REQUESTS_IN_FLIGHT);
         release.send(true).unwrap();
         let mut answered = std::collections::BTreeSet::new();
-        while answered.len() < MAX_RUNNING_HANDLERS {
+        while answered.len() < batch.len() {
             let reply = next(&mut replies).await;
             let id = reply["id"].as_u64().map(|id| id as usize);
             match id.filter(|id| batch.contains(id)) {
@@ -566,6 +579,80 @@ mod tests {
         while let Some(reply) = replies.recv().await {
             assert_flood_refusal(&reply, flood);
         }
+    }
+
+    #[tokio::test]
+    async fn results_that_finish_together_behind_a_stalled_stdout_are_those_of_the_places_in_flight(
+    ) {
+        let budget = Budget::new();
+        let running = Arc::new(AtomicUsize::new(0));
+        let (release, released) = watch::channel(false);
+        let server = Slow::new(&running, released);
+        let started = Arc::clone(&server.tools.started);
+        // A small pipe, so a client that does not read stalls stdout soon.
+        let (client, server_end) = tokio::io::duplex(4 * 1024);
+        let (read, write) = tokio::io::split(server_end);
+        let served = tokio::spawn(crate::serve_under(server, read, write, budget.clone()));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        client_write
+            .write_all(initialize().as_bytes())
+            .await
+            .unwrap();
+        let initialized: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(initialized["id"], json!(0), "{initialized}");
+
+        // Four times the places in flight, to tools that wait and then
+        // answer with 64 KiB each; one of the first answers with text just
+        // within the limit on a message, and one with text over it.
+        let calls = 4 * MAX_REQUESTS_IN_FLIGHT;
+        let tool = |id| match id {
+            2 => "slow_near",
+            3 => "slow_over",
+            _ => "slow_big",
+        };
+        let input: String = (1..=calls).map(|id| call(id, tool(id))).collect();
+        let writer = tokio::spawn(async move {
+            client_write.write_all(input.as_bytes()).await.unwrap();
+            client_write
+        });
+        until_running(&running, |running| running >= MAX_REQUESTS_IN_FLIGHT).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(running.load(Ordering::SeqCst), MAX_REQUESTS_IN_FLIGHT);
+
+        // They all finish at once, into a stdout that takes none of it: the
+        // results wait, and no request is passed on in their place.
+        release.send(true).unwrap();
+        until_running(&running, |running| running == 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(started.load(Ordering::SeqCst), MAX_REQUESTS_IN_FLIGHT);
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - MAX_REQUESTS_IN_FLIGHT);
+
+        // Read, every call is answered once: whole, or for the one whose
+        // answer is over the limit, with an error in its place.
+        let mut answered = std::collections::BTreeMap::new();
+        while answered.len() < calls {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            let id = reply["id"].as_u64().unwrap() as usize;
+            let text = reply["result"]["content"][0]["text"].as_str().map(str::len);
+            match id {
+                2 => assert_eq!(text, Some(MAX_MESSAGE_BYTES - 1024)),
+                3 => {
+                    assert_eq!(reply["error"]["code"], json!(-32603));
+                    assert_eq!(reply["error"]["data"], json!(REPLY_TOO_LONG));
+                }
+                _ => assert_eq!(text, Some(64 * 1024), "reply {id}"),
+            }
+            assert!(answered.insert(id, ()).is_none(), "reply {id} twice");
+        }
+        assert_eq!(started.load(Ordering::SeqCst), calls);
+        until_free(&budget).await;
+        let mut client_write = writer.await.unwrap();
+        client_write.shutdown().await.unwrap();
+        served.await.unwrap().unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
     }
 
     fn initialize() -> String {
