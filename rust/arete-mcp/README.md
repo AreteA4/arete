@@ -207,12 +207,15 @@ No tool call waits on the network forever. Two bounds apply:
   sandbox, and a dev environment request that renews its token and waits
   for the environment to wake can together outlast it, and are then cut
   off by it.
-  A tool that changes something (the `dev_*` tools that change an
-  environment, `protocol_prepare`, `squads_attach`, `rename_agent`,
-  `create_claim_link`) can still be cut off at its bound, with its change
-  in flight: its timeout reads `<tool> did not finish within <bound>; its
-  change may have been made, so check the state before running it again`
-  and carries `"retryable": false`.
+  Of the tools that change something, the bound can cut off the `dev_*`
+  tools that change an environment, with the change in flight: that
+  timeout reads `<tool> did not finish within <bound>; its change may have
+  been made, so check the state before running it again` and carries
+  `"retryable": false`. `protocol_prepare`, `squads_attach`, `rename_agent`
+  and `create_claim_link` are answered before their bound, by their own
+  request timeouts: the two account writes with the `request-timeout`
+  error above (`"retryable": false`), `protocol_prepare` and
+  `squads_attach` with the error of the request that stalled.
 - **Tools that sign or send.** `sandbox_invoke`, `protocol_submit`,
   `protocol_execute` and `dev_step` have no tool bound, so an action in
   flight is never cut off with a retryable error; each of their requests

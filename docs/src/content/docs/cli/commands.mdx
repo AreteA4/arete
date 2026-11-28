@@ -518,11 +518,13 @@ after its
 submit with the execution id and "do not resubmit", but a submit request it
 loses in transit only as `Submit of '<step>' failed`, so check the
 environment's state before running
-that step again. Other tools that change something (the `dev_*` tools that
-change an environment, `protocol_prepare`, `squads_attach`, `rename_agent`,
-`create_claim_link`) can still time out with their change in flight; their
-timeout carries `"retryable": false` and says to check the state before running
-them again.
+that step again. Of the other tools that change something, the bound can cut
+off the `dev_*` tools that change an environment, with their change in flight;
+that timeout carries `"retryable": false` and says to check the state before
+running them again. `protocol_prepare`, `squads_attach`, `rename_agent` and
+`create_claim_link` are answered before their bound, by their own request
+timeouts: the two account writes with the `request-timeout` error above, the
+other two with the error of the request that stalled.
 
 ### a4 config validate
 

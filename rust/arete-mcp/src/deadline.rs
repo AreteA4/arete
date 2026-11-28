@@ -48,7 +48,8 @@ pub const SENDING_TOOLS: [&str; 4] = [
 /// dev environment. The tool deadline can abandon one with its change in
 /// flight (a relative `dev_warp`, a `dev_branch`), so its timeout is
 /// answered with `retryable: false` and asks for the state to be checked
-/// before the call is repeated.
+/// before the call is repeated. For the last four the bound sits above
+/// their requests in a row, so those requests' own timeouts answer first.
 pub const CHANGING_TOOLS: [&str; 18] = [
     "dev_wake",
     "dev_sleep",
