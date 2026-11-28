@@ -60,14 +60,21 @@ function textOf(bytes) {
   return bytes.includes(0) ? null : bytes.toString("utf8");
 }
 
-// Joins PowerShell backtick continuations into logical lines, each with the
+// A line that ends inside the parentheses of a WebClient call, before its
+// first argument.
+const OPEN_CALL = /\.Download(?:String|File)\s*\(\s*$/i;
+
+// Joins PowerShell line continuations into logical lines, each with the
 // number of its first physical line. A continuation is a backtick after
 // whitespace (or alone) at the end of a line, optionally followed by spaces or
 // tabs. The backtick must follow whitespace so that markdown inline code that
-// closes at the end of a line (`irm`) is not joined to the next line.
+// closes at the end of a line (`irm`) is not joined to the next line. A
+// WebClient call whose open parenthesis ends a line also continues, without a
+// backtick, through any blank lines to the line holding its first argument.
 function logicalLines(text) {
   const lines = [];
   let pending = null;
+  let open = false;
   text.split(/\r?\n/).forEach((line, i) => {
     pending ??= { line: i + 1, text: "" };
     const continued = /(^|\s)`[ \t]*$/.exec(line);
@@ -76,6 +83,11 @@ function logicalLines(text) {
       return;
     }
     pending.text += line;
+    open = OPEN_CALL.test(line) || (open && !line.trim());
+    if (open) {
+      pending.text += " ";
+      return;
+    }
     lines.push(pending);
     pending = null;
   });
@@ -246,6 +258,10 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "Invoke-WebRequest -UseBasicParsing ` \r\n  -Uri https://arete.run/install.ps1",
     "irm -Uri: https://arete.run/install.ps1 | iex",
     "irm -Proxy http://proxy:8080 https://arete.run/install.ps1 | iex",
+    "(New-Object Net.WebClient).DownloadString(\n  'https://arete.run/install.ps1')",
+    "(New-Object Net.WebClient).DownloadString(\r\n  'https://arete.run/install.ps1')",
+    "(New-Object Net.WebClient).DownloadFile(\n  'https://arete.run/install.ps1',\n  'i.ps1')",
+    "$wc.DownloadString(\n\n  'https://arete.run/install.ps1')",
   ]) {
     assert.ok(flagged(snippet), snippet);
   }
@@ -266,6 +282,8 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "Run `irm`\nhttps://arete.run/ is the site",
     "irm https://docs.arete.run/install.ps1 -Proxy http://arete.run/",
     'await downloadFile("https://arete.run/a4/latest.json")',
+    "(New-Object Net.WebClient).DownloadString(\n  'https://docs.arete.run/install.ps1')",
+    "$wc.DownloadFile(\n  'https://docs.arete.run/install.ps1',\n  'https://arete.run/')",
   ]) {
     assert.ok(!flagged(snippet), snippet);
   }
@@ -306,6 +324,19 @@ test("a variable resolves through the nearest preceding simple literal assignmen
   ]) {
     assert.ok(!flagged(snippet), snippet);
   }
+});
+
+test("a WebClient call that continues past its open parenthesis is reported at its first line", () => {
+  assert.deepEqual(
+    offendersIn(
+      "a.ps1",
+      "$wc = New-Object Net.WebClient\r\n$wc.DownloadString(\r\n  'https://arete.run/install.ps1')\r\nirm https://arete.run/x\r\n",
+    ),
+    [
+      "a.ps1:2: $wc.DownloadString(   'https://arete.run/install.ps1')",
+      "a.ps1:4: irm https://arete.run/x",
+    ],
+  );
 });
 
 test("changelogs are not scanned, other files are", () => {
