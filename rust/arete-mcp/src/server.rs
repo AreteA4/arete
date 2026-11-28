@@ -9062,14 +9062,15 @@ mod deadline_tests {
         // A sandbox route: the grants listing, a token mint and the call,
         // then a fresh mint and the call again after a stale token.
         let sandbox = |call: Duration| vec![SB, SB, call, SB, call];
-        // One dev environment RPC call: a token mint, a 401 that renews
-        // it, and wake waits until the retries run out.
+        // One dev environment RPC call at its longest: a token mint, a
+        // wake wait after each of the first WAKE_RETRIES attempts, then a
+        // 401 that renews the token, and a last attempt.
         let env_rpc = || {
-            let mut chain = vec![ENV, ENV_RPC, ENV];
-            for _ in 1..WAKE_RETRIES {
+            let mut chain = vec![ENV];
+            for _ in 0..WAKE_RETRIES {
                 chain.extend([ENV_RPC, MAX_RETRY_AFTER]);
             }
-            chain.push(ENV_RPC);
+            chain.extend([ENV_RPC, ENV, ENV_RPC]);
             chain
         };
         // A named dev environment is looked up first.
