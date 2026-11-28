@@ -1619,13 +1619,18 @@ impl DevClient {
                 // runtime may have taken the transactions, so one read
                 // settles it before reporting a failed submit.
                 Err(error) => {
-                    let Some(answered) = error.downcast_ref::<crate::protocol_api::SubmitUnknown>()
-                    else {
-                        return Err(error.context(NotSubmitted {
-                            step: step.to_string(),
-                        }));
+                    // Classified as the hosted path does: a request that
+                    // failed in transit, or whose answer could not be read
+                    // to its end, may have been taken too.
+                    let refused = match error.downcast_ref::<crate::protocol_api::SubmitUnknown>() {
+                        Some(answered) => answered.not_submitted,
+                        None if error.downcast_ref::<reqwest::Error>().is_some() => false,
+                        None => {
+                            return Err(error.context(NotSubmitted {
+                                step: step.to_string(),
+                            }))
+                        }
                     };
-                    let refused = answered.not_submitted;
                     let read = api.taken_state(&prepared.token, execution_id).await;
                     let why = match read {
                         Ok(Some(state)) => break 'submitted state,
@@ -2182,6 +2187,7 @@ mod tests {
                             .to_string();
                         let execution = [
                             "pending", "gateway", "lost", "busy", "internal", "refused", "page",
+                            "cutlost", "cut",
                         ]
                         .iter()
                         .find(|step| path.contains(&format!("/steps/{step}/")))
@@ -2194,6 +2200,13 @@ mod tests {
                             }),
                         )
                     }
+                } else if path.ends_with("/e-cut/submit") || path.ends_with("/e-cutlost/submit") {
+                    // Cut short below: the body never arrives whole.
+                    (200, json!({ "state": "submitting", "transactions": [] }))
+                } else if path == "/api/execution-intents/e-cut" {
+                    (200, json!({ "state": "completed", "transactions": [] }))
+                } else if path == "/api/execution-intents/e-cutlost" {
+                    (200, json!({ "state": "prepared", "transactions": [] }))
                 } else if path.ends_with("/e-page/submit") {
                     (200, json!("<html>sign in to the proxy</html>"))
                 } else if path == "/api/execution-intents/e-page" {
@@ -2238,11 +2251,13 @@ mod tests {
                     (404, json!({}))
                 };
                 let text = response.to_string();
+                // A `cut` step's submit promises more body than it sends.
+                let cut = path.ends_with("/e-cut/submit") || path.ends_with("/e-cutlost/submit");
                 let _ = std::io::Write::write_all(
                     &mut stream,
                     format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                        text.len()
+                        text.len() + if cut { 64 } else { 0 }
                     )
                     .as_bytes(),
                 );
@@ -2379,6 +2394,19 @@ mod tests {
         let done = run("page").await.unwrap();
         assert_eq!(done["state"], "completed", "{done}");
         assert_eq!(done["executionId"], "e-page", "{done}");
+
+        // A 200 whose body breaks off: the read settles it either way.
+        let done = run("cut").await.unwrap();
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["executionId"], "e-cut", "{done}");
+        let cut = run("cutlost").await.unwrap_err();
+        assert!(cut.downcast_ref::<NotSubmitted>().is_some(), "{cut:#}");
+        let message = format!("{cut:#}");
+        assert!(
+            message.contains("could not be read to its end"),
+            "{message}"
+        );
+        assert!(message.ends_with(&guidance("e-cutlost")), "{message}");
 
         let lost = run("lost").await.unwrap_err();
         assert!(lost.downcast_ref::<NotSubmitted>().is_some(), "{lost:#}");
