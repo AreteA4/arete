@@ -145,7 +145,9 @@ impl ProtocolApi {
             .ok_or_else(|| anyhow!("The session endpoint returned no token"))
     }
 
-    /// One call to `<api_base><path>` with `token`.
+    /// One call to `<api_base><path>` with `token`. An answer whose body
+    /// cannot be read to its end is an error, not an empty body: after the
+    /// headers of a submit the API may already have taken the transactions.
     pub async fn api_json(
         &self,
         method: reqwest::Method,
@@ -163,7 +165,9 @@ impl ProtocolApi {
             .await
             .with_context(|| format!("The protocol API is unreachable at {url}"))?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = response.text().await.with_context(|| {
+            format!("The protocol API's answer ({status}) from {url} could not be read to its end")
+        })?;
         let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
         Ok((status, value))
     }
@@ -348,7 +352,9 @@ impl ProtocolApi {
     /// 429 is [`SubmitUnknown`] whatever its body, a `code` included: a
     /// gateway, or an API that failed after taking the transactions, may
     /// have answered, so the caller settles it with one read. Only a body
-    /// that says `submissionState: "not_submitted"` marks it as refused.
+    /// that says `submissionState: "not_submitted"` marks it as refused. A
+    /// 2xx whose body names no intent state (a proxy's page, a truncated
+    /// answer) is [`SubmitUnknown`] too: it does not show the API took them.
     pub async fn submit(
         &self,
         token: &str,
@@ -374,6 +380,13 @@ impl ProtocolApi {
                 }));
             }
             bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
+        }
+        if !submitted["state"].is_string() {
+            return Err(anyhow!(SubmitUnknown {
+                status,
+                body: bounded_body(&submitted),
+                not_submitted: false,
+            }));
         }
         Ok(submitted)
     }
@@ -510,9 +523,10 @@ fn bounded_body(body: &Value) -> String {
     })
 }
 
-/// A submit answered with a 5xx, 408 or 429: a gateway, or an API that
-/// failed after taking the transactions, may have answered, so the
-/// transactions may have been taken unless the body says otherwise.
+/// A submit answered with a 5xx, 408 or 429, or with a 2xx that names no
+/// intent state: a gateway, or an API that failed after taking the
+/// transactions, may have answered, so the transactions may have been
+/// taken unless the body says otherwise.
 #[derive(Debug)]
 pub struct SubmitUnknown {
     pub status: reqwest::StatusCode,

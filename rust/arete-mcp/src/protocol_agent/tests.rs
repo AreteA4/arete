@@ -55,6 +55,9 @@ struct MockState {
     intent_answer: Option<(u16, Value)>,
     /// The `expiresAt` a prepare answers (default: 1_900_000_000).
     expires_at: Option<Value>,
+    /// A request (method, path) the mock answers with the headers of a 200
+    /// and a body that stops short of its `Content-Length`.
+    cut: Option<(&'static str, &'static str)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -431,6 +434,15 @@ fn mock_api() -> (String, Shared) {
                 let mut guard = shared.lock().unwrap();
                 if guard.stall == Some((method.as_str(), path.as_str())) {
                     guard.seen.push(Seen { method, path, body });
+                    held.push(stream);
+                    continue;
+                }
+                if guard.cut == Some((method.as_str(), path.as_str())) {
+                    guard.seen.push(Seen { method, path, body });
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"executionId\":",
+                    );
                     held.push(stream);
                     continue;
                 }
@@ -1355,6 +1367,111 @@ async fn a_gateway_answer_to_a_submit_is_an_unknown_outcome() {
     assert_eq!(again["state"], "completed", "{again}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+}
+
+/// A 2xx answer to a submit proves nothing unless its body names the
+/// intent's state: one whose body stalls after the headers, or is a page
+/// that names no state, is settled with one read like any other lost
+/// answer, with `wait: false` as with `wait: true`. Still `prepared`, the
+/// call fails as an unknown submit with the signed transactions; taken, it
+/// carries on as submitted.
+#[tokio::test]
+async fn a_submit_answer_lost_after_its_headers_is_settled_with_one_read() {
+    const SUBMIT: (&str, &str) = ("POST", "/api/execution-intents/e-1/submit");
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({});
+    let call = tip_call(&args);
+    let target = hosted(Some("d-1"));
+    // The submit's answer is a 200 that names no state: its body stalls,
+    // or is a proxy's page. `read` is what the settle read then answers.
+    let lose = |state: &Shared, stalled: bool, read: (u16, Value)| {
+        restart(state);
+        let mut guard = state.lock().unwrap();
+        if stalled {
+            guard.cut = Some(SUBMIT);
+        } else {
+            guard.submit_answer = Some((200, json!("<html>sign in to the proxy</html>")));
+        }
+        guard.intent_answer = Some(read);
+    };
+    // A fresh server each time, whose requests are cut off at 500 ms.
+    let run = |wait: bool| {
+        let mut agent = signing_agent(dir.path(), &origin);
+        agent.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let (target, call) = (&target, &call);
+        async move {
+            crate::deadline::watchdog(
+                Duration::from_secs(10),
+                agent.execute(target, call, Some(wait), None),
+            )
+            .await
+        }
+    };
+    for (stalled, wait) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("stalled: {stalled}, wait: {wait}");
+        lose(
+            &state,
+            stalled,
+            (200, json!({ "executionId": "e-1", "state": "prepared" })),
+        );
+        let error = run(wait).await.unwrap_err();
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unknown.execution_id, "e-1", "{case}");
+        let submitted: Vec<String> = sent(&state, "POST", "/submit")[0].body["signedTransactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|signed| signed.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(unknown.signed.as_ref(), Some(&submitted), "{case}");
+        let message = error.to_string();
+        assert!(
+            message.contains("; a read then showed it still `prepared`. Execution e-1 may"),
+            "{case}: {message}"
+        );
+        if stalled {
+            assert!(
+                message.contains("could not be read to its end"),
+                "{case}: {message}"
+            );
+        } else {
+            assert!(
+                message.starts_with("The submit was answered 200 OK ("),
+                "{case}: {message}"
+            );
+        }
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
+        assert_eq!(
+            sent(&state, "GET", "/execution-intents/e-1").len(),
+            1,
+            "{case}"
+        );
+
+        // The API had taken them: the call carries on as submitted.
+        lose(
+            &state,
+            stalled,
+            taken(if wait { "completed" } else { "submitting" }),
+        );
+        let result = run(wait)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        assert_eq!(result["executionId"], "e-1", "{case}: {result}");
+        assert_eq!(result["settled"], wait, "{case}: {result}");
+        assert_eq!(
+            result["state"],
+            if wait { "completed" } else { "submitting" },
+            "{case}: {result}"
+        );
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
+    }
 }
 
 /// `protocol_execute` on the mock, failing the test rather than hanging.
