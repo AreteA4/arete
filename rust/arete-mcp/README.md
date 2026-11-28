@@ -217,21 +217,64 @@ No tool call waits on the network forever. Two bounds apply:
   `protocol_execute` and `dev_step` have no tool bound, so an action in
   flight is never cut off with a retryable error; each of their requests
   and waits is bounded as above. `sandbox_invoke` answers with the
-  idempotency key it ran under, and a timed-out action says to look it up
-  with `sandbox_action` rather than run it under a new key. Once
-  `protocol_submit` or `protocol_execute` has submitted, the settle wait
-  (`timeoutSeconds`) gives each status read only the time left; a read
-  that fails, times out or is refused (its status and a short body) ends
-  the wait with `executionId`, `settled: false`, the failure in
-  `pollError` and a `next` that says to read it with `protocol_intent` and
-  not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
-  proxy's page), is read again until the wait ends, keeping the last state
-  and noting it in `pollError`. A submit request that fails in transit may
-  still have been taken, and its error names the execution to read before
-  running the step again. `dev_step` reports a failed status read after
-  its submit with the execution id and "do not resubmit"; a submit request
-  it loses in transit is reported as `Submit of '<step>' failed`, so check
-  the environment's state before running that step again.
+  idempotency key it ran under (one is generated when the call gives
+  none); a timed-out action, or one a gateway answered with a 5xx, 408 or
+  429, is retryable only under that key, and says to look it up with
+  `sandbox_action` rather than run it under a new key.
+  A `protocol_submit` or `protocol_execute` submit that fails in transit,
+  times out, or is answered 5xx, 408 or 429, whatever its body (a `code`
+  included), may still have been taken, so one read settles it: if the
+  API took the transactions, the call goes on as submitted; if the answer
+  said `"submissionState": "not_submitted"`, it is a refusal; otherwise it
+  fails with `{"code": "submit-outcome-unknown", "retryable": false,
+  "executionId": ..., "deploymentId": ..., "expiresAt": ...}`
+  (`protocol_execute` adds the
+  `signedTransactions` it signed). A read that shows the execution
+  `prepared` does not rule out that it was taken, so do not prepare and
+  sign the step again: resend the same signed transactions with
+  `protocol_submit` (the chain takes a signed transaction once), or wait
+  until `protocol_intent` shows the execution settled or `expired`.
+  Within one `a4 mcp` session the server also guards re-runs; a restarted
+  server remembers nothing. Running `protocol_submit` again for an
+  execution it sent reads the execution first: if the API took it, the
+  call waits on it and sends nothing; while it cannot be read, nothing is
+  sent; only while it is still `prepared` are the transactions sent again.
+  `protocol_execute` reserves its step call (deployment, instance, step
+  and signer) before it funds, prepares or signs anything: a second call
+  while one runs is refused with `{"code": "step-in-flight",
+  "retryable": false, "executionId": ...}` (the running call's execution,
+  once prepared). A host that gives up on a call, after its own timeout
+  or with `notifications/cancelled`, does not stop it: the call runs on
+  and its answer is lost, so read that execution with `protocol_intent`
+  before running the step again. While the step's
+  last execution has not settled (an unknown submit, or a wait that ended
+  first), running it again with the same args answers for that execution
+  (`note` says so), resending only its signed transactions, and with other
+  args is refused with `{"code": "step-unsettled", "retryable": false,
+  "executionId": ...}` until a run with the previous args, or
+  `protocol_submit` with its signed transactions, shows it settled. Once
+  it completed, running the step with the same args answers with that
+  execution (`note` says so) instead of sending a second one, until its
+  `expiresAt` but for at least 10 minutes and at most 1 hour after it
+  completed (this server's clock), unless a run with other args signs
+  first (even one the API then refuses), which ends that answer; other
+  args, or a same-args run after that window, execute again. Restarting
+  `a4 mcp` clears all of this. Once
+  submitted, the settle wait (`timeoutSeconds`) gives each
+  status read only the time left; a read that fails, times out or is
+  refused (its status and a short body) ends the wait with `executionId`,
+  `settled: false`, the failure in `pollError` and a `next` that says to
+  read it with `protocol_intent` and not resubmit, while a 5xx, 408 or 429,
+  or a 2xx that names no state (a proxy's page), is read again until the
+  wait ends, keeping the last state and noting it in `pollError`.
+  `dev_step` settles any 5xx, 408 or 429 answer to its submit the same
+  way: taken, the step completes; otherwise its error says why the read
+  did not settle it and to wait until `protocol_intent` (`dev: true`)
+  shows the execution settled or `expired` before running the step again.
+  It reports a failed status read after its submit with the execution id
+  and "do not resubmit"; a submit request it loses in transit is reported
+  as `Submit of '<step>' failed`, so check the environment's state before
+  running that step again.
 
 ### Which tools are listed
 
@@ -630,7 +673,10 @@ or a package reference `protocol`; `dev: true` targets the project's dev deploym
   `ARETE_MCP_SIGNER_CONFIG` names): prepares, checks the signer's policy
   (`deployments`, `maxSolPerTransaction`, optional `programs`,
   `maxTokenAmounts`, `clusters`), signs, submits and waits. A refusal names
-  the rule. The keypair never appears in output, errors or logs. The caps
+  the rule. One call per step runs at a time, and an unsettled execution is
+  answered for rather than run again, within one `a4 mcp` session (see
+  [Deadlines](#deadlines)). The keypair never appears in output, errors or
+  logs. The caps
   hold per transaction and in total over the step; a transaction that uses
   an account an earlier transaction of the step writes is refused, since it
   is simulated against state from before that write. `programs` covers CPI

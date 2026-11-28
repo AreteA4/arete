@@ -686,13 +686,38 @@ fn transaction_format(format: Option<&str>) -> Result<Option<&str>, McpError> {
     }
 }
 
-/// Map a protocol tool failure: argument problems are `invalid_params`.
+/// Map a protocol tool failure: argument problems are `invalid_params`; a
+/// submit whose outcome is unknown carries the execution to read, its
+/// `expiresAt` and (from `protocol_execute`) the signed transactions to
+/// resend, and is not retryable; so is a step call that is running or has
+/// not settled.
 fn protocol_error(error: anyhow::Error) -> McpError {
     if error
         .downcast_ref::<crate::protocol_agent::InvalidArgs>()
         .is_some()
     {
         McpError::invalid_params(error.to_string(), None)
+    } else if let Some(unknown) = error.downcast_ref::<crate::protocol_agent::MaybeSubmitted>() {
+        let mut data = json!({
+            "code": "submit-outcome-unknown",
+            "retryable": false,
+            "executionId": unknown.execution_id,
+            "expiresAt": unknown.expires_at,
+            "deploymentId": unknown.deployment_id,
+        });
+        if let Some(signed) = &unknown.signed {
+            data["signedTransactions"] = json!(signed);
+        }
+        McpError::internal_error(unknown.to_string(), Some(data))
+    } else if let Some(busy) = error.downcast_ref::<crate::protocol_agent::StepBusy>() {
+        McpError::internal_error(
+            busy.to_string(),
+            Some(json!({
+                "code": busy.code,
+                "retryable": false,
+                "executionId": busy.execution_id,
+            })),
+        )
     } else {
         registry_error(error)
     }
@@ -3576,8 +3601,15 @@ impl AreteMcp {
                           per-transaction states with signatures. When `settled` is false, \
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
-                          the submit. A submit request that fails in transit may still have \
-                          been taken: its error names the execution to read first."
+                          the submit. A submit whose answer was lost (in transit, or any \
+                          5xx, 408 or 429) and that one read cannot show taken fails with \
+                          code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
+                          and `expiresAt`. A read showing it `prepared` does not rule out that it \
+                          was taken: never prepare and sign the step again; resend these same \
+                          signed transactions here (the chain takes a signed transaction \
+                          once), or wait until protocol_intent shows it settled or `expired`. \
+                          In this a4 mcp session, calling this again for an execution it sent \
+                          reads it before sending anything."
     )]
     async fn protocol_submit(
         &self,
@@ -3670,7 +3702,24 @@ impl AreteMcp {
                           broke and why, and nothing is signed or sent.\n\n\
                           Otherwise returns what protocol_submit returns plus the prepare \
                           `summary`. Guard and access rejections come back as `state: \
-                          \"rejected\"` like protocol_prepare."
+                          \"rejected\"` like protocol_prepare. One call per step (deployment, \
+                          instance, step, signer) runs at a time: another is refused with \
+                          `step-in-flight` (with the running call's `executionId` once \
+                          prepared). A call your host gave up on still runs, and its answer is \
+                          lost: read its execution with protocol_intent before running the step \
+                          again. While this step's last execution has not settled \
+                          (`settled: false`, or a `submit-outcome-unknown` error, which \
+                          carries the `signedTransactions` to resend with protocol_submit), \
+                          running it again with the same args answers for that execution \
+                          (`note` says so) instead of preparing and signing a new one, and \
+                          other args are refused with `step-unsettled`. Once it completed, the \
+                          same args get that execution's answer again until its `expiresAt`, \
+                          but for at least 10 minutes and at most 1 hour after it completed \
+                          (this server's clock), unless a run with other args signs first \
+                          (even one the API then refuses), which ends that answer; a same-args \
+                          run after then executes again. \
+                          That holds only in this a4 mcp session: after a restart, resend the \
+                          `signedTransactions` or wait until the execution is `expired`."
     )]
     async fn protocol_execute(
         &self,
@@ -8411,7 +8460,7 @@ mod sandbox_result_tests {
 }
 
 #[cfg(test)]
-mod deadline_tests {
+pub(crate) mod deadline_tests {
     use super::*;
     use crate::stdio_framing::StdioTransport;
     use rmcp::ServiceExt;
@@ -8437,20 +8486,24 @@ mod deadline_tests {
         }
     }
 
-    struct Session {
+    /// A client of an `a4 mcp` server over its stdio transport.
+    pub(crate) struct Session {
         input: WriteHalf<DuplexStream>,
         replies: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        /// Messages read while waiting for another id's reply.
+        pub(crate) skipped: Vec<Value>,
     }
 
     impl Session {
         /// `server` over the stdio transport, initialized.
-        async fn open(server: AreteMcp) -> Self {
+        pub(crate) async fn open(server: AreteMcp) -> Self {
             let (client, server_end) = tokio::io::duplex(1 << 20);
             let (output, input) = tokio::io::split(client);
             let (read, write) = tokio::io::split(server_end);
             let mut session = Self {
                 input,
                 replies: BufReader::new(output).lines(),
+                skipped: Vec::new(),
             };
             session.send(INITIALIZE).await;
             session.send(INITIALIZED).await;
@@ -8463,7 +8516,7 @@ mod deadline_tests {
             session
         }
 
-        async fn send(&mut self, message: &str) {
+        pub(crate) async fn send(&mut self, message: &str) {
             self.input
                 .write_all(format!("{message}\n").as_bytes())
                 .await
@@ -8472,7 +8525,7 @@ mod deadline_tests {
 
         /// The reply to `id`, failing the test rather than hanging when
         /// none comes within 10 s.
-        async fn reply(&mut self, id: u64) -> Value {
+        pub(crate) async fn reply(&mut self, id: u64) -> Value {
             let waiting = async {
                 loop {
                     let line = self
@@ -8485,11 +8538,22 @@ mod deadline_tests {
                     if message["id"] == json!(id) {
                         return message;
                     }
+                    self.skipped.push(message);
                 }
             };
             tokio::time::timeout(Duration::from_secs(10), waiting)
                 .await
                 .unwrap_or_else(|_| panic!("no reply to {id} within 10s"))
+        }
+
+        /// Read what the server writes until it has been quiet for
+        /// `quiet`, into `skipped`.
+        pub(crate) async fn drain(&mut self, quiet: Duration) {
+            while let Ok(Ok(Some(line))) =
+                tokio::time::timeout(quiet, self.replies.next_line()).await
+            {
+                self.skipped.push(serde_json::from_str(&line).unwrap());
+            }
         }
     }
 
@@ -8849,7 +8913,9 @@ mod deadline_tests {
         (format!("http://{address}"), seen)
     }
 
-    /// A protocol API: `e-slow` is taken and settles only after `SHORT * 2`.
+    /// A protocol API: `e-slow` is taken and settles only after `SHORT * 2`;
+    /// `e-gw`'s submit is answered 504 by a gateway and its status read
+    /// fails.
     fn protocol_api() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         api_answering(|request| {
             let intent = |id: &str, state: &str| json!({ "executionId": id, "state": state, "transactions": [] });
@@ -8860,6 +8926,8 @@ mod deadline_tests {
             } else if request.starts_with("GET /api/execution-intents/e-slow ") {
                 std::thread::sleep(SHORT * 2);
                 (200, intent("e-slow", "completed"))
+            } else if request.starts_with("POST /api/execution-intents/e-gw/submit ") {
+                (504, Value::Null)
             } else {
                 (502, Value::Null)
             })
@@ -8910,6 +8978,45 @@ mod deadline_tests {
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["state"], json!("completed"), "{body}");
         assert_eq!(body["settled"], json!(true), "{body}");
+    }
+
+    /// A submit a gateway answered, whose settling read failed too, reaches
+    /// the agent as an unknown outcome: not retryable, with the execution
+    /// to read, its deployment and its `expiresAt` (unknown to a server that did not
+    /// prepare it), the safe ways on, and without the key or the session
+    /// token.
+    #[tokio::test]
+    async fn an_unknown_submit_reaches_the_agent_with_its_execution() {
+        let (base, seen) = protocol_api();
+        let mut session = Session::open(protocol_server(&base)).await;
+        session.send(&submit_call(15, "e-gw")).await;
+        let answer = session.reply(15).await;
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"code": "submit-outcome-unknown", "retryable": false, "executionId": "e-gw",
+                "expiresAt": null, "deploymentId": "d-1"}),
+            "{answer}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(
+                "Execution e-gw may have been submitted, even if protocol_intent shows it \
+                 `prepared`. Do not prepare and sign the step again: resend the same signed \
+                 transactions with protocol_submit, which cannot land twice (the chain takes a \
+                 signed transaction once), or wait until protocol_intent shows the execution \
+                 settled or `expired`."
+            ),
+            "{message}"
+        );
+        assert!(!answer.to_string().contains("a4_sk_"), "{answer}");
+        assert!(!answer.to_string().contains("session-token"), "{answer}");
+        let submits = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.starts_with("POST /api/execution-intents/e-gw/submit "))
+            .count();
+        assert_eq!(submits, 1);
     }
 
     /// A read tool whose registry answer asks for a claim link mints one
@@ -8965,6 +9072,92 @@ mod deadline_tests {
         assert!(!answer.to_string().contains("a4_sk_"), "{answer}");
     }
 
+    /// A sandbox action a gateway answered may have run: the answer
+    /// carries the idempotency key it ran under (generated when the agent
+    /// gave none), is retryable only under that key, and running it again
+    /// with the key sends the same key, so the API runs it at most once.
+    #[tokio::test]
+    async fn a_sandbox_action_a_gateway_answered_is_retried_only_under_its_key() {
+        let (base, seen) = api_answering(|request| {
+            Some(if request.starts_with("POST /ws/sessions ") {
+                (
+                    200,
+                    json!({
+                        "token": "tok-1",
+                        "expiresAt": crate::sandbox::tests::now() + 600,
+                        "tokenType": "Bearer",
+                        "scopes": ["sandbox:invoke", "sandbox:withdraw"],
+                    }),
+                )
+            } else {
+                (504, Value::Null)
+            })
+        });
+        let server = AreteMcp::with_agents(
+            crate::protocol_agent::ProtocolAgent::new(None),
+            crate::sandbox::SandboxClient::from_values(
+                Some(crate::sandbox::tests::SANDBOX.into()),
+                Some("a4_sk_agent".into()),
+                Some(base),
+            ),
+        );
+        let invoke = |key: Option<&str>| {
+            let mut args = json!({"action": "withdraw", "args": {"lamports": "5"}});
+            if let Some(key) = key {
+                args["idempotencyKey"] = json!(key);
+            }
+            serde_json::from_value::<crate::sandbox::SandboxInvokeArgs>(args).unwrap()
+        };
+        let shown = |result: CallToolResult| -> Value {
+            assert_eq!(result.is_error, Some(true));
+            let text = serde_json::to_value(&result.content).unwrap()[0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            serde_json::from_str(&text).unwrap()
+        };
+        let first = shown(
+            server
+                .sandbox_invoke(Parameters(invoke(None)))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(first["code"], json!("sandbox-api-timeout"), "{first}");
+        assert_eq!(first["retryable"], json!(true), "{first}");
+        assert!(
+            first["hint"]
+                .as_str()
+                .unwrap()
+                .contains("never retry it under a new idempotencyKey"),
+            "{first}"
+        );
+        let key = first["idempotencyKey"].as_str().unwrap().to_string();
+        let again = shown(
+            server
+                .sandbox_invoke(Parameters(invoke(Some(&key))))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(again["idempotencyKey"], json!(key));
+        let keys: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.starts_with("POST /api/sandbox/v1/actions/withdraw "))
+            .map(|request| {
+                request
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("idempotency-key:")
+                            .map(|value| value.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(keys, [key.to_ascii_lowercase(), key.to_ascii_lowercase()]);
+    }
+
     #[test]
     fn every_tool_given_its_own_deadline_exists() {
         let tools: Vec<String> = AreteMcp::tool_router()
@@ -8992,6 +9185,25 @@ mod deadline_tests {
             );
             assert!(!deadline::SENDING_TOOLS.contains(&tool), "{tool}");
         }
+    }
+
+    /// The description says a run with other args that signs ends a
+    /// completed run's held answer, not only that it executes itself.
+    #[test]
+    fn protocol_execute_says_a_signed_run_with_other_args_ends_the_held_answer() {
+        let tool = AreteMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "protocol_execute")
+            .expect("protocol_execute is a tool");
+        let description = tool.description.as_deref().expect("described");
+        assert!(
+            description.contains(
+                "unless a run with other args signs first (even one the API then refuses), \
+                 which ends that answer; a same-args run after then executes again."
+            ),
+            "{description}"
+        );
     }
 
     /// How a tool's bound relates to the requests it can make in a row.
