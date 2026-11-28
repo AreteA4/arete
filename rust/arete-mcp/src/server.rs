@@ -660,6 +660,15 @@ pub struct ProtocolExecuteArgs {
     /// `a4 dev` project directory (implies `dev`).
     #[serde(default)]
     pub project: Option<String>,
+    /// Your key for this run of the step (1-128 chars). The same key never
+    /// runs twice while this `a4 mcp` session remembers it (until the run
+    /// has finished and its hold of 10 minutes to 1 hour has ended): the
+    /// same request under it returns the original result (`replayed:
+    /// true`), so after a timeout retry with the same key or with none,
+    /// never a new one. A different request under a used key is refused.
+    /// Generated when omitted and returned in the result.
+    #[serde(default, rename = "idempotencyKey")]
+    pub idempotency_key: Option<String>,
 }
 
 fn target_args(
@@ -707,6 +716,9 @@ fn protocol_error(error: anyhow::Error) -> McpError {
         });
         if let Some(signed) = &unknown.signed {
             data["signedTransactions"] = json!(signed);
+        }
+        if let Some(key) = &unknown.idempotency_key {
+            data["idempotencyKey"] = json!(key);
         }
         McpError::internal_error(unknown.to_string(), Some(data))
     } else if let Some(busy) = error.downcast_ref::<crate::protocol_agent::StepBusy>() {
@@ -3580,6 +3592,7 @@ impl AreteMcp {
             instance: args.instance.as_deref(),
             args: &step_args,
             transaction_format: format,
+            idempotency_key: None,
         };
         let result = self
             .protocols
@@ -3601,8 +3614,9 @@ impl AreteMcp {
                           per-transaction states with signatures. When `settled` is false, \
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
-                          the submit. A submit whose answer was lost (in transit, or any \
-                          5xx, 408 or 429) and that one read cannot show taken fails with \
+                          the submit. A submit whose answer was lost (in transit, any 5xx, \
+                          408 or 429, or a 2xx whose body breaks off or names no state) and \
+                          that one read cannot show taken fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
                           and `expiresAt`. A read showing it `prepared` does not rule out that it \
                           was taken: never prepare and sign the step again; resend these same \
@@ -3702,24 +3716,30 @@ impl AreteMcp {
                           broke and why, and nothing is signed or sent.\n\n\
                           Otherwise returns what protocol_submit returns plus the prepare \
                           `summary`. Guard and access rejections come back as `state: \
-                          \"rejected\"` like protocol_prepare. One call per step (deployment, \
-                          instance, step, signer) runs at a time: another is refused with \
-                          `step-in-flight` (with the running call's `executionId` once \
-                          prepared). A call your host gave up on still runs, and its answer is \
-                          lost: read its execution with protocol_intent before running the step \
-                          again. While this step's last execution has not settled \
-                          (`settled: false`, or a `submit-outcome-unknown` error, which \
-                          carries the `signedTransactions` to resend with protocol_submit), \
-                          running it again with the same args answers for that execution \
-                          (`note` says so) instead of preparing and signing a new one, and \
-                          other args are refused with `step-unsettled`. Once it completed, the \
-                          same args get that execution's answer again until its `expiresAt`, \
-                          but for at least 10 minutes and at most 1 hour after it completed \
-                          (this server's clock), unless a run with other args signs first \
-                          (even one the API then refuses), which ends that answer; a same-args \
-                          run after then executes again. \
-                          That holds only in this a4 mcp session: after a restart, resend the \
-                          `signedTransactions` or wait until the execution is `expired`."
+                          \"rejected\"` like protocol_prepare. Every answer carries the \
+                          `idempotencyKey` the run went under (generated when you pass \
+                          none).\n\n\
+                          Calling it again never sends the step a second time by accident, \
+                          within this a4 mcp session. A call matches a remembered run when it \
+                          passes that run's `idempotencyKey`, or passes no key and the same \
+                          `args`. One run per step (deployment, instance, step, signer) is in \
+                          flight or unsettled at a time. While one is in flight, another call \
+                          is refused with `step-in-flight` (with the running `executionId` \
+                          once prepared); a call your host gave up on still runs and its \
+                          answer is lost, so read its execution with protocol_intent. While \
+                          one is unsettled (`settled: false`, or a `submit-outcome-unknown` \
+                          error, which carries the `signedTransactions` to resend with \
+                          protocol_submit), a matching call answers for that execution \
+                          (`note` says so) and any other is refused with `step-unsettled`. A \
+                          run that completed is held until its `expiresAt`, for at least 10 \
+                          minutes and at most 1 hour: a matching call gets its answer again \
+                          with `replayed: true`, `finishedAt` and `heldUntil`, and nothing is \
+                          sent. Nothing another call does ends that hold. To run the step \
+                          again on purpose, pass a new `idempotencyKey`; a key that already \
+                          names a run with other `args` is refused with \
+                          `idempotency-key-reused`. A restart forgets all of this: after one, \
+                          resend the `signedTransactions` or wait until the execution is \
+                          `expired`."
     )]
     async fn protocol_execute(
         &self,
@@ -3733,6 +3753,7 @@ impl AreteMcp {
             instance: args.instance.as_deref(),
             args: &step_args,
             transaction_format: format,
+            idempotency_key: args.idempotency_key.as_deref(),
         };
         let result = self
             .protocols
@@ -9187,22 +9208,30 @@ pub(crate) mod deadline_tests {
         }
     }
 
-    /// The description says a run with other args that signs ends a
-    /// completed run's held answer, not only that it executes itself.
+    /// The description tells an agent what it needs at call time: a retry
+    /// replays, nothing another call does ends a hold, and only a new
+    /// `idempotencyKey`, an argument of the tool, runs the step again.
     #[test]
-    fn protocol_execute_says_a_signed_run_with_other_args_ends_the_held_answer() {
+    fn protocol_execute_says_how_a_step_runs_again_on_purpose() {
         let tool = AreteMcp::tool_router()
             .list_all()
             .into_iter()
             .find(|tool| tool.name == "protocol_execute")
             .expect("protocol_execute is a tool");
         let description = tool.description.as_deref().expect("described");
+        for sentence in [
+            "A call matches a remembered run when it passes that run's `idempotencyKey`, or \
+             passes no key and the same `args`.",
+            "Nothing another call does ends that hold.",
+            "To run the step again on purpose, pass a new `idempotencyKey`; a key that already \
+             names a run with other `args` is refused with `idempotency-key-reused`.",
+        ] {
+            assert!(description.contains(sentence), "{description}");
+        }
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
         assert!(
-            description.contains(
-                "unless a run with other args signs first (even one the API then refuses), \
-                 which ends that answer; a same-args run after then executes again."
-            ),
-            "{description}"
+            schema["properties"]["idempotencyKey"].is_object(),
+            "{schema}"
         );
     }
 

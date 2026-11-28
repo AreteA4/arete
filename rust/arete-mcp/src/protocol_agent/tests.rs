@@ -58,6 +58,14 @@ struct MockState {
     /// A request (method, path) the mock answers with the headers of a 200
     /// and a body that stops short of its `Content-Length`.
     cut: Option<(&'static str, &'static str)>,
+    /// Number the executions a prepare answers (`e-1`, `e-2`, ...) instead
+    /// of naming every one `e-1`.
+    numbered: bool,
+    /// How many prepares were answered.
+    prepared: u32,
+    /// How many more session mints succeed before each is refused with a
+    /// 503 (default: all succeed).
+    mints_left: Option<u32>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -125,6 +133,11 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
     });
     let (path_only, _) = path.split_once('?').unwrap_or((path, ""));
     if path_only == "/ws/sessions" {
+        match &mut guard.mints_left {
+            Some(0) => return (503, json!({ "error": "sessions are down" })),
+            Some(left) => *left -= 1,
+            None => {}
+        }
         return (200, json!({ "token": "session-token" }));
     }
     if path_only == "/api/protocols/check" {
@@ -325,12 +338,17 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
             .strip_prefix("/api/protocol-instances/")
             .and_then(|rest| rest.split('/').next())
             .unwrap_or("i-new");
+        guard.prepared += 1;
+        let execution = match guard.numbered {
+            true => format!("e-{}", guard.prepared),
+            false => "e-1".to_string(),
+        };
         return (
             200,
             json!({
                 "ok": true,
                 "status": "prepared",
-                "intent": { "executionId": "e-1", "instanceId": instance,
+                "intent": { "executionId": execution, "instanceId": instance,
                     "expiresAt": guard.expires_at.clone().unwrap_or(json!(1_900_000_000)),
                     "deployment": { "deploymentId": "d-1" } },
                 "intentHash": "h",
@@ -602,6 +620,7 @@ async fn prepare_returns_unsigned_transactions_and_submit_takes_them_signed() {
                 instance: Some("i-1"),
                 args: &json!({}),
                 transaction_format: None,
+                idempotency_key: None,
             },
             &wallet,
         )
@@ -619,6 +638,7 @@ async fn prepare_returns_unsigned_transactions_and_submit_takes_them_signed() {
                 instance: Some("i-1"),
                 args: &json!({ "amount": "5" }),
                 transaction_format: None,
+                idempotency_key: None,
             },
             &wallet,
         )
@@ -711,12 +731,13 @@ async fn execute_signs_within_policy_and_refuses_outside_it() {
     let mut agent = ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test");
     // No hold for completed runs, so each run of the step is a new
     // execution.
-    agent.completed_hold = (0, 0);
+    agent.hold = (Duration::ZERO, Duration::ZERO);
     let call = StepCall {
         step: "tip",
         instance: Some("i-1"),
         args: &json!({}),
         transaction_format: None,
+        idempotency_key: None,
     };
     let mut outputs = Vec::new();
 
@@ -872,6 +893,7 @@ async fn mainnet_needs_an_explicit_cluster() {
                 instance: Some("i-1"),
                 args: &json!({}),
                 transaction_format: None,
+                idempotency_key: None,
             },
             None,
             None,
@@ -1012,6 +1034,7 @@ fn tip_call(args: &Value) -> StepCall<'_> {
         instance: Some("i-1"),
         args,
         transaction_format: None,
+        idempotency_key: None,
     }
 }
 
@@ -1053,6 +1076,7 @@ async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
         instance: Some("i-1"),
         args: &json!({}),
         transaction_format: None,
+        idempotency_key: None,
     };
     let target = hosted(Some("d-1"));
     let execute = || {
@@ -1159,8 +1183,9 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
     );
     if execute {
         text.push_str(
-            " Running protocol_execute again for this step with the same args resends them \
-             itself, but restarting a4 mcp clears that guard: after a restart, a run would \
+            " Running protocol_execute again for this step with the same args or the same \
+             `idempotencyKey` resends them itself, but restarting a4 mcp clears that guard: \
+             after a restart, a run would \
              prepare and sign a new execution.",
         );
     }
@@ -1487,16 +1512,10 @@ async fn exec(
     .await
 }
 
-/// The time (Unix seconds) a held run's `note` names: "Until <time> (this
-/// server's clock)".
-fn held_until(note: &Value) -> i64 {
-    let note = note.as_str().expect("a note");
-    let at = note
-        .split_once("Until ")
-        .and_then(|(_, rest)| rest.split_once(" (this server's clock)"))
-        .unwrap_or_else(|| panic!("no hold in {note}"))
-        .0;
-    chrono::DateTime::parse_from_rfc3339(at)
+/// When a replayed answer says its hold ends (`heldUntil`), in Unix
+/// seconds.
+fn held_until(answer: &Value) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(answer["heldUntil"].as_str().expect("heldUntil"))
         .unwrap()
         .timestamp()
 }
@@ -1510,26 +1529,25 @@ fn assert_about(at: i64, from_now: i64, expires_at: &Value) {
     );
 }
 
-/// However missing, unreadable, past or absurd its `expiresAt`, a completed
-/// run is held for at least the minimum and at most the maximum after it
-/// completed; within that, until its `expiresAt` (seconds, milliseconds or
-/// RFC 3339).
+/// However missing, unreadable, past or absurd its `expiresAt`, a finished
+/// run is held for at least the minimum and at most the maximum; within
+/// that, until its `expiresAt` (seconds, milliseconds or RFC 3339).
 #[test]
-fn a_completed_run_is_held_between_the_minimum_and_the_maximum() {
+fn a_finished_run_is_held_between_the_minimum_and_the_maximum() {
     let done = 1_900_000_000_i64;
-    let (floor, ceiling) = (done + 600, done + 3600);
-    let in_between = done + 1800;
+    let (floor, ceiling, in_between) = (600, 3600, 1800);
+    let at = done + in_between as i64;
     let cases = [
         (None, floor),
         (Some(Value::Null), floor),
         (Some(json!({})), floor),
-        (Some(json!([in_between])), floor),
+        (Some(json!([at])), floor),
         (Some(json!(true)), floor),
         (Some(json!("9999-12-31T23:59:59Z")), ceiling),
         (Some(json!(i64::MAX)), ceiling),
         (Some(json!(i64::MIN)), floor),
         (Some(json!(u64::MAX)), floor),
-        (Some(json!(in_between as f64)), floor),
+        (Some(json!(at as f64)), floor),
         (Some(json!(f64::NAN)), floor),
         (Some(json!("NaN")), floor),
         (Some(json!("9".repeat(1 << 20))), floor),
@@ -1538,107 +1556,422 @@ fn a_completed_run_is_held_between_the_minimum_and_the_maximum() {
         // Ahead, but sooner than the minimum, or later than the maximum.
         (Some(json!(done + 1)), floor),
         (Some(json!(done + 3601)), ceiling),
-        (Some(json!(in_between)), in_between),
-        (Some(json!(in_between * 1000)), in_between),
-        (Some(json!(shown_time(in_between))), in_between),
+        (Some(json!(at)), in_between),
+        (Some(json!(at * 1000)), in_between),
+        (Some(json!(shown_time(at))), in_between),
         (Some(json!("2030-03-17T19:16:40+01:00")), in_between),
         // The largest number read as seconds, and the smallest read as
         // milliseconds.
         (Some(json!(100_000_000_000_i64)), ceiling),
         (Some(json!(100_000_000_001_i64)), floor),
     ];
+    let hold = (Duration::from_secs(floor), Duration::from_secs(ceiling));
     for (expires_at, held) in cases {
         let shown: String = format!("{expires_at:?}").chars().take(60).collect();
         assert_eq!(
-            hold_until(expires_at.as_ref(), done, (600, 3600)),
-            held,
+            hold_for(expires_at.as_ref(), done, hold),
+            Duration::from_secs(held),
             "{shown}"
         );
     }
-    assert_eq!(hold_until(None, i64::MAX - 10, (600, 3600)), i64::MAX);
+    // A wall clock at either end of its range.
+    assert_eq!(hold_for(None, i64::MAX, hold), hold.0);
+    assert_eq!(hold_for(Some(&json!(at)), i64::MAX, hold), hold.0);
+    assert_eq!(hold_for(Some(&json!(at)), i64::MIN, hold), hold.1);
 }
 
-/// A run with other args that fails before signing (here the policy
-/// refuses it) leaves the step's completed run held; one that signs and
-/// completes takes its place.
+/// A finished run is held: a matching call, with the same args and no key
+/// or with the run's key, is answered from memory. Nothing is read,
+/// prepared or sent, and the answer says so: what the run answered, plus
+/// `replayed`, when it finished, when the hold ends and how to run the
+/// step again on purpose. The hold lasts until `expiresAt`, for 10 minutes
+/// at least and an hour at most; after it a matching call runs again, and
+/// the run is forgotten at the next call.
 #[tokio::test]
-async fn a_refused_run_with_other_args_keeps_the_completed_one() {
+async fn a_matching_call_inside_the_hold_is_answered_from_memory() {
     let (origin, state) = mock_api();
     let dir = tempfile::tempdir().unwrap();
     let agent = signing_agent(dir.path(), &origin);
     let args = json!({});
     let call = tip_call(&args);
-    let other_args = json!({ "amount": "2" });
-    let other = tip_call(&other_args);
-    let held = |answer: &Value| {
-        answer["note"].as_str().is_some_and(|note| {
-            note.starts_with("This answers the last protocol_execute of step 'tip' with these args")
-        })
-    };
-
-    exec(&agent, &call, None).await.unwrap();
-    state.lock().unwrap().sol_out = 20_000_000;
-    let refused = exec(&agent, &other, None).await.unwrap();
-    assert_eq!(refused["state"], "refused", "{refused}");
-    state.lock().unwrap().sol_out = 0;
-    let again = exec(&agent, &call, None).await.unwrap();
-    assert!(held(&again), "{again}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
-
-    let fresh = exec(&agent, &other, None).await.unwrap();
-    assert_eq!(fresh["state"], "completed", "{fresh}");
-    assert!(!held(&fresh), "{fresh}");
-    let anew = exec(&agent, &call, None).await.unwrap();
-    assert!(!held(&anew), "{anew}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 4);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 3);
-}
-
-/// A run with other args that signs ends the step's held answer, even
-/// when the API then refuses its submit (a 400): the same args run inside
-/// the hold prepare and send again. The held note says so.
-#[tokio::test]
-async fn a_run_with_other_args_that_signs_ends_the_held_answer() {
-    let (origin, state) = mock_api();
-    let dir = tempfile::tempdir().unwrap();
-    let agent = signing_agent(dir.path(), &origin);
-    let args = json!({});
-    let call = tip_call(&args);
-    let other_args = json!({ "amount": "2" });
-    let other = tip_call(&other_args);
 
     let done = exec(&agent, &call, None).await.unwrap();
     assert_eq!(done["state"], "completed", "{done}");
-    let held = exec(&agent, &call, None).await.unwrap();
-    let note = held["note"].as_str().expect("a held note");
-    assert!(
-        note.contains(
-            "unless a run with other args signs first (even one the API then refuses), which \
-             ends this answer."
-        ),
-        "{note}"
-    );
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+    assert!(done.get("replayed").is_none(), "{done}");
+    let key = done["idempotencyKey"].as_str().unwrap().to_string();
+    restart(&state);
+    for given in [None, Some(key.as_str())] {
+        let keyed = StepCall {
+            idempotency_key: given,
+            ..tip_call(&args)
+        };
+        let again = exec(&agent, &keyed, None).await.unwrap();
+        let until = held_until(&again);
+        // An `expiresAt` years ahead holds for the hour at most.
+        assert_about(until, 3600, &json!(1_900_000_000));
+        let finished = chrono::DateTime::parse_from_rfc3339(again["finishedAt"].as_str().unwrap())
+            .unwrap()
+            .timestamp();
+        assert_about(finished, 0, &json!("finishedAt"));
+        let mut expected = done.clone();
+        expected["replayed"] = json!(true);
+        expected["finishedAt"] = again["finishedAt"].clone();
+        expected["heldUntil"] = again["heldUntil"].clone();
+        expected["note"] = json!(format!(
+            "This is the remembered answer of the protocol_execute of step 'tip' that \
+             completed as execution e-1: nothing was prepared, signed or sent for this call. \
+             A matching call (the same args without an `idempotencyKey`, or this key) is \
+             answered this way until {}. To run the step again on purpose, pass a new \
+             `idempotencyKey`.",
+            shown_time(until)
+        ));
+        assert_eq!(again, expected);
+        assert_eq!(again["executionId"], "e-1");
+        assert_eq!(again["transactions"][0]["state"], "confirmed", "{again}");
+        assert!(again["summary"].is_object(), "{again}");
+    }
+    assert!(seen(&state).is_empty(), "{:?}", seen(&state));
 
+    // Held until `expiresAt`, but for 10 minutes at least and an hour at
+    // most: one already past (a clock ahead of the API's), a missing one or
+    // one years ahead holds the run all the same.
+    let in_half_an_hour = crate::dev::unix_now() as i64 + 1800;
+    for (expires_at, held_for) in [
+        (json!(1), 600),
+        (Value::Null, 600),
+        (json!("9999-12-31T23:59:59Z"), 3600),
+        (json!(shown_time(in_half_an_hour)), 1800),
+    ] {
+        restart(&state);
+        state.lock().unwrap().expires_at = Some(expires_at.clone());
+        let agent = signing_agent(dir.path(), &origin);
+        exec(&agent, &call, None).await.unwrap();
+        let again = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(again["replayed"], true, "{again}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{expires_at}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{expires_at}");
+        assert_about(held_until(&again), held_for, &expires_at);
+    }
+
+    // After its hold (1 s here) a matching call runs again, and the run is
+    // forgotten once any call is made.
+    restart(&state);
+    let mut agent = signing_agent(dir.path(), &origin);
+    agent.hold = (Duration::from_secs(1), Duration::from_secs(1));
+    exec(&agent, &call, None).await.unwrap();
+    assert_eq!(agent.held.len(), 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let elsewhere = StepCall {
+        instance: Some("i-2"),
+        ..tip_call(&args)
+    };
+    state.lock().unwrap().numbered = true;
+    exec(&agent, &elsewhere, None).await.unwrap();
+    // Only the run just made is held.
+    assert_eq!(agent.held.len(), 1);
+    let anew = exec(&agent, &call, None).await.unwrap();
+    assert!(anew.get("replayed").is_none(), "{anew}");
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 3);
+}
+
+/// The hold runs on the monotonic clock: a held run answers a matching
+/// call until its `until` instant whatever the wall clock said when it
+/// finished, and no longer once that instant has passed.
+#[tokio::test]
+async fn a_hold_ends_on_the_monotonic_clock_whatever_the_wall_clock_says() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let args = json!({});
+    let call = tip_call(&args);
+    exec(&agent, &call, None).await.unwrap();
+
+    // As if the wall clock had read 1970, or the year 9999, at the finish.
+    for wall in [0, 253_402_300_799] {
+        agent.held.get_mut("e-1").unwrap().finished_at = wall;
+        let again = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(again["replayed"], true, "{again}");
+    }
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+
+    // The instant passed: the wall clock stamp does not extend the hold.
+    {
+        let mut held = agent.held.get_mut("e-1").unwrap();
+        held.finished_at = crate::dev::unix_now() as i64;
+        held.until = std::time::Instant::now();
+    }
+    let anew = exec(&agent, &call, None).await.unwrap();
+    assert!(anew.get("replayed").is_none(), "{anew}");
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+}
+
+/// Only a new `idempotencyKey` sends a held step a second time. A call
+/// with a key matches the run with that key alone; a call without one
+/// matches a run with the same args whatever its key, the last to finish
+/// when there are several. A key that names a run with other args is
+/// refused before anything is prepared, and a key must be 1-128 characters.
+#[tokio::test]
+async fn only_a_new_idempotency_key_runs_a_held_step_again() {
+    let (origin, state) = mock_api();
+    state.lock().unwrap().numbered = true;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let args = json!({});
+    let run = |key: Option<&'static str>| {
+        let (agent, args) = (&agent, &args);
+        async move {
+            let call = StepCall {
+                idempotency_key: key,
+                ..tip_call(args)
+            };
+            exec(agent, &call, None).await
+        }
+    };
+    let counts = |state: &Shared| {
+        (
+            sent(state, "POST", "/prepare").len(),
+            sent(state, "POST", "/submit").len(),
+        )
+    };
+
+    let first = run(Some("pay-1")).await.unwrap();
+    assert_eq!(first["executionId"], "e-1", "{first}");
+    assert_eq!(first["idempotencyKey"], "pay-1", "{first}");
+    assert!(first.get("replayed").is_none(), "{first}");
+    // Its key, or no key: the same payment.
+    for given in [Some("pay-1"), None, Some(" pay-1 ")] {
+        let again = run(given).await.unwrap();
+        assert_eq!(again["replayed"], true, "{given:?}: {again}");
+        assert_eq!(again["executionId"], "e-1", "{given:?}: {again}");
+        assert_eq!(again["idempotencyKey"], "pay-1", "{given:?}: {again}");
+    }
+    assert_eq!(counts(&state), (1, 1));
+
+    // A new key: a second payment, on purpose.
+    let second = run(Some("pay-2")).await.unwrap();
+    assert_eq!(second["executionId"], "e-2", "{second}");
+    assert_eq!(second["idempotencyKey"], "pay-2", "{second}");
+    assert!(second.get("replayed").is_none(), "{second}");
+    assert_eq!(counts(&state), (2, 2));
+    // Each key answers for its own run; no key for the last to finish.
+    for (given, execution, key) in [
+        (Some("pay-1"), "e-1", "pay-1"),
+        (Some("pay-2"), "e-2", "pay-2"),
+        (None, "e-2", "pay-2"),
+    ] {
+        let again = run(given).await.unwrap();
+        assert_eq!(again["replayed"], true, "{given:?}: {again}");
+        assert_eq!(again["executionId"], execution, "{given:?}: {again}");
+        assert_eq!(again["idempotencyKey"], key, "{given:?}: {again}");
+    }
+    assert_eq!(counts(&state), (2, 2));
+
+    // A key that names a run with other args.
+    let other_args = json!({ "amount": "2" });
+    let reused = StepCall {
+        idempotency_key: Some("pay-1"),
+        ..tip_call(&other_args)
+    };
+    let error = exec(&agent, &reused, None).await.unwrap_err();
+    let refused = error.downcast_ref::<StepBusy>().expect("refused");
+    assert_eq!(refused.code, "idempotency-key-reused");
+    assert_eq!(refused.execution_id.as_deref(), Some("e-1"));
+    assert_eq!(
+        error.to_string(),
+        "`idempotencyKey` pay-1 already names a protocol_execute of step 'tip' with other args \
+         ({}) in this a4 mcp session; nothing was prepared or signed for this call. Repeat \
+         that call to get its answer, or pass a new `idempotencyKey` to run the step with \
+         these args."
+    );
+    assert_eq!(counts(&state), (2, 2));
+    // Other args without a key are another operation.
+    let third = exec(&agent, &tip_call(&other_args), None).await.unwrap();
+    assert_eq!(third["executionId"], "e-3", "{third}");
+    assert!(third.get("replayed").is_none(), "{third}");
+
+    let long = "k".repeat(129);
+    for bad in ["", "  ", long.as_str()] {
+        let call = StepCall {
+            idempotency_key: Some(bad),
+            ..tip_call(&args)
+        };
+        let error = exec(&agent, &call, None).await.unwrap_err();
+        assert!(error.downcast_ref::<InvalidArgs>().is_some(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "`idempotencyKey` must be 1-128 characters"
+        );
+    }
+    assert_eq!(counts(&state), (3, 3));
+}
+
+/// Every `protocol_execute` answer names the key the operation ran under,
+/// the caller's or a generated one: a refusal before or after the prepare,
+/// a guard rejection, an unsettled answer and the one that resumes it, and
+/// an unknown submit's error.
+#[tokio::test]
+async fn every_execute_answer_carries_its_idempotency_key() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let args = json!({});
+    let call = tip_call(&args);
+    let generated = |answer: &Value| {
+        let key = answer["idempotencyKey"].as_str().unwrap_or_default();
+        assert!(key.starts_with("mcp-"), "{answer}");
+        key.to_string()
+    };
+
+    // Refused for its deployment, before anything is prepared.
+    let elsewhere = crate::deadline::watchdog(
+        Duration::from_secs(10),
+        agent.execute(&hosted(Some("d-2")), &call, None, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(elsewhere["state"], "refused", "{elsewhere}");
+    generated(&elsewhere);
+    // Refused by the policy, after the prepare.
+    state.lock().unwrap().sol_out = 20_000_000;
+    let refused = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(refused["state"], "refused", "{refused}");
+    let first = generated(&refused);
+    state.lock().unwrap().sol_out = 0;
+    // Rejected by a guard.
+    let blocked = StepCall {
+        step: "blocked",
+        idempotency_key: Some("mine"),
+        ..tip_call(&args)
+    };
+    let rejected = exec(&agent, &blocked, None).await.unwrap();
+    assert_eq!(rejected["state"], "rejected", "{rejected}");
+    assert_eq!(rejected["idempotencyKey"], "mine", "{rejected}");
+
+    // Unsettled, then resumed: the key of the run, not a new one.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some(taken("submitting"));
+        guard.intent_answer = Some(taken("submitting"));
+    }
+    let short = Some(Duration::from_millis(600));
+    let pending = exec(&agent, &call, short).await.unwrap();
+    assert_eq!(pending["settled"], false, "{pending}");
+    let key = generated(&pending);
+    assert_ne!(key, first);
+    let resumed = exec(&agent, &call, short).await.unwrap();
+    assert_eq!(resumed["idempotencyKey"], json!(key), "{resumed}");
+
+    // An unknown submit: the error names it too.
+    restart(&state);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((504, Value::Null));
+        guard.intent_answer = Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
+    }
+    let keyed = StepCall {
+        idempotency_key: Some("pay-9"),
+        ..tip_call(&args)
+    };
+    let error = exec(&signing_agent(dir.path(), &origin), &keyed, None)
+        .await
+        .unwrap_err();
+    let unknown = error.downcast_ref::<MaybeSubmitted>().expect("unknown");
+    assert_eq!(unknown.idempotency_key.as_deref(), Some("pay-9"));
+}
+
+/// Nothing another operation does ends a held run. With the answer of a
+/// completed run lost, a run with other args that signs and then fails at
+/// the session mint, is refused by the API, ends `expired`, is refused by
+/// the policy, or completes leaves it held: a retry of the first call is
+/// answered from memory, and it is prepared and sent once in all.
+#[tokio::test]
+async fn nothing_another_operation_does_ends_a_held_run() {
+    let (origin, state) = mock_api();
+    state.lock().unwrap().numbered = true;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let args = json!({});
+    let call = tip_call(&args);
+    let other = |amount: &str| json!({ "amount": amount });
+
+    let done = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["executionId"], "e-1", "{done}");
+    let retry = |after: &'static str| {
+        let (agent, call, state) = (&agent, &call, &state);
+        async move {
+            let again = exec(agent, call, None).await.unwrap();
+            assert_eq!(again["replayed"], true, "{after}: {again}");
+            assert_eq!(again["executionId"], "e-1", "{after}: {again}");
+            let prepared = sent(state, "POST", "/prepare")
+                .iter()
+                .filter(|seen| seen.body["args"] == json!({}))
+                .count();
+            assert_eq!(prepared, 1, "{after}");
+            assert_eq!(
+                sent(state, "POST", "/execution-intents/e-1/submit").len(),
+                1,
+                "{after}"
+            );
+        }
+    };
+
+    // Signs, then the session mint for its submit fails: never sent.
+    state.lock().unwrap().mints_left = Some(1);
+    let args_b = other("2");
+    let error = exec(&agent, &tip_call(&args_b), None).await.unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
+    assert!(error.downcast_ref::<StepBusy>().is_none(), "{error}");
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+    state.lock().unwrap().mints_left = None;
+    retry("a failed session mint").await;
+
+    // Signs, and the API refuses the submit with a 4xx.
     state.lock().unwrap().submit_answer = Some((
         400,
         json!({ "error": "bad signature", "code": "intent-invalid" }),
     ));
-    let error = exec(&agent, &other, None).await.unwrap_err();
+    let args_b = other("3");
+    let error = exec(&agent, &tip_call(&args_b), None).await.unwrap_err();
     assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
     assert!(error.downcast_ref::<StepBusy>().is_none(), "{error}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
     assert_eq!(sent(&state, "POST", "/submit").len(), 2);
-
-    // Inside the hold, but the signed run with other args ended it.
     state.lock().unwrap().submit_answer = None;
-    let again = exec(&agent, &call, None).await.unwrap();
-    assert_eq!(again["state"], "completed", "{again}");
-    assert!(again.get("note").is_none(), "{again}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 3);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 3);
+    retry("a refused submit").await;
+
+    // Signs, is taken, and ends `expired`.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some(taken("submitting"));
+        guard.intent_answer = Some((200, json!({ "state": "expired", "transactions": [] })));
+    }
+    let args_b = other("4");
+    let expired = exec(&agent, &tip_call(&args_b), None).await.unwrap();
+    assert_eq!(expired["state"], "expired", "{expired}");
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = None;
+        guard.intent_answer = None;
+    }
+    retry("an expired run").await;
+
+    // Refused by the policy before it signs.
+    state.lock().unwrap().sol_out = 20_000_000;
+    let args_b = other("5");
+    let refused = exec(&agent, &tip_call(&args_b), None).await.unwrap();
+    assert_eq!(refused["state"], "refused", "{refused}");
+    state.lock().unwrap().sol_out = 0;
+    retry("a policy refusal").await;
+
+    // Completes: both runs are held, each answering its own call.
+    let args_b = other("6");
+    let fresh = exec(&agent, &tip_call(&args_b), None).await.unwrap();
+    assert_eq!(fresh["state"], "completed", "{fresh}");
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
+    retry("a completed run").await;
+    let again = exec(&agent, &tip_call(&args_b), None).await.unwrap();
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["executionId"], fresh["executionId"], "{again}");
 }
 
 /// A run answering for an unsettled execution names that execution to a
@@ -1694,17 +2027,27 @@ async fn a_resumed_run_names_its_execution_while_it_waits() {
 /// without naming one.
 #[tokio::test]
 async fn a_running_call_without_an_execution_id_names_none() {
-    let (origin, _state) = mock_api();
+    let (origin, state) = mock_api();
     let dir = tempfile::tempdir().unwrap();
     let agent = signing_agent(dir.path(), &origin);
     let args = json!({});
     let call = tip_call(&args);
-    exec(&agent, &call, None).await.unwrap();
-    let key = agent.steps.iter().next().unwrap().key().clone();
+    // Leave a run unsettled, then mark it as running again.
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some(taken("submitting"));
+        guard.intent_answer = Some(taken("submitting"));
+    }
+    exec(&agent, &call, Some(Duration::from_millis(600)))
+        .await
+        .unwrap();
+    let key = agent.active.iter().next().unwrap().key().clone();
     for running in [None, Some(String::new())] {
-        agent
-            .steps
-            .insert(key.clone(), StepRun::InFlight(running.clone()));
+        {
+            let mut run = agent.active.get_mut(&key).unwrap();
+            run.running = true;
+            run.execution_id.clone_from(&running);
+        }
         let error = exec(&agent, &call, None).await.unwrap_err();
         let busy = error.downcast_ref::<StepBusy>().expect("busy");
         assert_eq!(busy.code, "step-in-flight");
@@ -1719,11 +2062,8 @@ async fn a_running_call_without_an_execution_id_names_none() {
 /// unknown submit, or a wait that ended first) answers for that execution
 /// instead of preparing and signing a new one: the transactions are sent
 /// once, or, while the API has not taken them, the same signed bytes are
-/// sent again. Once it completed, the same args get its answer again until
-/// its `expiresAt`, but for at least 10 minutes and at most an hour after
-/// it completed on this server's clock, whatever the `expiresAt` says,
-/// unless a run with other args signs first; other args, or the same args
-/// after then, execute again.
+/// sent again. Once it completed it is held, like a run that completed at
+/// once.
 #[tokio::test]
 async fn running_protocol_execute_again_never_submits_a_step_twice() {
     let (origin, state) = mock_api();
@@ -1754,46 +2094,31 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     let result = exec(&agent, &call, None).await.unwrap();
     assert_eq!(result["executionId"], "e-1", "{result}");
     assert_eq!(result["state"], "completed", "{result}");
-    let until = held_until(&result["note"]);
     assert_eq!(
         result["note"],
-        format!(
-            "This answers the previous protocol_execute of this step, which had not settled: \
-             nothing new was prepared or signed. Until {} (this server's clock), running the \
-             step again with the same args answers for this execution, unless a run with other \
-             args signs first (even one the API then refuses), which ends this answer. Other \
-             args, or the same args after then, execute again.",
-            shown_time(until)
-        ),
+        "This answers the previous protocol_execute of this step, which had not settled: \
+         nothing new was prepared or signed.",
         "{result}"
     );
-    // An `expiresAt` years ahead holds for the hour at most.
-    assert_about(until, 3600, &json!(1_900_000_000));
+    assert!(result["summary"].is_object(), "{result}");
+    assert!(result.get("replayed").is_none(), "{result}");
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 
-    // Completed: the same args get that answer again, and nothing is
+    // Completed: a matching call gets that answer again, and nothing is
     // read, prepared or sent.
     restart(&state);
     let again = exec(&agent, &call, None).await.unwrap();
     assert_eq!(again["executionId"], "e-1", "{again}");
     assert_eq!(again["state"], "completed", "{again}");
-    assert_eq!(
-        again["note"],
-        format!(
-            "This answers the last protocol_execute of step 'tip' with these args, which \
-             completed: nothing new was prepared or signed. Until {} (this server's clock), \
-             running the step with the same args answers this way, unless a run with other \
-             args signs first (even one the API then refuses), which ends this answer. Other \
-             args, or the same args after then, execute again.",
-            shown_time(until)
-        ),
-        "{again}"
-    );
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["summary"], result["summary"], "{again}");
+    // An `expiresAt` years ahead holds for the hour at most.
+    assert_about(held_until(&again), 3600, &json!(1_900_000_000));
     assert!(seen(&state).is_empty(), "{:?}", seen(&state));
     // Other args are a new execution.
     let fresh = exec(&agent, &other, None).await.unwrap();
-    assert!(fresh.get("note").is_none(), "{fresh}");
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
 
@@ -1813,15 +2138,20 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     assert_eq!(again["settled"], false, "{again}");
     assert_eq!(again["executionId"], "e-1", "{again}");
     let note = again["note"].as_str().unwrap();
-    assert!(note.contains("until it settles"), "{note}");
-    assert!(!note.contains("Run the step again"), "{note}");
+    assert_eq!(
+        note,
+        "This answers the previous protocol_execute of this step, which has not settled: \
+         nothing new was prepared or signed, and running the step again in this a4 mcp \
+         session answers for this execution until it settles."
+    );
     state.lock().unwrap().intent_answer = Some(taken("completed"));
     let done = exec(&agent, &call, None).await.unwrap();
     assert_eq!(done["state"], "completed", "{done}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
     restart(&state);
-    exec(&agent, &call, None).await.unwrap();
+    let held = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(held["replayed"], true, "{held}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 0);
 
     // Still `prepared` after the unknown submit: running again sends the
@@ -1844,41 +2174,6 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     assert_eq!(submits[0].body, submits[1].body);
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 
-    // Held until `expiresAt`, but for 10 minutes at least and an hour at
-    // most: one already past (a clock ahead of the API's), a missing one or
-    // one years ahead holds the run all the same.
-    let in_half_an_hour = crate::dev::unix_now() as i64 + 1800;
-    for (expires_at, held_for) in [
-        (json!(1), 600),
-        (Value::Null, 600),
-        (json!("9999-12-31T23:59:59Z"), 3600),
-        (json!(shown_time(in_half_an_hour)), 1800),
-    ] {
-        restart(&state);
-        state.lock().unwrap().expires_at = Some(expires_at.clone());
-        let agent = signing_agent(dir.path(), &origin);
-        exec(&agent, &call, None).await.unwrap();
-        let again = exec(&agent, &call, None).await.unwrap();
-        assert_eq!(again["state"], "completed", "{again}");
-        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{expires_at}");
-        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{expires_at}");
-        assert_about(held_until(&again["note"]), held_for, &expires_at);
-    }
-
-    // Completed just before its expiresAt: still held once it passed.
-    restart(&state);
-    state.lock().unwrap().expires_at = Some(json!(crate::dev::unix_now() + 1));
-    let agent = signing_agent(dir.path(), &origin);
-    exec(&agent, &call, None).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let again = exec(&agent, &call, None).await.unwrap();
-    assert!(again["note"]
-        .as_str()
-        .unwrap()
-        .starts_with("This answers the last protocol_execute of step 'tip' with these args"));
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
-
     // First read as completed after its expiresAt passed (the wait ended
     // first, and the run after it found the execution completed): held.
     restart(&state);
@@ -1897,33 +2192,11 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     state.lock().unwrap().intent_answer = Some(taken("completed"));
     let done = exec(&agent, &call, None).await.unwrap();
     assert_eq!(done["state"], "completed", "{done}");
-    assert_about(held_until(&done["note"]), 600, &json!("past"));
     let again = exec(&agent, &call, None).await.unwrap();
-    assert!(again["note"]
-        .as_str()
-        .unwrap()
-        .starts_with("This answers the last protocol_execute of step 'tip' with these args"));
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_about(held_until(&again), 600, &json!("past"));
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
-
-    // After its hold (1 s here) the same args execute again, and the run
-    // is dropped once another step call runs.
-    restart(&state);
-    let mut agent = signing_agent(dir.path(), &origin);
-    agent.completed_hold = (1, 1);
-    exec(&agent, &call, None).await.unwrap();
-    assert_eq!(agent.steps.len(), 1);
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    let elsewhere = StepCall {
-        instance: Some("i-2"),
-        ..tip_call(&args)
-    };
-    exec(&agent, &elsewhere, None).await.unwrap();
-    // Only the run just made is held.
-    assert_eq!(agent.steps.len(), 1);
-    let anew = exec(&agent, &call, None).await.unwrap();
-    assert!(anew.get("note").is_none(), "{anew}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 3);
 
     // Settled without completing (the chain failed it): nothing was done,
     // so the same args run anew.
@@ -1937,7 +2210,7 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     exec(&agent, &call, None).await.unwrap();
     let again = exec(&agent, &call, None).await.unwrap();
     assert_eq!(again["state"], "chain_failed", "{again}");
-    assert!(again.get("note").is_none(), "{again}");
+    assert!(again.get("replayed").is_none(), "{again}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 }
 
@@ -2156,15 +2429,34 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
     let busy = error.downcast_ref::<StepBusy>().expect("busy");
     assert_eq!(busy.code, "step-unsettled");
     assert_eq!(busy.execution_id.as_deref(), Some("e-1"));
+    let key = errors
+        .iter()
+        .find_map(|error| error.downcast_ref::<MaybeSubmitted>())
+        .and_then(|unknown| unknown.idempotency_key.clone())
+        .expect("the unsettled run's key");
     assert_eq!(
         error.to_string(),
-        "Step 'tip' was last run with other args, and its execution e-1 has not settled; \
-         nothing was prepared or signed for this call. Run the step again with its previous \
-         args ({}) to answer for that execution; once that answer, or protocol_submit with its \
-         signed transactions, shows it settled, the step runs with new args. Restarting a4 mcp \
-         clears this guard, so after a restart do not run the step until protocol_intent shows \
-         execution e-1 settled or `expired`."
+        format!(
+            "Step 'tip' was last run as another operation (args {{}}, `idempotencyKey` {key}), \
+             and its execution e-1 has not settled; nothing was prepared or signed for this \
+             call. Repeat that call (the same args without an `idempotencyKey`, or that key) \
+             to answer for that execution; once that answer, or protocol_submit with its \
+             signed transactions, shows it settled, the step runs again. Restarting a4 mcp \
+             clears this guard, so after a restart do not run the step until protocol_intent \
+             shows execution e-1 settled or `expired`."
+        )
     );
+    // The same args under another key are another operation too.
+    let keyed = StepCall {
+        idempotency_key: Some("another"),
+        ..tip_call(&call_args)
+    };
+    let error = agent
+        .execute(&target, &keyed, None, None)
+        .await
+        .unwrap_err();
+    let busy = error.downcast_ref::<StepBusy>().expect("busy");
+    assert_eq!(busy.code, "step-unsettled");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 
     {
@@ -2180,10 +2472,12 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
     run_other().await.unwrap();
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 
-    // Unsettled again: resending its signed transactions with
-    // protocol_submit, as the error says, completes it, so the same args
-    // get that answer and the step runs with other args.
+    // Unsettled again (the held runs forgotten, as after their hold):
+    // resending its signed transactions with protocol_submit, as the
+    // error says, completes it, so a matching call gets that answer and
+    // the step runs with other args.
     restart(&state);
+    agent.held.clear();
     {
         let mut guard = state.lock().unwrap();
         guard.stall = Some(("POST", "/api/execution-intents/e-1/submit"));
@@ -2202,27 +2496,27 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
     assert_eq!(resent["settled"], true, "{resent}");
     let again = run().await.unwrap();
     assert_eq!(again["executionId"], "e-1", "{again}");
-    assert!(again["note"]
-        .as_str()
-        .unwrap()
-        .starts_with("This answers the last protocol_execute of step 'tip' with these args"));
+    assert_eq!(again["replayed"], true, "{again}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 2);
     let fresh = run_other().await.unwrap();
-    assert!(fresh.get("note").is_none(), "{fresh}");
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 
     // A submit the API refused took nothing: the step is free at once.
     restart(&state);
+    agent.held.clear();
     state.lock().unwrap().submit_answer = Some((
         400,
         json!({ "error": "bad signature", "code": "intent-invalid" }),
     ));
     let error = run().await.unwrap_err();
     assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
+    assert!(agent.active.is_empty());
     state.lock().unwrap().submit_answer = None;
     let fresh = run().await.unwrap();
     assert!(fresh.get("note").is_none(), "{fresh}");
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 }
 
@@ -2234,8 +2528,8 @@ async fn a_cancelled_execute_frees_its_step_until_it_signs() {
     let (origin, state) = mock_api();
     let dir = tempfile::tempdir().unwrap();
     let mut agent = signing_agent(dir.path(), &origin);
-    // No hold for completed runs, so the next run is a new execution.
-    agent.completed_hold = (0, 0);
+    // No hold for finished runs, so the next run is a new execution.
+    agent.hold = (Duration::ZERO, Duration::ZERO);
     let call_args = json!({});
     let call = tip_call(&call_args);
     let target = hosted(Some("d-1"));
@@ -2330,13 +2624,7 @@ async fn a_host_cancel_mid_wait_sends_the_step_once() {
 
     // The first call completes; its answer goes nowhere.
     state.lock().unwrap().intent_answer = Some(taken("completed"));
-    eventually("the first call never completed", || {
-        agent
-            .steps
-            .iter()
-            .any(|run| matches!(run.value(), StepRun::Completed { .. }))
-    })
-    .await;
+    eventually("the first call never completed", || !agent.held.is_empty()).await;
 
     // Retried after that: its answer, nothing prepared or sent again.
     session.send(&execute(23)).await;
@@ -2346,13 +2634,7 @@ async fn a_host_cancel_mid_wait_sends_the_step_once() {
         serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["executionId"], "e-1", "{body}");
     assert_eq!(body["state"], "completed", "{body}");
-    assert!(
-        body["note"]
-            .as_str()
-            .unwrap()
-            .starts_with("This answers the last protocol_execute of step 'tip' with these args"),
-        "{body}"
-    );
+    assert_eq!(body["replayed"], true, "{body}");
     // A reply to 21 written after the one to 23 counts too.
     session.drain(Duration::from_millis(500)).await;
     assert!(
@@ -2472,7 +2754,7 @@ async fn execute_refuses_authority_changes_and_uncapped_outflows() {
     let mut agent = ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test");
     // No hold for completed runs, so each run of the step is a new
     // execution.
-    agent.completed_hold = (0, 0);
+    agent.hold = (Duration::ZERO, Duration::ZERO);
     let args = json!({});
     let call = tip_call(&args);
     let target = hosted(Some("d-1"));
