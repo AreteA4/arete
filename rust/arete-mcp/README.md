@@ -231,7 +231,8 @@ No tool call waits on the network forever. Two bounds apply:
   read it with `protocol_intent` and not resubmit, while a 5xx, 408 or 429,
   or a 2xx that names no state (a proxy's page), is read again until the
   wait ends, keeping the last state and noting it in `pollError`.
-  `dev_step` settles any 5xx, 408 or 429 answer to its submit the same
+  `dev_step` settles any 5xx, 408 or 429 answer to its submit, and a 2xx
+  that names no state, the same
   way: taken, the step completes; otherwise its error says why the read
   did not settle it and to wait until `protocol_intent` (`dev: true`)
   shows the execution settled or `expired` before running the step again.

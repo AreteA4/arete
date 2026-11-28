@@ -507,30 +507,34 @@ transaction (`sandbox_invoke`, `protocol_submit`, `protocol_execute`,
 `dev_step`) are never cut off mid-action, and each of their requests and waits
 is bounded. `sandbox_invoke` returns its idempotency key and says to look a
 timed-out action, or one a gateway answered, up with `sandbox_action` and retry
-it only under that key. A `protocol_submit` or `protocol_execute` submit that
-fails in transit, times out, or is answered 5xx, 408 or 429 (with a `code` or
-without) is settled with one read: if the API took it, the call goes on as
-submitted; if the answer said `"submissionState": "not_submitted"`, it is a
-refusal; otherwise it fails with
-`{"code": "submit-outcome-unknown", "retryable": false}`, the `executionId`, its
-`deploymentId` and `expiresAt` and, from `protocol_execute`, the
-`signedTransactions`. A `prepared`
+it only under that key. A `protocol_submit` or `protocol_execute` submit whose
+answer is lost (it fails in transit, times out, is answered 5xx, 408 or 429
+with a `code` or without, or is a 2xx whose body breaks off or names no state)
+is settled with one read: if the API took it, the call goes on as submitted; if
+a 5xx, 408 or 429 said `"submissionState": "not_submitted"`, it is a refusal;
+otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
+the `executionId`, its `deploymentId` and `expiresAt` and, from
+`protocol_execute`, the `signedTransactions` and `idempotencyKey`. A `prepared`
 read does not rule out that it was taken: resend the same signed transactions
 with `protocol_submit`, which cannot land twice, or wait until `protocol_intent`
 shows the execution settled or `expired`, but never prepare and sign the step
 again. Within one `a4 mcp` session (a restart forgets it), `protocol_submit` run
 again reads the execution first and sends it again only while it is still
-`prepared`, and `protocol_execute` runs one call per step at a time (another is
-refused with `step-in-flight`, naming the running call's `executionId` once
-prepared), answers for an unsettled execution when run again with the same
-args, refuses other args with `step-unsettled`, and answers with a completed
-execution when run again with the same args until its `expiresAt`, but for at
-least 10 minutes and at most 1 hour after it completed (this server's clock),
-unless a run with other args signs first (even one the API then refuses), which
-ends that answer; a same-args run after that window executes again. A host that
-gives up on a call (its own timeout, or `notifications/cancelled`) does not stop
-it, and its answer is lost: read the execution with `protocol_intent` before
-running the step again. Once submitted, each status read gets only the time
+`prepared`, and a `protocol_execute` retry never sends a step twice. A call
+matches an earlier run when it passes that run's `idempotencyKey` (every answer
+carries one, generated when none is passed) or no key and the same args. One run
+per step is in flight (another call gets `step-in-flight`) or unsettled (a
+matching call answers for it and any other gets `step-unsettled`, until that
+answer, `protocol_intent` or `protocol_submit` shows it final). A finished run
+that completed, or whose final status does not prove that none of its
+transactions landed, is held until its `expiresAt`, for at least 10 minutes and
+at most 1 hour: a matching call gets its answer again with `replayed: true`,
+whatever other calls did in between. Only a new `idempotencyKey` runs the step
+again, and a key reused with other args is refused with
+`idempotency-key-reused`. A host that gives up on a call (its own timeout, or
+`notifications/cancelled`) does not stop it, and its answer is lost: read the
+execution with `protocol_intent` before running the step again. Once submitted,
+each status read gets only the time
 left of `timeoutSeconds`; one
 that fails, stalls or is refused returns `executionId`, `settled: false` and
 `pollError` (with the status), with a `next` that says to read it with

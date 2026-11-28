@@ -158,26 +158,47 @@ at once). The result has `state` (`completed`, `chain_failed`, `expired`,
 instance) and each transaction's signature. If it has not settled, read it
 later with `protocol_intent`. Do not submit it again. When reading its state
 failed after the submit, `pollError` says why; the transactions were still
-submitted. When the submit's own answer was lost (it failed in transit, or was
-answered 5xx, 408 or 429) and one read cannot show the API took it, the error
-has code `submit-outcome-unknown`, the `executionId`, its `deploymentId` (for
-`protocol_submit`) and its `expiresAt`. A
-read that shows it `prepared` does not mean it was not taken, so never prepare
-and sign the step again: resend the same signed transactions with
-`protocol_submit` (the chain takes a signed transaction once), or wait until
-`protocol_intent` shows the execution settled or `expired`. `protocol_execute`
-puts the transactions it signed in the error as `signedTransactions` for this,
-and, within one `a4 mcp` session, runs one call per step at a time (another is
-refused with `step-in-flight` and the running call's `executionId` once
-prepared), answers for an unsettled execution when run again with the same
-args, and answers with a completed execution when run again with the same args
-until its `expiresAt`, but for at least 10 minutes and at most 1 hour after it
-completed (this server's clock), unless a run with other args signs first (even
-one the API then refuses), which ends that answer; a same-args run after that
-window executes again. A host that gives up on a call does not stop it, and its
-answer is lost: read the execution with `protocol_intent` before running the
-step again. A restarted server forgets all of this, so follow the error's
-guidance after a restart.
+submitted.
+
+When the submit's own answer was lost (it failed in transit, was answered 5xx,
+408 or 429, or was a 2xx whose body broke off or named no state) and one read
+cannot show the API took it, the error has code `submit-outcome-unknown`, the
+`executionId`, its `deploymentId` and its `expiresAt`; from `protocol_execute`
+also the `signedTransactions` it signed and its `idempotencyKey`. A read that
+shows it `prepared` does not mean it was not taken, so never prepare and sign
+the step again: resend the same signed transactions with `protocol_submit` (the
+chain takes a signed transaction once), or wait until `protocol_intent` shows
+the execution settled or `expired`.
+
+### Running a step again
+
+Within one `a4 mcp` session, calling `protocol_execute` again never sends a
+step twice by accident:
+
+- Every answer carries an `idempotencyKey`: yours (1-128 characters), or one
+  generated when you pass none. A call matches an earlier run when it passes
+  that run's key, or passes no key and the same `args`.
+- While a run is in flight, another call for the same step (deployment,
+  instance, step, signer) is refused with `step-in-flight`. A host that gives
+  up on a call does not stop it, and its answer is lost: read the execution
+  with `protocol_intent`.
+- While a run is unsettled (`settled: false`, or `submit-outcome-unknown`), a
+  matching call answers for that execution and any other is refused with
+  `step-unsettled`, until that answer, `protocol_intent` or `protocol_submit`
+  shows the execution final.
+- A finished run is held until its `expiresAt`, for at least 10 minutes and at
+  most 1 hour. A matching call gets its answer again with `replayed: true`,
+  `finishedAt` and `heldUntil`, and nothing is sent. This covers a run that
+  `completed`, and one that ended `chain_failed`, `expired` or `rejected`
+  unless its final status proves that none of its transactions landed (each is
+  `failed`, or was never sent). Nothing another call does ends a hold.
+- To run the step again on purpose, pass a new `idempotencyKey`. A key that
+  already names a run with other `args` is refused with
+  `idempotency-key-reused`.
+
+A restarted server forgets all of this. After a restart follow the last
+answer's guidance: resend the signed transactions with `protocol_submit`, or
+wait until the execution is `expired`, before running the step again.
 
 ## Receipts
 

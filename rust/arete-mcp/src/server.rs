@@ -667,7 +667,7 @@ pub struct ProtocolExecuteArgs {
     /// true`), so after a timeout retry with the same key or with none,
     /// never a new one. A different request under a used key is refused.
     /// Generated when omitted and returned in the result.
-    #[serde(default, rename = "idempotencyKey")]
+    #[serde(default, rename = "idempotencyKey", alias = "idempotency_key")]
     pub idempotency_key: Option<String>,
 }
 
