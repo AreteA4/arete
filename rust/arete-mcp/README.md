@@ -197,8 +197,10 @@ only their tools. `ping`, `account_status`, `rename_agent` and
 | `dev` | `dev_*` |
 
 With no key, when the API can't be reached, or when it reports no
-`commandGroups` list, every tool is listed except the `install` group's
-(`describe_sdk`), which needs the API to report `install`; an empty list
+`commandGroups` list, the group filter leaves every otherwise eligible tool
+listed: the `sandbox_*` tools still need an API key or a valid
+`ARETE_SANDBOX_ID`, and the tool only the `install` group grants
+(`describe_sdk`) still needs the API to report `install`; an empty list
 hides all but the always-listed tools. Hiding is never the gate: a hidden tool
 cannot be called, and the API refuses the calls a listed tool makes that the
 account may not make.

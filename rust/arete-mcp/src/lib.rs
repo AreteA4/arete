@@ -70,8 +70,10 @@ pub async fn serve_stdio_with(
 
     tracing::info!("starting arete mcp stdio server");
     // List only the account's entitlement groups. Without a key, or when the
-    // API can't be reached or reports no `commandGroups` list, every tool is
-    // listed except those only the `install` group grants, and the API
+    // API can't be reached or reports no `commandGroups` list, the group
+    // filter leaves every otherwise eligible tool listed: sandbox tools
+    // still need a key or a valid `ARETE_SANDBOX_ID`, and tools only the
+    // `install` group grants still need the API to report it. The API
     // refuses what the account may not use.
     let api_url = std::env::var("ARETE_API_URL")
         .ok()
