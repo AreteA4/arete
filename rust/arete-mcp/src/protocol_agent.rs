@@ -1115,26 +1115,51 @@ impl ProtocolAgent {
     }
 
     /// Bring what the step calls hold in line with a read of
-    /// `execution_id` on `deployment`, which showed `intent`. Every path
-    /// that reads an execution's state ends here, and it touches only the
-    /// active run that may have sent that execution to that deployment.
-    /// A final state ends the run: it is held when [`must_hold`] says so,
-    /// and the step call is free either way.
-    fn reconcile(&self, deployment: &str, execution_id: &str, intent: &Value) {
-        if !crate::protocol_api::is_final(intent) {
-            return;
+    /// `execution_id` on `deployment`: the intent it showed, or the error
+    /// it failed with. Every path that reads an execution's state ends
+    /// here (`protocol_execute`, `protocol_submit` and `protocol_intent`),
+    /// and it touches only the active run that may have sent that
+    /// execution to that deployment. A final state ends the run: it is held
+    /// when [`must_hold`] says so, and the step call is free either way. So
+    /// does the API no longer knowing the execution
+    /// ([`crate::protocol_api::IntentGone`]) once its `expiresAt` has
+    /// passed, which holds nothing. Returns whether the run ended that way.
+    fn reconcile(
+        &self,
+        deployment: &str,
+        execution_id: &str,
+        read: Result<&Value, &anyhow::Error>,
+    ) -> bool {
+        match read {
+            Ok(intent) if crate::protocol_api::is_final(intent) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<crate::protocol_api::IntentGone>()
+                    .is_some() => {}
+            _ => return false,
         }
         let Some(call) = self.active_call(deployment, execution_id) else {
-            return;
+            return false;
         };
         let dashmap::mapref::entry::Entry::Occupied(active) = self.active.entry(call.clone())
         else {
-            return;
+            return false;
         };
         let run = active.get();
         if !run.sent(deployment, execution_id) {
-            return;
+            return false;
         }
+        let Ok(intent) = read else {
+            let expired = self
+                .executions
+                .get(execution_id)
+                .and_then(|entry| entry.expires_at.as_ref().and_then(unix_seconds))
+                .is_some_and(|at| at < crate::dev::unix_now() as i64);
+            if expired {
+                active.remove();
+            }
+            return expired;
+        };
         if must_hold(intent) {
             let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
             let mut answer = outcome(execution_id, remembered.as_ref(), intent, true);
@@ -1159,6 +1184,25 @@ impl ProtocolAgent {
         }
         // Held first, freed second: a matching call never finds neither.
         active.remove();
+        false
+    }
+
+    /// [`ProtocolApi::taken_state`], reconciled: the one read that settles
+    /// a submit whose outcome is unknown.
+    async fn taken(
+        &self,
+        target: &Target,
+        token: &str,
+        deployment: &str,
+        execution_id: &str,
+    ) -> (Result<Option<Value>>, bool) {
+        let read = target.api.taken_state(token, execution_id).await;
+        let gone = match &read {
+            Ok(Some(state)) => self.reconcile(deployment, execution_id, Ok(state)),
+            Ok(None) => false,
+            Err(error) => self.reconcile(deployment, execution_id, Err(error)),
+        };
+        (read, gone)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1193,7 +1237,7 @@ impl ProtocolAgent {
                 poll_error: None,
             }
         };
-        self.reconcile(deployment, execution_id, &waited.state);
+        self.reconcile(deployment, execution_id, Ok(&waited.state));
         let mut result = outcome(execution_id, remembered, &waited.state, waited.settled);
         if let Some(error) = waited.poll_error {
             result["pollError"] = json!(error);
@@ -1222,10 +1266,18 @@ impl ProtocolAgent {
             .get(execution_id)
             .is_some_and(|entry| entry.sent);
         if sent {
-            match target.api.taken_state(token, execution_id).await {
-                Ok(Some(state)) => return Ok(state),
-                Ok(None) => {}
-                Err(error) => return Err(self.maybe_submitted(execution_id, &error)),
+            match self.taken(target, token, deployment, execution_id).await {
+                (Ok(Some(state)), _) => return Ok(state),
+                (Ok(None), _) => {}
+                // The step call was freed: nothing is left to resend.
+                (Err(error), true) => {
+                    return Err(error.context(format!(
+                        "Execution {execution_id} no longer exists and its expiresAt has \
+                         passed, so its transactions were not sent again; the step is free \
+                         to run again"
+                    )))
+                }
+                (Err(error), false) => return Err(self.maybe_submitted(execution_id, &error)),
             }
         }
         self.executions
@@ -1245,7 +1297,7 @@ impl ProtocolAgent {
             None if error.downcast_ref::<reqwest::Error>().is_some() => false,
             None => return Err(error),
         };
-        match target.api.taken_state(token, execution_id).await {
+        match self.taken(target, token, deployment, execution_id).await.0 {
             Ok(Some(state)) => Ok(state),
             _ if refused => Err(error),
             Ok(None) => Err(self.maybe_submitted(
@@ -1272,7 +1324,9 @@ impl ProtocolAgent {
         })
     }
 
-    /// `protocol_intent`.
+    /// `protocol_intent`. The read is reconciled like every other: a final
+    /// state frees the step call a `protocol_execute` left unsettled with
+    /// this execution.
     pub async fn intent(&self, args: &TargetArgs, execution_id: &str) -> Result<Value> {
         let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
         let target = self.target(args, remembered.as_ref())?;
@@ -1281,7 +1335,10 @@ impl ProtocolAgent {
             .api
             .token(&deployment, &crate::protocol_api::READ_SCOPES)
             .await?;
-        target.api.intent(&token, execution_id).await
+        self.prune_held();
+        let read = target.api.intent(&token, execution_id).await;
+        self.reconcile(&deployment, execution_id, read.as_ref());
+        read
     }
 
     /// `protocol_receipt`: fetch the signed execution receipt of a
@@ -1602,9 +1659,10 @@ impl ProtocolAgent {
                              `idempotencyKey` {}), and its execution {execution} has not \
                              settled; nothing was prepared or signed for this call. Repeat \
                              that call (the same args without an `idempotencyKey`, or that \
-                             key) to answer for that execution; once that answer, or \
-                             protocol_submit with its signed transactions, shows it settled, \
-                             the step runs again. Restarting a4 mcp clears this guard, so \
+                             key) to answer for that execution; once that answer, \
+                             protocol_intent, or protocol_submit with its signed \
+                             transactions, shows it settled, the step runs again. \
+                             Restarting a4 mcp clears this guard, so \
                              after a restart do not run the step until protocol_intent shows \
                              execution {execution} settled or `expired`.",
                             call.step, run.args, run.key

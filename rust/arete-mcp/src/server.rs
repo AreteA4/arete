@@ -3650,7 +3650,12 @@ impl AreteMcp {
                           (`prepared`, `submitting`, `partially_completed`, `completed`, \
                           `chain_failed`, `submitted_unknown`, `expired`, `rejected`) and \
                           per-transaction states and signatures, plus `receiptUrl` when Arete \
-                          issues receipts for the deployment (check one with protocol_receipt)."
+                          issues receipts for the deployment (check one with \
+                          protocol_receipt). When a protocol_execute of this a4 mcp session \
+                          left this execution unsettled, a read that shows it final settles \
+                          that step too: its run is held or cleared as protocol_execute \
+                          describes, and the step is free for other calls. So does a 404 for \
+                          it after its `expiresAt`."
     )]
     async fn protocol_intent(
         &self,
@@ -3730,7 +3735,9 @@ impl AreteMcp {
                           one is unsettled (`settled: false`, or a `submit-outcome-unknown` \
                           error, which carries the `signedTransactions` to resend with \
                           protocol_submit), a matching call answers for that execution \
-                          (`note` says so) and any other is refused with `step-unsettled`. A \
+                          (`note` says so) and any other is refused with `step-unsettled`, \
+                          until that answer, protocol_intent or protocol_submit shows the \
+                          execution final. A \
                           run that completed, or that ended `chain_failed`, `expired` or \
                           `rejected` without its final status proving that none of its \
                           transactions landed (each `failed`, or never sent), is held until \

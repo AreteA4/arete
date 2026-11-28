@@ -391,7 +391,8 @@ impl ProtocolApi {
         Ok(submitted)
     }
 
-    /// The execution intent's current state.
+    /// The execution intent's current state. A 404 with a JSON body, the
+    /// API saying it knows no such execution, fails with [`IntentGone`].
     pub async fn intent(&self, token: &str, execution_id: &str) -> Result<Value> {
         let (status, body) = self
             .api_json(
@@ -402,7 +403,11 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            bail!("Reading execution {execution_id} failed ({status}): {body}");
+            let message = format!("Reading execution {execution_id} failed ({status}): {body}");
+            if status == reqwest::StatusCode::NOT_FOUND && body.is_object() {
+                return Err(anyhow!(IntentGone(message)));
+            }
+            bail!(message);
         }
         Ok(body)
     }
@@ -522,6 +527,19 @@ fn bounded_body(body: &Value) -> String {
         other => other.to_string(),
     })
 }
+
+/// The API answered a read of an execution with a 404 of its own (a JSON
+/// body, not a proxy's page): it knows no such execution.
+#[derive(Debug)]
+pub struct IntentGone(String);
+
+impl std::fmt::Display for IntentGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IntentGone {}
 
 /// A submit answered with a 5xx, 408 or 429, or with a 2xx that names no
 /// intent state: a gateway, or an API that failed after taking the

@@ -2380,6 +2380,155 @@ async fn a_held_run_that_lists_no_transactions_says_any_may_have_landed() {
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 }
 
+/// Every read of an execution is reconciled the same way, `protocol_intent`
+/// included. After a `protocol_execute` that did not wait, reading its
+/// execution as final frees the step: other args run, and a matching call
+/// is answered from memory. A read that is not final, or of another
+/// execution or deployment, changes nothing.
+#[tokio::test]
+async fn reading_a_final_intent_settles_the_step_it_belongs_to() {
+    let (origin, state) = mock_api();
+    state.lock().unwrap().numbered = true;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let call = tip_call(&args);
+    let other_args = json!({ "amount": "2" });
+    let other = tip_call(&other_args);
+    /// `protocol_execute` with `wait: false`.
+    async fn run(agent: &ProtocolAgent, call: &StepCall<'_>) -> Result<Value> {
+        crate::deadline::watchdog(
+            Duration::from_secs(10),
+            agent.execute(&hosted(Some("d-1")), call, Some(false), None),
+        )
+        .await
+    }
+    let no_wait = |call| run(&agent, call);
+    let unsettled = |error: anyhow::Error| {
+        let busy = error.downcast_ref::<StepBusy>().expect("busy");
+        assert_eq!(busy.code, "step-unsettled", "{error}");
+        assert_eq!(busy.execution_id.as_deref(), Some("e-1"));
+    };
+
+    let pending = no_wait(&call).await.unwrap();
+    assert_eq!(pending["executionId"], "e-1", "{pending}");
+    assert_eq!(pending["settled"], false, "{pending}");
+    unsettled(no_wait(&other).await.unwrap_err());
+
+    // Reads that do not concern the run, or do not show it final.
+    agent.intent(&target, "e-9").await.unwrap();
+    unsettled(no_wait(&other).await.unwrap_err());
+    agent.intent(&hosted(Some("d-2")), "e-1").await.unwrap();
+    unsettled(no_wait(&other).await.unwrap_err());
+    state.lock().unwrap().intent_answer = Some(taken("submitting"));
+    agent.intent(&target, "e-1").await.unwrap();
+    unsettled(no_wait(&other).await.unwrap_err());
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+
+    // The read that shows it completed.
+    state.lock().unwrap().intent_answer = None;
+    let read = agent.intent(&target, "e-1").await.unwrap();
+    assert_eq!(read["state"], "completed", "{read}");
+    let fresh = no_wait(&other).await.unwrap();
+    assert_eq!(fresh["executionId"], "e-2", "{fresh}");
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
+    let again = no_wait(&call).await.unwrap();
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["executionId"], "e-1", "{again}");
+    assert_eq!(again["state"], "completed", "{again}");
+    assert!(again["summary"].is_object(), "{again}");
+    assert_eq!(again["idempotencyKey"], pending["idempotencyKey"]);
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+    assert_eq!(sent(&state, "POST", "/submit").len(), 2);
+}
+
+/// An execution the API no longer knows (a 404 of its own) after its
+/// `expiresAt` frees the step it left unsettled, read with
+/// `protocol_intent` or by the matching call itself. Before its
+/// `expiresAt`, or when a proxy answers the 404, the step stays unsettled.
+#[tokio::test]
+async fn an_execution_gone_after_its_expiry_frees_its_step() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let call = tip_call(&args);
+    let other_args = json!({ "amount": "2" });
+    let other = tip_call(&other_args);
+    // A run left unsettled by a call that did not wait, whose execution
+    // then reads as `gone` answers.
+    let unsettled = |expires_at: Value, gone: (u16, Value)| {
+        let (state, origin, target, call, dir) = (&state, &origin, &target, &call, dir.path());
+        async move {
+            restart(state);
+            state.lock().unwrap().expires_at = Some(expires_at);
+            let agent = signing_agent(dir, origin);
+            let pending = agent
+                .execute(target, call, Some(false), None)
+                .await
+                .unwrap();
+            assert_eq!(pending["settled"], false, "{pending}");
+            state.lock().unwrap().intent_answer = Some(gone);
+            agent
+        }
+    };
+    let not_found = || {
+        (
+            404,
+            json!({ "error": "not found", "code": "intent-not-found" }),
+        )
+    };
+    let ahead = json!(crate::dev::unix_now() + 600);
+
+    // Read with protocol_intent: the step is free for other args.
+    let agent = unsettled(json!(1), not_found()).await;
+    let error = agent.intent(&target, "e-1").await.unwrap_err();
+    assert!(error.to_string().contains("(404 Not Found)"), "{error}");
+    assert!(agent.active.is_empty());
+    assert!(agent.held.is_empty());
+    state.lock().unwrap().intent_answer = None;
+    let fresh = exec(&agent, &other, None).await.unwrap();
+    assert!(fresh.get("replayed").is_none(), "{fresh}");
+
+    // Read by the matching call: it says so, and the next one runs anew.
+    let agent = unsettled(json!(1), not_found()).await;
+    let error = exec(&agent, &call, None).await.unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
+    assert!(
+        error.to_string().starts_with(
+            "Execution e-1 no longer exists and its expiresAt has passed, so its \
+             transactions were not sent again; the step is free to run again"
+        ),
+        "{error}"
+    );
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+    state.lock().unwrap().intent_answer = None;
+    let anew = exec(&agent, &call, None).await.unwrap();
+    assert!(anew.get("note").is_none(), "{anew}");
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+
+    // Not yet expired, or not the API's own 404: still unsettled.
+    for (expires_at, gone) in [
+        (ahead, not_found()),
+        (json!(1), (404, json!("<html>no such page</html>"))),
+        (Value::Null, not_found()),
+    ] {
+        let agent = unsettled(expires_at.clone(), gone).await;
+        agent.intent(&target, "e-1").await.unwrap_err();
+        let error = exec(&agent, &other, None).await.unwrap_err();
+        let busy = error.downcast_ref::<StepBusy>().expect("busy");
+        assert_eq!(busy.code, "step-unsettled", "{expires_at}: {error}");
+        let error = exec(&agent, &call, None).await.unwrap_err();
+        assert!(
+            error.downcast_ref::<MaybeSubmitted>().is_some(),
+            "{expires_at}: {error}"
+        );
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{expires_at}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{expires_at}");
+    }
+}
+
 /// Running `protocol_submit` again for an execution whose submit had an
 /// unknown outcome reads it first and sends nothing when the API took it.
 #[tokio::test]
@@ -2606,8 +2755,9 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
             "Step 'tip' was last run as another operation (args {{}}, `idempotencyKey` {key}), \
              and its execution e-1 has not settled; nothing was prepared or signed for this \
              call. Repeat that call (the same args without an `idempotencyKey`, or that key) \
-             to answer for that execution; once that answer, or protocol_submit with its \
-             signed transactions, shows it settled, the step runs again. Restarting a4 mcp \
+             to answer for that execution; once that answer, protocol_intent, or \
+             protocol_submit with its signed transactions, shows it settled, the step runs \
+             again. Restarting a4 mcp \
              clears this guard, so after a restart do not run the step until protocol_intent \
              shows execution e-1 settled or `expired`."
         )
