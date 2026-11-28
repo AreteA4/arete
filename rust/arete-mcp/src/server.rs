@@ -5107,7 +5107,10 @@ impl AreteMcp {
 
     /// `opening` a stack connection, abandoned after the connect bound: a
     /// stalled token request or WebSocket handshake fails the call, and
-    /// dropping `opening` stops the connection task.
+    /// dropping `opening` stops the connection task. The error names the
+    /// connection's origin, not a request to it: whichever step stalled (a
+    /// sandbox session request to the API, the handshake or its retries),
+    /// it is opening the connection that did not finish.
     async fn open_within(
         &self,
         url: &str,
@@ -5115,7 +5118,16 @@ impl AreteMcp {
     ) -> Result<Result<String, AreteError>, McpError> {
         tokio::time::timeout(self.connect_timeout, opening)
             .await
-            .map_err(|_| timed_out_error(&deadline::TimedOut::new(url, self.connect_timeout), None))
+            .map_err(|_| {
+                McpError::internal_error(
+                    format!(
+                        "opening the connection to {} did not finish within {:?}",
+                        deadline::origin(url),
+                        self.connect_timeout
+                    ),
+                    Some(json!({ "code": "request-timeout", "retryable": true })),
+                )
+            })
     }
 
     /// `problem` as a tool error. A problem whose recovery is a claim link
@@ -8609,7 +8621,11 @@ mod deadline_tests {
         );
         assert_eq!(
             error.message,
-            format!("request to {origin} timed out after 300ms")
+            format!("opening the connection to {origin} did not finish within 300ms")
+        );
+        assert_eq!(
+            error.data,
+            Some(json!({"code": "request-timeout", "retryable": true}))
         );
         assert!(!format!("{error:?}").contains("a4_sk_"), "{error:?}");
     }

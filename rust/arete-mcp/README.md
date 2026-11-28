@@ -180,8 +180,10 @@ No tool call waits on the network forever. Two bounds apply:
   opening a stack connection with `connect`, fails after 30 s (the CLI's
   default), with connecting, TLS, headers and the whole body counted
   together. The error is a JSON-RPC error whose message reads
-  `request to <origin> timed out after 30s` (the origin only: no path,
-  query or key) and whose `data` is
+  `request to <origin> timed out after 30s`, or for `connect`
+  `opening the connection to <origin> did not finish within 30s`,
+  whichever step of opening it stalled (the origin only: no path, query or
+  key), and whose `data` is
   `{"code": "request-timeout", "retryable": true}`. The account writes
   `rename_agent` and `create_claim_link` may have been applied before
   their reply stalled, so theirs carries `"retryable": false` and adds what
