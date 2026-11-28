@@ -3731,7 +3731,10 @@ impl AreteMcp {
                           error, which carries the `signedTransactions` to resend with \
                           protocol_submit), a matching call answers for that execution \
                           (`note` says so) and any other is refused with `step-unsettled`. A \
-                          run that completed is held until its `expiresAt`, for at least 10 \
+                          run that completed, or that ended `chain_failed`, `expired` or \
+                          `rejected` without its final status proving that none of its \
+                          transactions landed (each `failed`, or never sent), is held until \
+                          its `expiresAt`, for at least 10 \
                           minutes and at most 1 hour: a matching call gets its answer again \
                           with `replayed: true`, `finishedAt` and `heldUntil`, and nothing is \
                           sent. Nothing another call does ends that hold. To run the step \

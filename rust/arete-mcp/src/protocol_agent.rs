@@ -371,9 +371,44 @@ fn outcome(
     result
 }
 
-/// Whether a run whose execution ended as `intent` is held.
+/// The transactions of a finished execution (or of the answer made from
+/// it) that landed or are not proven not to have landed, each as its index
+/// and state; `None` when it lists no transactions, which proves nothing
+/// either way. A transaction is proven not to have landed when it is
+/// reported `failed`, or, in an `expired` or `rejected` execution, was
+/// never sent (it has no `signature`).
+fn unproven(intent: &Value) -> Option<Vec<String>> {
+    let never_sent = matches!(intent["state"].as_str(), Some("expired" | "rejected"));
+    let listed = intent["transactions"]
+        .as_array()
+        .filter(|listed| !listed.is_empty())?;
+    Some(
+        listed
+            .iter()
+            .enumerate()
+            .filter(|(_, transaction)| {
+                let failed = transaction["state"] == "failed";
+                let unsent = never_sent && transaction.get("signature").is_none_or(Value::is_null);
+                !failed && !unsent
+            })
+            .map(|(position, transaction)| {
+                let index = transaction["index"].as_u64().unwrap_or(position as u64);
+                match transaction["state"].as_str() {
+                    Some(state) => format!("{index} (`{state}`)"),
+                    None => index.to_string(),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether a run whose execution ended as `intent` is held: when it
+/// completed, and when it ended otherwise unless its final status proves
+/// that nothing landed (see [`unproven`]). A step of several transactions
+/// can end `chain_failed` with its first transfer confirmed, and running
+/// it again from a fresh prepare would repeat that transfer.
 fn must_hold(intent: &Value) -> bool {
-    intent["state"] == "completed"
+    intent["state"] == "completed" || unproven(intent).is_none_or(|landed| !landed.is_empty())
 }
 
 /// A held run's answer to a matching call: what it answered, marked as a
@@ -384,18 +419,40 @@ fn replayed(step: &str, run: &HeldRun) -> Value {
         run.finished_at
             .saturating_add(run.until.duration_since(run.finished).as_secs() as i64),
     );
+    let execution = answer["executionId"].as_str().unwrap_or_default();
+    let note = if answer["state"] == "completed" {
+        format!(
+            "This is the remembered answer of the protocol_execute of step '{step}' that \
+             completed as execution {execution}: nothing was prepared, signed or sent for \
+             this call. A matching call (the same args without an `idempotencyKey`, or this \
+             key) is answered this way until {held_until}. To run the step again on purpose, \
+             pass a new `idempotencyKey`."
+        )
+    } else {
+        let landed = match unproven(&answer) {
+            Some(landed) if landed.len() == 1 => {
+                format!("Its transaction {} landed or may have", landed[0])
+            }
+            Some(landed) => format!("Its transactions {} landed or may have", landed.join(", ")),
+            None => "Its final status lists no transactions, which does not show that none \
+                     landed"
+                .to_string(),
+        };
+        format!(
+            "This is the remembered answer of the protocol_execute of step '{step}' that \
+             ended `{}` as execution {execution}: nothing was prepared, signed or sent for \
+             this call. {landed}, so do not run the step again as it is: a new run would \
+             send every transaction of the step again. A matching call (the same args \
+             without an `idempotencyKey`, or this key) is answered this way until \
+             {held_until}; only a new `idempotencyKey` runs the step again.",
+            answer["state"].as_str().unwrap_or_default()
+        )
+    };
     answer["replayed"] = json!(true);
     answer["idempotencyKey"] = json!(run.key);
     answer["finishedAt"] = json!(shown_time(run.finished_at));
     answer["heldUntil"] = json!(held_until);
-    answer["note"] = json!(format!(
-        "This is the remembered answer of the protocol_execute of step '{step}' that \
-         completed as execution {}: nothing was prepared, signed or sent for this call. A \
-         matching call (the same args without an `idempotencyKey`, or this key) is answered \
-         this way until {held_until}. To run the step again on purpose, pass a new \
-         `idempotencyKey`.",
-        answer["executionId"].as_str().unwrap_or_default()
-    ));
+    answer["note"] = json!(note);
     answer
 }
 

@@ -2197,21 +2197,187 @@ async fn running_protocol_execute_again_never_submits_a_step_twice() {
     assert_about(held_until(&again), 600, &json!("past"));
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+}
 
-    // Settled without completing (the chain failed it): nothing was done,
-    // so the same args run anew.
-    restart(&state);
+/// A step that did not complete may still have moved something. A
+/// two-transaction step whose first transaction confirmed and whose second
+/// failed ends `chain_failed`: its run is held, and a matching call is
+/// answered from memory with the per-transaction outcomes and a note that
+/// names what landed, so the step is prepared and sent once. Only a new
+/// `idempotencyKey` runs it again. A step whose every transaction is
+/// reported failed is not held, and runs again.
+#[tokio::test]
+async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({});
+    let call = tip_call(&args);
+    let ends = |state: &Shared, transactions: Value| {
+        restart(state);
+        let mut guard = state.lock().unwrap();
+        guard.numbered = true;
+        guard.submit_answer = Some(taken("submitting"));
+        guard.intent_answer = Some((
+            200,
+            json!({ "state": "chain_failed", "transactions": transactions }),
+        ));
+    };
+    let counts = |state: &Shared| {
+        (
+            sent(state, "POST", "/prepare").len(),
+            sent(state, "POST", "/submit").len(),
+        )
+    };
+
+    let partly = json!([
+        { "index": 0, "signature": "sig-0", "state": "confirmed" },
+        { "index": 1, "signature": "sig-1", "state": "failed", "error": "custom program error: 0x1" },
+    ]);
+    ends(&state, partly.clone());
+    let agent = signing_agent(dir.path(), &origin);
+    let failed = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(failed["state"], "chain_failed", "{failed}");
+    assert_eq!(failed["settled"], true, "{failed}");
+    assert!(failed.get("replayed").is_none(), "{failed}");
+    for given in [None, failed["idempotencyKey"].as_str()] {
+        let keyed = StepCall {
+            idempotency_key: given,
+            ..tip_call(&args)
+        };
+        let again = exec(&agent, &keyed, None).await.unwrap();
+        assert_eq!(again["replayed"], true, "{again}");
+        assert_eq!(again["executionId"], "e-1", "{again}");
+        assert_eq!(again["state"], "chain_failed", "{again}");
+        assert_eq!(again["transactions"], partly, "{again}");
+        assert_eq!(
+            again["note"],
+            format!(
+                "This is the remembered answer of the protocol_execute of step 'tip' that \
+                 ended `chain_failed` as execution e-1: nothing was prepared, signed or sent \
+                 for this call. Its transaction 0 (`confirmed`) landed or may have, so do not \
+                 run the step again as it is: a new run would send every transaction of the \
+                 step again. A matching call (the same args without an `idempotencyKey`, or \
+                 this key) is answered this way until {}; only a new `idempotencyKey` runs \
+                 the step again.",
+                again["heldUntil"].as_str().unwrap()
+            ),
+            "{again}"
+        );
+    }
+    assert_eq!(counts(&state), (1, 1));
+    // On purpose: the whole step again.
+    let keyed = StepCall {
+        idempotency_key: Some("again-on-purpose"),
+        ..tip_call(&args)
+    };
+    let anew = exec(&agent, &keyed, None).await.unwrap();
+    assert_eq!(anew["executionId"], "e-2", "{anew}");
+    assert!(anew.get("replayed").is_none(), "{anew}");
+    assert_eq!(counts(&state), (2, 2));
+
+    // Every transaction failed: nothing landed, so the step runs again.
+    ends(
+        &state,
+        json!([
+            { "index": 0, "signature": "sig-0", "state": "failed", "error": "blockhash not found" },
+            { "index": 1, "signature": "sig-1", "state": "failed" },
+        ]),
+    );
+    let agent = signing_agent(dir.path(), &origin);
+    let failed = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(failed["state"], "chain_failed", "{failed}");
+    assert!(agent.held.is_empty());
+    assert!(agent.active.is_empty());
+    let again = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(again["executionId"], "e-2", "{again}");
+    assert!(again.get("replayed").is_none(), "{again}");
+    assert_eq!(counts(&state), (2, 2));
+}
+
+/// A finished run is held unless its final status proves nothing landed:
+/// every transaction it lists is reported `failed`, or, when it ended
+/// `expired` or `rejected`, was never sent. A status that lists no
+/// transactions, or a transaction in any other state, proves nothing.
+#[test]
+fn only_proof_that_nothing_landed_frees_a_finished_run() {
+    let sent = |state: &str| json!({ "index": 0, "signature": "sig", "state": state });
+    let unsent = json!({ "index": 0, "signature": null, "state": "prepared" });
+    let cases = [
+        ("completed", json!([sent("confirmed")]), true),
+        ("completed", json!([]), true),
+        (
+            "chain_failed",
+            json!([sent("confirmed"), sent("failed")]),
+            true,
+        ),
+        ("chain_failed", json!([sent("failed"), sent("sent")]), true),
+        (
+            "chain_failed",
+            json!([sent("failed"), sent("failed")]),
+            false,
+        ),
+        // A transaction that was never sent proves nothing after a chain
+        // failure: the status then contradicts itself.
+        ("chain_failed", json!([unsent.clone()]), true),
+        ("chain_failed", json!([]), true),
+        ("chain_failed", Value::Null, true),
+        ("expired", json!([unsent.clone()]), false),
+        (
+            "expired",
+            json!([{ "index": 0, "state": "prepared" }]),
+            false,
+        ),
+        ("expired", json!([unsent.clone(), sent("failed")]), false),
+        ("expired", json!([unsent.clone(), sent("sent")]), true),
+        ("expired", json!([sent("pending")]), true),
+        ("expired", json!([]), true),
+        ("rejected", json!([unsent.clone()]), false),
+        ("rejected", json!([sent("confirmed")]), true),
+        ("rejected", Value::Null, true),
+        ("rejected", json!("not a list"), true),
+    ];
+    for (state, transactions, held) in cases {
+        let intent = json!({ "state": state, "transactions": transactions });
+        assert_eq!(must_hold(&intent), held, "{intent}");
+    }
+    // What a held run that did not complete says landed.
+    let intent = json!({ "state": "chain_failed", "transactions": [
+        sent("confirmed"), { "index": 1, "state": "failed" }, { "signature": "s" },
+    ] });
+    assert_eq!(
+        unproven(&intent),
+        Some(vec!["0 (`confirmed`)".to_string(), "2".to_string()])
+    );
+    assert_eq!(unproven(&json!({ "state": "expired" })), None);
+}
+
+/// A held run that ended without listing its transactions says so, and
+/// still says not to run the step again as it is.
+#[tokio::test]
+async fn a_held_run_that_lists_no_transactions_says_any_may_have_landed() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let args = json!({});
+    let call = tip_call(&args);
     {
         let mut guard = state.lock().unwrap();
         guard.submit_answer = Some(taken("submitting"));
-        guard.intent_answer = Some(taken("chain_failed"));
+        guard.intent_answer = Some((200, json!({ "state": "expired", "transactions": [] })));
     }
-    let agent = signing_agent(dir.path(), &origin);
     exec(&agent, &call, None).await.unwrap();
     let again = exec(&agent, &call, None).await.unwrap();
-    assert_eq!(again["state"], "chain_failed", "{again}");
-    assert!(again.get("replayed").is_none(), "{again}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+    assert_eq!(again["replayed"], true, "{again}");
+    let note = again["note"].as_str().unwrap();
+    assert!(
+        note.contains(
+            "that ended `expired` as execution e-1: nothing was prepared, signed or sent for \
+             this call. Its final status lists no transactions, which does not show that none \
+             landed, so do not run the step again as it is"
+        ),
+        "{note}"
+    );
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 }
 
 /// Running `protocol_submit` again for an execution whose submit had an
