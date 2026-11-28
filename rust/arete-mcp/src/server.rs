@@ -4044,7 +4044,7 @@ impl AreteMcp {
                 .recovery_error(
                     error,
                     Some(
-                        "the rename may have been applied, so check `displayName` with \
+                        "the rename may have been applied, so check `display_name` with \
                          account_status before renaming again",
                     ),
                 )
@@ -8690,7 +8690,8 @@ mod deadline_tests {
 
     /// A write that reached the API and whose reply stalled until the
     /// request deadline may have been applied: its timeout is not called
-    /// retryable and says how to check before running it again.
+    /// retryable and says how to check before running it again, naming a
+    /// key `account_status` returns.
     #[tokio::test]
     async fn a_write_whose_reply_stalls_is_not_called_retryable() {
         let cases = [
@@ -8698,7 +8699,7 @@ mod deadline_tests {
                 "rename_agent",
                 json!({"display_name": "Renamed"}),
                 "PATCH /api/agents/me ",
-                "the rename may have been applied, so check `displayName` with \
+                "the rename may have been applied, so check `display_name` with \
                  account_status before renaming again",
             ),
             (
@@ -8709,7 +8710,27 @@ mod deadline_tests {
                  account_status before creating another",
             ),
         ];
+        // What `account_status` serializes.
+        let status = serde_json::to_value(crate::recovery::AccountStatus {
+            schema_version: 1,
+            id: Some(42),
+            slug: "agent-1".to_string(),
+            display_name: "Agent One".to_string(),
+            status: "active".to_string(),
+            created_at: "2026-09-29T00:00:00Z".to_string(),
+            last_seen_at: None,
+            claim_state: "unclaimed".to_string(),
+            plan: None,
+            entitlement_expires_at: None,
+            trial_access_enabled: false,
+            starter_guidance: None,
+            usage: None,
+            overage: None,
+        })
+        .unwrap();
         for (tool, arguments, request_line, check) in cases {
+            let key = check.split('`').nth(1).expect("the hint names a key");
+            assert!(status.get(key).is_some(), "{tool}: no `{key}` in {status}");
             let (base, seen) = stalling_api();
             let server = AreteMcp {
                 recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", SHORT),

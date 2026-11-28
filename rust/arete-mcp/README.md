@@ -185,7 +185,7 @@ No tool call waits on the network forever. Two bounds apply:
   `{"code": "request-timeout", "retryable": true}`. The account writes
   `rename_agent` and `create_claim_link` may have been applied before
   their reply stalled, so theirs carries `"retryable": false` and adds what
-  to check with `account_status` (`displayName`, `claimState`) before
+  to check with `account_status` (`display_name`, `claimState`) before
   running them again. Every other request these bounds cover is safe to
   repeat: a read, or the short-lived stream token `connect` mints.
   Lookups that only add context keep their 2 s bound, including the claim
