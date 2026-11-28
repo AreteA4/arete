@@ -1053,7 +1053,8 @@ fn reset(state: &Shared) {
 /// Once the signed transactions are sent, a stalled API never costs the
 /// agent the execution id: a stalled status poll returns the execution,
 /// unsettled, with `pollError` and the do-not-resubmit hint, and a submit
-/// that stalls says to read the execution before running the step again.
+/// that stalls and then reads as still `prepared` is an unknown outcome
+/// that names the execution.
 #[tokio::test]
 async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
     let (origin, state) = mock_api();

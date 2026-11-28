@@ -180,12 +180,14 @@ No tool call waits on the network forever. Two bounds apply:
   opening a stack connection with `connect`, fails after 30 s (the CLI's
   default), with connecting, TLS, headers and the whole body counted
   together. The error is a JSON-RPC error whose message reads
-  `request to <origin> timed out after 30s` (the origin only: no path,
-  query or key) and whose `data` is
+  `request to <origin> timed out after 30s`, or for `connect`
+  `opening the connection to <origin> did not finish within 30s`,
+  whichever step of opening it stalled (the origin only: no path, query or
+  key), and whose `data` is
   `{"code": "request-timeout", "retryable": true}`. The account writes
   `rename_agent` and `create_claim_link` may have been applied before
   their reply stalled, so theirs carries `"retryable": false` and adds what
-  to check with `account_status` (`displayName`, `claimState`) before
+  to check with `account_status` (`display_name`, `claimState`) before
   running them again. Every other request these bounds cover is safe to
   repeat: a read, or the short-lived stream token `connect` mints.
   Lookups that only add context keep their 2 s bound, including the claim
@@ -207,12 +209,15 @@ No tool call waits on the network forever. Two bounds apply:
   sandbox, and a dev environment request that renews its token and waits
   for the environment to wake can together outlast it, and are then cut
   off by it.
-  A tool that changes something (the `dev_*` tools that change an
-  environment, `protocol_prepare`, `squads_attach`, `rename_agent`,
-  `create_claim_link`) can still be cut off at its bound, with its change
-  in flight: its timeout reads `<tool> did not finish within <bound>; its
-  change may have been made, so check the state before running it again`
-  and carries `"retryable": false`.
+  Of the tools that change something, the bound can cut off the `dev_*`
+  tools that change an environment, with the change in flight: that
+  timeout reads `<tool> did not finish within <bound>; its change may have
+  been made, so check the state before running it again` and carries
+  `"retryable": false`. `protocol_prepare`, `squads_attach`, `rename_agent`
+  and `create_claim_link` are answered before their bound, by their own
+  request timeouts: the two account writes with the `request-timeout`
+  error above (`"retryable": false`), `protocol_prepare` and
+  `squads_attach` with the error of the request that stalled.
 - **Tools that sign or send.** `sandbox_invoke`, `protocol_submit`,
   `protocol_execute` and `dev_step` have no tool bound, so an action in
   flight is never cut off with a retryable error; each of their requests
@@ -223,14 +228,15 @@ No tool call waits on the network forever. Two bounds apply:
   `sandbox_action` rather than run it under a new key.
   What a `protocol_submit` or `protocol_execute` submit whose answer is
   lost does, and what calling either again does, is in
-  [the next section](#protocol_execute-and-protocol_submit-idempotency-and-recovery).
-  Once submitted, the settle wait (`timeoutSeconds`) gives each
-  status read only the time left; a read that fails, times out or is
-  refused (its status and a short body) ends the wait with `executionId`,
-  `settled: false`, the failure in `pollError` and a `next` that says to
-  read it with `protocol_intent` and not resubmit, while a 5xx, 408 or 429,
-  or a 2xx that names no state (a proxy's page), is read again until the
-  wait ends, keeping the last state and noting it in `pollError`.
+  [the next section](#protocol_execute-and-protocol_submit-idempotency-and-recovery). Once
+  `protocol_submit` or `protocol_execute` has submitted, the settle wait
+  (`timeoutSeconds`) gives each status read only the time left; a read
+  that fails, times out or is refused (its status and a short body) ends
+  the wait with `executionId`, `settled: false`, the failure in
+  `pollError` and a `next` that says to read it with `protocol_intent` and
+  not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
+  proxy's page), is read again until the wait ends, keeping the last state
+  and noting it in `pollError`.
   `dev_step` settles any 5xx, 408 or 429 answer to its submit, and a 2xx
   that names no state, the same
   way: taken, the step completes; otherwise its error says why the read

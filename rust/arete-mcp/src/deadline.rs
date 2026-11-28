@@ -48,7 +48,8 @@ pub const SENDING_TOOLS: [&str; 4] = [
 /// dev environment. The tool deadline can abandon one with its change in
 /// flight (a relative `dev_warp`, a `dev_branch`), so its timeout is
 /// answered with `retryable: false` and asks for the state to be checked
-/// before the call is repeated.
+/// before the call is repeated. For the last four the bound sits above
+/// their requests in a row, so those requests' own timeouts answer first.
 pub const CHANGING_TOOLS: [&str; 18] = [
     "dev_wake",
     "dev_sleep",
@@ -139,10 +140,13 @@ impl TimedOut {
 
 impl std::fmt::Display for TimedOut {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // To the millisecond: a bound that is the time left of a wait
+        // would otherwise be shown to the nanosecond.
+        let after = Duration::from_millis((self.after.as_millis() as u64).max(1));
         write!(
             formatter,
-            "request to {} timed out after {:?}",
-            self.origin, self.after
+            "request to {} timed out after {after:?}",
+            self.origin
         )
     }
 }
@@ -206,6 +210,23 @@ mod tests {
         );
         assert_eq!(origin("ws://127.0.0.1:9000/stack"), "ws://127.0.0.1:9000");
         assert_eq!(origin("not a url"), "the configured API");
+    }
+
+    #[test]
+    fn a_timeout_is_shown_to_the_millisecond_at_most() {
+        let shown = |after| TimedOut::new("https://api.arete.run/x", after).to_string();
+        for (after, expected) in [
+            (Duration::from_nanos(59_498_873_612), "59.498s"),
+            (Duration::from_secs(30), "30s"),
+            (Duration::from_millis(100), "100ms"),
+            (Duration::from_micros(1_500), "1ms"),
+            (Duration::from_nanos(300), "1ms"),
+        ] {
+            assert_eq!(
+                shown(after),
+                format!("request to https://api.arete.run timed out after {expected}")
+            );
+        }
     }
 
     #[test]

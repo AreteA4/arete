@@ -4125,7 +4125,7 @@ impl AreteMcp {
                 .recovery_error(
                     error,
                     Some(
-                        "the rename may have been applied, so check `displayName` with \
+                        "the rename may have been applied, so check `display_name` with \
                          account_status before renaming again",
                     ),
                 )
@@ -5188,7 +5188,10 @@ impl AreteMcp {
 
     /// `opening` a stack connection, abandoned after the connect bound: a
     /// stalled token request or WebSocket handshake fails the call, and
-    /// dropping `opening` stops the connection task.
+    /// dropping `opening` stops the connection task. The error names the
+    /// connection's origin, not a request to it: whichever step stalled (a
+    /// sandbox session request to the API, the handshake or its retries),
+    /// it is opening the connection that did not finish.
     async fn open_within(
         &self,
         url: &str,
@@ -5196,7 +5199,16 @@ impl AreteMcp {
     ) -> Result<Result<String, AreteError>, McpError> {
         tokio::time::timeout(self.connect_timeout, opening)
             .await
-            .map_err(|_| timed_out_error(&deadline::TimedOut::new(url, self.connect_timeout), None))
+            .map_err(|_| {
+                McpError::internal_error(
+                    format!(
+                        "opening the connection to {} did not finish within {:?}",
+                        deadline::origin(url),
+                        self.connect_timeout
+                    ),
+                    Some(json!({ "code": "request-timeout", "retryable": true })),
+                )
+            })
     }
 
     /// `problem` as a tool error. A problem whose recovery is a claim link
@@ -8705,7 +8717,11 @@ pub(crate) mod deadline_tests {
         );
         assert_eq!(
             error.message,
-            format!("request to {origin} timed out after 300ms")
+            format!("opening the connection to {origin} did not finish within 300ms")
+        );
+        assert_eq!(
+            error.data,
+            Some(json!({"code": "request-timeout", "retryable": true}))
         );
         assert!(!format!("{error:?}").contains("a4_sk_"), "{error:?}");
     }
@@ -8786,7 +8802,8 @@ pub(crate) mod deadline_tests {
 
     /// A write that reached the API and whose reply stalled until the
     /// request deadline may have been applied: its timeout is not called
-    /// retryable and says how to check before running it again.
+    /// retryable and says how to check before running it again, naming a
+    /// key `account_status` returns.
     #[tokio::test]
     async fn a_write_whose_reply_stalls_is_not_called_retryable() {
         let cases = [
@@ -8794,7 +8811,7 @@ pub(crate) mod deadline_tests {
                 "rename_agent",
                 json!({"display_name": "Renamed"}),
                 "PATCH /api/agents/me ",
-                "the rename may have been applied, so check `displayName` with \
+                "the rename may have been applied, so check `display_name` with \
                  account_status before renaming again",
             ),
             (
@@ -8805,7 +8822,27 @@ pub(crate) mod deadline_tests {
                  account_status before creating another",
             ),
         ];
+        // What `account_status` serializes.
+        let status = serde_json::to_value(crate::recovery::AccountStatus {
+            schema_version: 1,
+            id: Some(42),
+            slug: "agent-1".to_string(),
+            display_name: "Agent One".to_string(),
+            status: "active".to_string(),
+            created_at: "2026-09-29T00:00:00Z".to_string(),
+            last_seen_at: None,
+            claim_state: "unclaimed".to_string(),
+            plan: None,
+            entitlement_expires_at: None,
+            trial_access_enabled: false,
+            starter_guidance: None,
+            usage: None,
+            overage: None,
+        })
+        .unwrap();
         for (tool, arguments, request_line, check) in cases {
+            let key = check.split('`').nth(1).expect("the hint names a key");
+            assert!(status.get(key).is_some(), "{tool}: no `{key}` in {status}");
             let (base, seen) = stalling_api();
             let server = AreteMcp {
                 recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", SHORT),
@@ -9277,14 +9314,15 @@ pub(crate) mod deadline_tests {
         // A sandbox route: the grants listing, a token mint and the call,
         // then a fresh mint and the call again after a stale token.
         let sandbox = |call: Duration| vec![SB, SB, call, SB, call];
-        // One dev environment RPC call: a token mint, a 401 that renews
-        // it, and wake waits until the retries run out.
+        // One dev environment RPC call at its longest: a token mint, a
+        // wake wait after each of the first WAKE_RETRIES attempts, then a
+        // 401 that renews the token, and a last attempt.
         let env_rpc = || {
-            let mut chain = vec![ENV, ENV_RPC, ENV];
-            for _ in 1..WAKE_RETRIES {
+            let mut chain = vec![ENV];
+            for _ in 0..WAKE_RETRIES {
                 chain.extend([ENV_RPC, MAX_RETRY_AFTER]);
             }
-            chain.push(ENV_RPC);
+            chain.extend([ENV_RPC, ENV, ENV_RPC]);
             chain
         };
         // A named dev environment is looked up first.
