@@ -589,8 +589,10 @@ mod tests {
         let (release, released) = watch::channel(false);
         let server = Slow::new(&running, released);
         let started = Arc::clone(&server.tools.started);
-        // A small pipe, so a client that does not read stalls stdout soon.
-        let (client, server_end) = tokio::io::duplex(4 * 1024);
+        // A pipe smaller than any reply, the error standing in for one
+        // included, so the first to be written stalls on a client that does
+        // not read, whichever of the calls it answers.
+        let (client, server_end) = tokio::io::duplex(64);
         let (read, write) = tokio::io::split(server_end);
         let served = tokio::spawn(crate::serve_under(server, read, write, budget.clone()));
         let (client_read, mut client_write) = tokio::io::split(client);

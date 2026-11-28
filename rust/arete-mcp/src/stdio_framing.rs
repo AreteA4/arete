@@ -26,13 +26,15 @@
 //! Each request is tracked until its reply or cancellation, for the framing
 //! its reply must use. At most [`MAX_REQUESTS_IN_FLIGHT`] requests are
 //! passed on whose reply is not yet written: the next one waits, decoded
-//! but not passed on, with the input behind it left undecoded, until a
-//! reply is written or a request cancelled. It is held back rather than
-//! answered with an error: a client that sends its requests in one go
-//! would otherwise get errors for no more than writing faster than the
-//! replies can be written. A message at the front of the input that is not
-//! a request, such as a cancellation, is passed on all the same: no reply
-//! answers it, and a cancellation is how a client frees a place.
+//! but not passed on, until a reply is written or a request cancelled, and
+//! so do the requests behind it, in order, up to [`MAX_HELD_BYTES`] of
+//! them. They are held back rather than answered with an error: a client
+//! that sends its requests in one go would otherwise get errors for no
+//! more than writing faster than the replies can be written. What is not
+//! a request is passed on all the same, from behind the requests held
+//! back too: no reply answers it, and a cancellation is how a client
+//! frees a place. The cancellation of a request still held back drops
+//! it: it is never passed on, and not answered.
 //!
 //! The string ids of the requests awaiting a reply are held to
 //! [`MAX_OUTSTANDING_ID_BYTES`] between them. A request that would exceed
@@ -46,15 +48,17 @@
 //! has come back (see below).
 //!
 //! A stdout the client does not read so holds little. A reply is encoded
-//! only when it is its turn to be written, so one frame exists at a time,
-//! and what waits behind it are the results of at most
+//! only when it is its turn to be written, so one reply's frame exists at
+//! a time (beside at most one error reply of the transport's own), and
+//! what waits behind it are the results of at most
 //! [`MAX_REQUESTS_IN_FLIGHT`] requests. A reply whose JSON is longer than
 //! [`MAX_MESSAGE_BYTES`], the limit on an incoming message, is not encoded
 //! past that: an `Internal error` (code -32603) with its id is written in
 //! its place, and any other message that long is not sent. With stdout
 //! stalled, requests stop being passed on, stdin stops being read once
-//! [`MAX_READ_AHEAD_BYTES`] of it are buffered, and the client's writes
-//! block until it reads again.
+//! [`MAX_HELD_BYTES`] of requests are held back and
+//! [`MAX_READ_AHEAD_BYTES`] more of it are buffered, and the client's
+//! writes block until it reads again.
 //!
 //! Given a [`Budget`] ([`StdioTransport::with_budget`]), the transport also
 //! takes a place under it for each request it passes on, and answers a
@@ -79,18 +83,20 @@
 //! a reply stuck on a stdout the client no longer reads must not hold the
 //! transport, and the places of the replies behind it, open.
 //!
-//! While it waits on stdout, for a place or to write a reply of its own,
-//! `receive` still reads up to [`MAX_READ_AHEAD_BYTES`] of input, without
-//! decoding it, so that it sees the input end if it ends within that; input
-//! past it stays unread, and so does its end, until stdout moves. Once the
-//! input has ended, the transport waits on stdout only while stdout takes
-//! bytes: when nothing has been written for [`EOF_STDOUT_GRACE`], it
-//! reports the end of the stream, dropping the input it holds that was not
-//! passed on, and the session shuts down as on any end of input. A client
-//! that reads late or slowly so still has its requests passed on, and one
-//! that never reads is given up on. The end is reported as soon as all of
-//! the input is passed on: rmcp then gives the replies still to come or to
-//! be written a fixed time of its own.
+//! While it waits on stdout, for a place once the requests held back are
+//! at their bound or to write a reply of its own, `receive` still reads up
+//! to [`MAX_READ_AHEAD_BYTES`] of input, without decoding it, so that it
+//! sees the input end if it ends within that; input past it stays unread,
+//! and so does its end, until stdout moves. Once the input has ended, the
+//! transport waits on stdout only while stdout takes bytes: when it has
+//! taken none for [`EOF_STDOUT_GRACE`], whether the client is not reading
+//! or no handler has had a reply to write in that time, it reports the end
+//! of the stream, dropping the requests it holds back and the input it has
+//! not decoded, and the session shuts down as on any end of input. A
+//! client that starts reading late, or reads slowly, so still has its
+//! requests passed on; one that does not read is given up on. The end is
+//! reported as soon as all of the input is passed on: rmcp then gives the
+//! replies still to come or to be written a fixed time of its own.
 //!
 //! A line longer than [`MAX_MESSAGE_BYTES`], newline included, is dropped
 //! and logged, and so is a framed body longer than that: its bytes are
@@ -150,15 +156,25 @@ pub(crate) const MAX_REQUESTS_IN_FLIGHT: usize = 32;
 /// ones under a [`Budget`] included, with room to spare.
 const MAX_OUTSTANDING_ID_BYTES: usize = 64 * 1024;
 
-/// Input `receive` reads on while it waits on stdout, for a place under
-/// [`MAX_REQUESTS_IN_FLIGHT`] or to write a reply of its own, decoding none
-/// of it, so that it still sees the input end.
+/// Cap on the requests held back for a place under
+/// [`MAX_REQUESTS_IN_FLIGHT`], in the bytes they took on the stream between
+/// them; the request that reaches it is still held. Up to it, the input
+/// behind a request held back is decoded, so that what is not a request, a
+/// cancellation above all, is not stuck behind one.
+const MAX_HELD_BYTES: usize = 64 * 1024;
+
+/// Input `receive` reads on while it waits for a place under
+/// [`MAX_REQUESTS_IN_FLIGHT`] or to write a reply of its own, so that it
+/// still sees the input end. With the requests held back at
+/// [`MAX_HELD_BYTES`], or a reply of its own unwritten, none of it is
+/// decoded.
 const MAX_READ_AHEAD_BYTES: usize = 64 * 1024;
 
 /// How long `receive` waits on a stdout that takes no bytes once stdin has
-/// ended. The wait starts afresh whenever bytes are written, so a client
-/// that reads late or slowly still gets every reply; one that never reads
-/// is given up on after this.
+/// ended, whether the client is not reading or no handler has a reply to
+/// write. The wait starts afresh whenever bytes are written, so a client
+/// that starts reading late, or reads slowly, still has its requests
+/// passed on; one that does not read is given up on after this.
 const EOF_STDOUT_GRACE: Duration = Duration::from_secs(5);
 
 /// Most bytes handed to the output stream in one write. tokio's stdout
@@ -216,9 +232,12 @@ pub struct StdioTransport<R, W> {
     /// Whether the end of the input has been read: `receive` reports it
     /// once what `buf` holds is passed on.
     eof: bool,
-    /// A request decoded while no place under [`MAX_REQUESTS_IN_FLIGHT`]
-    /// was free, with its framing, until one is; see `receive`.
-    held: Option<(ClientJsonRpcMessage, Framing)>,
+    /// The requests decoded while no place under [`MAX_REQUESTS_IN_FLIGHT`]
+    /// was free, oldest first, each with its framing and the bytes it took
+    /// on the stream, until one is; see `receive`.
+    held: VecDeque<(ClientJsonRpcMessage, Framing, usize)>,
+    /// What `held` counts toward [`MAX_HELD_BYTES`].
+    held_bytes: usize,
     /// The places under [`MAX_REQUESTS_IN_FLIGHT`].
     window: Arc<Semaphore>,
     /// A place taken for the next request to be passed on.
@@ -356,7 +375,8 @@ where
             pending: None,
             closed: false,
             eof: false,
-            held: None,
+            held: VecDeque::new(),
+            held_bytes: 0,
             window: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
             place: None,
             places: HashMap::new(),
@@ -528,13 +548,14 @@ where
         self.place.is_some()
     }
 
-    /// Wait for a place for the request held back, reading ahead meanwhile
-    /// so that the end of the input is still seen: once it is, the wait is
-    /// given up when stdout has stalled (see `stalled`), as then no reply
-    /// is being written that would free a place. `false` if it was given
-    /// up, or the input failed. Cancel safe: a place is kept in `place` in
-    /// the poll that takes it.
-    async fn wait_for_place(&mut self) -> bool {
+    /// Wait for a place for the oldest request held back, reading ahead
+    /// meanwhile so that the end of the input is still seen: once it is,
+    /// the wait is given up when stdout has stalled (see `stalled`), as
+    /// then no reply is written that would free a place. With `or_input`,
+    /// the wait is also over once more input is read, for `receive` to
+    /// decode. `false` if it was given up, or the input failed. Cancel
+    /// safe: a place is kept in `place` in the poll that takes it.
+    async fn wait_for_place(&mut self, or_input: bool) -> bool {
         loop {
             if self.take_place() {
                 self.eof_wait_since = None;
@@ -557,9 +578,13 @@ where
                         tracing::error!("error reading the stream: {error}");
                         return false;
                     }
+                    if or_input {
+                        return true;
+                    }
                 }
                 () = Self::stalled(&mut self.eof_wait_since, &self.progress), if self.eof => {
                     tracing::warn!(
+                        held = self.held.len(),
                         unread_bytes = self.buf.len(),
                         "stdin ended and stdout took nothing for {EOF_STDOUT_GRACE:?}: \
                          ending the session without the requests held back"
@@ -693,7 +718,12 @@ where
                     &notification.notification
                 {
                     if let Some(id) = &cancelled.params.request_id {
-                        self.untrack(id);
+                        if self.untrack(id).is_none() && self.unhold(id) {
+                            // It was never passed on: there is nothing to
+                            // cancel, and no reply to come.
+                            tracing::debug!("dropping a request cancelled while it was held back");
+                            return false;
+                        }
                         // No reply will be written for it.
                         self.places.remove(id);
                         // rmcp would drop the reply of a request it saw
@@ -726,6 +756,20 @@ where
             .position(|(tracked, _)| tracked == id)?;
         self.id_bytes -= id_bytes(id);
         self.requests.remove(at).map(|(_, framing)| framing)
+    }
+
+    /// Forget the oldest request held back with the id `id`, if there is
+    /// one: `true` if so.
+    fn unhold(&mut self, id: &RequestId) -> bool {
+        let Some(at) = self.held.iter().position(
+            |(held, ..)| matches!(held, JsonRpcMessage::Request(request) if request.id == *id),
+        ) else {
+            return false;
+        };
+        if let Some((.., bytes)) = self.held.remove(at) {
+            self.held_bytes -= bytes;
+        }
+        true
     }
 }
 
@@ -789,18 +833,26 @@ where
             if !self.flush_pending().await {
                 return None;
             }
-            if self.closed {
-                return None;
-            }
-            if self.held.is_some() {
-                if !self.wait_for_place().await {
-                    return None;
-                }
-                // Taken only now, with no await before it is passed on: a
-                // call dropped while it waited left the request held.
-                let (mut message, framing) = self.held.take()?;
+            // The oldest request held back goes first, once a place is
+            // free. It is taken with no await before it is passed on: a
+            // call dropped while it waited left the request held.
+            if !self.held.is_empty() && self.take_place() {
+                self.eof_wait_since = None;
+                let (mut message, framing, bytes) = self.held.pop_front()?;
+                self.held_bytes -= bytes;
                 if self.track(&mut message, framing) {
                     return Some(message);
+                }
+                continue;
+            }
+            // Nothing more is decoded: the stream is closed, or the requests
+            // held back take all the room they may.
+            if self.closed || self.held_bytes >= MAX_HELD_BYTES {
+                if self.held.is_empty() {
+                    return None;
+                }
+                if !self.wait_for_place(false).await {
+                    return None;
                 }
                 continue;
             }
@@ -831,10 +883,15 @@ where
                         Ok(mut message) => {
                             self.buf.drain(..end);
                             self.last_seen = framing;
-                            if matches!(message, JsonRpcMessage::Request(_)) && !self.take_place() {
-                                // No place is free: the request waits here,
-                                // and the input behind it undecoded.
-                                self.held = Some((message, framing));
+                            if matches!(message, JsonRpcMessage::Request(_))
+                                && (!self.held.is_empty() || !self.take_place())
+                            {
+                                // No place is free, or older requests wait
+                                // for one: this one waits behind them, and
+                                // the input behind it is decoded for what
+                                // is not a request.
+                                self.held_bytes += end;
+                                self.held.push_back((message, framing, end));
                                 continue;
                             }
                             if self.track(&mut message, framing) {
@@ -885,6 +942,14 @@ where
                 }
                 Decoded::Incomplete(cursor) => {
                     self.cursor = cursor;
+                    if !self.held.is_empty() {
+                        // More input, or a place for the oldest request
+                        // held back, whichever comes first.
+                        if !self.wait_for_place(true).await {
+                            return None;
+                        }
+                        continue;
+                    }
                     if self.eof {
                         return None;
                     }
@@ -2176,7 +2241,7 @@ mod tests {
         let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
         assert!(waiting.is_err(), "{waiting:?}");
         assert_eq!(transport.requests.len(), MAX_REQUESTS_IN_FLIGHT);
-        assert!(transport.held.is_some());
+        assert_eq!(transport.held.len(), 1);
         assert!(transport.pending.is_none());
 
         // A reply handed over frees no place while its write is stalled.
@@ -2226,7 +2291,67 @@ mod tests {
         assert_eq!(request_id(&transport.receive().await.unwrap()), last + 1);
         let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
         assert!(waiting.is_err(), "{waiting:?}");
-        assert!(transport.held.is_some());
+        assert_eq!(transport.held.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_behind_requests_held_back_is_passed_on_and_frees_a_place() {
+        let last = MAX_REQUESTS_IN_FLIGHT as i64;
+        let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(2))].concat();
+        let (mut stdin, read) = tokio::io::duplex(input.len());
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let (_, write) = tokio::io::split(server);
+        let mut transport = StdioTransport::new(read, write);
+        stdin.write_all(&input).await.unwrap();
+        for id in 1..=last {
+            assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+        }
+        // Two requests wait for a place, and the cancellation behind them
+        // is passed on all the same.
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), transport.receive())
+            .await
+            .expect("a cancellation behind requests held back is passed on")
+            .unwrap();
+        assert!(
+            matches!(cancelled, JsonRpcMessage::Notification(_)),
+            "{cancelled:?}"
+        );
+        // The place it frees goes to the older of the two, and the other
+        // still waits.
+        assert_eq!(request_id(&transport.receive().await.unwrap()), last + 1);
+        let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+        assert_eq!(transport.held.len(), 1);
+        assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
+    }
+
+    #[tokio::test]
+    async fn a_request_cancelled_while_it_is_held_back_is_never_passed_on_or_answered() {
+        let last = MAX_REQUESTS_IN_FLIGHT as i64;
+        let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(last + 1))].concat();
+        let (mut stdin, read) = tokio::io::duplex(input.len());
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (_, write) = tokio::io::split(server);
+        let mut transport = StdioTransport::new(read, write);
+        stdin.write_all(&input).await.unwrap();
+        for id in 1..=last {
+            assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+        }
+        // The cancellation is taken here, with the request it names: no
+        // place was freed, so the other one still waits.
+        let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+        assert_eq!(transport.held.len(), 1);
+        assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
+        // The next place goes to it, and nothing answers the cancelled one.
+        transport.send(reply(1)).await.unwrap();
+        assert_eq!(request_id(&transport.receive().await.unwrap()), last + 2);
+        assert!(transport.held.is_empty());
+        assert_eq!(transport.held_bytes, 0);
+        assert!(transport.pending.is_none());
+        let replies = read_replies(&mut client, 1).await;
+        assert_eq!(replies[0].1["id"], json!(1));
+        assert_eq!(transport.requests.len(), MAX_REQUESTS_IN_FLIGHT);
     }
 
     #[tokio::test]
@@ -2350,6 +2475,13 @@ mod tests {
             Framing::Ndjson,
         );
         assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // The buffer a message is encoded into takes the limit and refuses
+        // the write that would pass it, so nothing over it is ever held.
+        let mut limited = Limited(Vec::new());
+        io::Write::write_all(&mut limited, &vec![b'x'; MAX_MESSAGE_BYTES]).unwrap();
+        let over = io::Write::write(&mut limited, b"x").unwrap_err();
+        assert_eq!(over.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(limited.0.len(), MAX_MESSAGE_BYTES);
     }
 
     /// A transport over `input`, whose end it sees, writing to a stdout
@@ -2448,7 +2580,7 @@ mod tests {
                     waited < EOF_STDOUT_GRACE + Duration::from_secs(1),
                     "{waited:?}"
                 );
-                assert!(transport.held.is_some());
+                assert_eq!(transport.held.len(), 1);
             } else {
                 // All of the input is passed on: nothing to wait for.
                 assert_eq!(waited, Duration::ZERO);
@@ -2558,11 +2690,14 @@ mod tests {
         sent.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn input_behind_a_request_held_back_is_read_ahead_up_to_its_bound_and_no_further() {
-        // Every place taken, then far more input than is read ahead.
+    #[tokio::test(start_paused = true)]
+    async fn input_past_the_places_in_flight_is_held_and_read_ahead_up_to_their_bounds_and_no_further(
+    ) {
+        // Every place taken, then far more requests than are held back
+        // and read ahead.
         let mut input = pings(MAX_REQUESTS_IN_FLIGHT);
-        let flood = line(&ping(0)).repeat(4 * MAX_READ_AHEAD_BYTES / line(&ping(0)).len());
+        let request = line(&ping(0));
+        let flood = request.repeat(4 * (MAX_HELD_BYTES + MAX_READ_AHEAD_BYTES) / request.len());
         input.extend(&flood);
         let (mut stdin, read) = tokio::io::duplex(1024);
         let (_client, server) = tokio::io::duplex(64 * 1024);
@@ -2575,10 +2710,24 @@ mod tests {
         for _ in 0..MAX_REQUESTS_IN_FLIGHT {
             transport.receive().await.unwrap();
         }
+        // The clock is paused: the wait ends once nothing more can be read.
         let waiting = tokio::time::timeout(Duration::from_millis(200), transport.receive()).await;
         assert!(waiting.is_err(), "{waiting:?}");
-        // Read up to the bound, give or take one read, then left in the
-        // pipe: the client's writes block.
+        // Requests are held back up to their bound, the one that reaches
+        // it included.
+        assert!(
+            transport.held_bytes >= MAX_HELD_BYTES,
+            "{}",
+            transport.held_bytes
+        );
+        assert!(
+            transport.held_bytes < MAX_HELD_BYTES + request.len(),
+            "{}",
+            transport.held_bytes
+        );
+        assert_eq!(transport.held.len(), transport.held_bytes / request.len());
+        // Then input is read, undecoded, up to its bound, give or take one
+        // read, and the rest left in the pipe: the client's writes block.
         assert!(
             transport.buf.len() >= MAX_READ_AHEAD_BYTES,
             "{}",

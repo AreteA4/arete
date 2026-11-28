@@ -22,13 +22,16 @@ in its own framing.
 
 A client that does not read stdout is held back rather than buffered for.
 At most 32 requests are passed on whose reply is not yet written: the next
-one waits, neither refused nor run, and the server reads no more of stdin
-than the 64 KiB it reads ahead, until a reply is written or a request
-cancelled. What then waits on stdout is the results of those 32 requests and
-one encoded reply, as a reply is encoded only when it is its turn to be
-written, and the client's own writes block until it reads again. A reply
-over the 16 MiB limit on a message is not sent: its request is answered with
-an `Internal error` (`-32603`) instead.
+ones wait, neither refused nor run, until a reply is written or a request
+cancelled. While they wait the server still reads stdin, so a cancellation,
+or anything else that is not a request, is acted on at once, and a request
+cancelled while it waits is dropped unanswered; once 64 KiB of requests wait
+it decodes no more, reads 64 KiB further ahead and leaves the rest in the
+pipe. What then waits on stdout is the results of those 32 requests and one
+encoded reply, as a reply is encoded only when it is its turn to be written,
+and the client's own writes block until it reads again. A reply over the
+16 MiB limit on a message is not sent: its request is answered with an
+`Internal error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
 32 back at once, but its handler is not stopped: it runs to its end and its
@@ -37,18 +40,20 @@ request keeps a place under that cap until its handler finishes, cancelled
 or not, and until its reply is written or, once cancelled, dropped; a
 cancelled request's id stays taken until then, and a request repeating it is
 answered with `Duplicate request id`. A request past that cap is answered
-with a `Server busy` error without being run, before more input is read.
+with a `Server busy` error without being run, before more input is decoded.
 Cancelling calls to a slow tool so never piles up running handlers, or the
 tasks and memory they hold, and refusals wait on a stalled stdout rather
 than pile up. A handler that panics is answered with an `Internal error`
 (`-32603`) and gives its place back.
 
 Once stdin ends, the server goes on passing on the requests it holds for as
-long as stdout takes bytes. When stdout has taken none for 5 seconds it
-drops what it still holds and ends the session, as it does once all of the
-input is passed on; replies the client leaves unread on stdout are then
-given up after a few seconds and the server exits. Stdin ending is only seen
-within the 64 KiB read ahead: past that, it is seen once stdout moves.
+long as stdout takes bytes. When stdout has taken none for 5 seconds,
+whether the client is not reading or no call has finished in that time, it
+drops the requests it still holds and ends the session, as it does once all
+of the input is passed on; replies still to come, or left unread on stdout,
+are then given up after a few seconds and the server exits. Stdin ending is
+only seen within what is read ahead: past that, it is seen once stdout
+moves.
 
 This crate is a library (`arete_mcp::serve_stdio()`) that the `a4` binary
 links; you do not install it separately.
