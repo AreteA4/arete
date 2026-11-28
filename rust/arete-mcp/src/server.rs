@@ -4506,14 +4506,19 @@ impl AreteMcp {
             "limit_applied": limit,
             "entities": matched,
         });
-        shaped_result(&payload)
+        capped_result(
+            &payload,
+            "Narrow it with `select`, a filter or a smaller `limit`.",
+        )
     }
 
     #[tool(
         description = "Fetch a single entity by key from a subscription's cache. \
-                          Waits up to 5s for the subscription's snapshot (`ready`). To \
-                          read one entity without a subscription, use `read_view` with \
-                          `key`."
+                          Waits up to 5s for the subscription's snapshot (`ready`). An \
+                          entity over the 512 KiB limit for a tool result is refused: \
+                          read the fields you need with `query_entities` and `select`. \
+                          To read one entity without a subscription, use `read_view` \
+                          with `key`."
     )]
     async fn get_entity(
         &self,
@@ -4537,7 +4542,10 @@ impl AreteMcp {
             "found": value.is_some(),
             "data": value,
         });
-        shaped_result(&payload)
+        capped_result(
+            &payload,
+            "Read the fields you need with `query_entities` and `select`.",
+        )
     }
 
     #[tool(description = "List entity keys currently cached for a subscription. \
@@ -4575,7 +4583,10 @@ impl AreteMcp {
             "truncated": truncated,
             "keys": keys,
         });
-        shaped_result(&payload)
+        capped_result(
+            &payload,
+            "Read fewer with `query_entities`, a filter and a smaller `limit`.",
+        )
     }
 
     #[tool(description = "Return up to `n` entities from a subscription's exact \
@@ -4612,7 +4623,11 @@ impl AreteMcp {
             "returned": recent.len(),
             "entities": recent,
         });
-        shaped_result(&payload)
+        capped_result(
+            &payload,
+            "Ask for fewer with a smaller `n`, or read the fields you need with \
+             `query_entities` and `select`.",
+        )
     }
 
     #[tool(description = "List active subscriptions, optionally filtered by connection_id.")]
@@ -4772,7 +4787,7 @@ fn discovery_tool_result(
     });
     let total = text.len() + note.as_ref().map_or(0, String::len);
     if total > MAX_RESPONSE_BYTES {
-        return Err(oversized_result(total));
+        return Err(oversized_result(total, NARROW_SHAPED));
     }
     let mut content = vec![ContentBlock::text(text)];
     content.extend(note.map(ContentBlock::text));
@@ -4794,16 +4809,27 @@ fn first_install_name(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// How a discovery, dev, sandbox or `read_view` result over the cap is made
+/// smaller, as its refusal says.
+const NARROW_SHAPED: &str = "Narrow it (fewer `views`, `sections` or `fields`, a `select`, a \
+     smaller `limit`, or no `full`), or use `a4 explore` on the command line.";
+
+/// `value` as a tool result, if its JSON fits the 512 KiB tool-result cap;
+/// see `capped_result`.
+fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> {
+    capped_result(value, NARROW_SHAPED)
+}
+
 /// `value` as a tool result, if its JSON fits the 512 KiB tool-result cap.
 /// It is serialized into a buffer that holds no more than the cap, so a
-/// value over it is refused, with its size, without ever being held whole
-/// as text.
-fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> {
+/// value over it is refused, with its size and how to make it smaller
+/// (`narrow`), without ever being held whole as text.
+fn capped_result(value: &serde_json::Value, narrow: &str) -> Result<CallToolResult, McpError> {
     let mut text = Capped::default();
     serde_json::to_writer(&mut text, value)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
     if text.bytes > MAX_RESPONSE_BYTES {
-        return Err(oversized_result(text.bytes));
+        return Err(oversized_result(text.bytes, narrow));
     }
     let text = String::from_utf8(text.kept)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -4841,18 +4867,18 @@ impl std::io::Write for Capped {
 /// the bytes actually returned.
 fn bounded_result(text: String) -> Result<CallToolResult, McpError> {
     if text.len() > MAX_RESPONSE_BYTES {
-        return Err(oversized_result(text.len()));
+        return Err(oversized_result(text.len(), NARROW_SHAPED));
     }
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
-/// The refusal for a tool result of `bytes` over [`MAX_RESPONSE_BYTES`].
-fn oversized_result(bytes: usize) -> McpError {
+/// The refusal for a tool result of `bytes` over [`MAX_RESPONSE_BYTES`],
+/// with how to make it smaller.
+fn oversized_result(bytes: usize, narrow: &str) -> McpError {
     McpError::internal_error(
         format!(
             "shaped response is {bytes} bytes, over the {MAX_RESPONSE_BYTES} byte limit for a single \
-             tool result. Narrow it (fewer `views`, `sections` or `fields`, a `select`, a smaller `limit`, \
-             or no `full`), or use `a4 explore` on the command line."
+             tool result. {narrow}"
         ),
         None,
     )
@@ -6504,9 +6530,10 @@ mod explore_args_tests {
 
         // To the byte: a value whose JSON is the cap is returned whole, and
         // one byte more is refused with its size. The stream reads
-        // (`query_entities`, `get_recent`, `get_entity`, `list_entities`,
-        // `read_view`) answer through this, so their entities are held to
-        // the cap as well.
+        // (`query_entities`, `get_recent`, `get_entity`, `list_entities`)
+        // return through `capped_result` as well, each with advice of its
+        // own; no test drives them, as a subscription needs a live
+        // connection.
         let entities = |pad: usize| serde_json::json!({"entities": ["x".repeat(pad)]});
         let envelope = serde_json::to_string(&entities(0)).unwrap().len();
         let fits = shaped_result(&entities(MAX_RESPONSE_BYTES - envelope)).unwrap();
@@ -6525,6 +6552,14 @@ mod explore_args_tests {
         serde_json::to_writer(&mut capped, &entities(4 * MAX_RESPONSE_BYTES)).unwrap();
         assert_eq!(capped.bytes, 4 * MAX_RESPONSE_BYTES + envelope);
         assert!(capped.kept.is_empty());
+
+        // A refusal carries the advice it was given, and no other.
+        let err = capped_result(&oversized, "Ask for fewer.").unwrap_err();
+        assert!(
+            err.message.ends_with("tool result. Ask for fewer."),
+            "{}",
+            err.message
+        );
 
         // Reshaped list, search and vocabulary text is held to the same cap.
         let err = bounded_result("x".repeat(MAX_RESPONSE_BYTES + 1)).unwrap_err();

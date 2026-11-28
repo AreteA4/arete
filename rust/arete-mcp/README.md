@@ -460,8 +460,10 @@ reads the exact membership bound to its `subscription_id`, so keyed or
 windowed subscriptions cannot leak entities from another query on the same
 view. Equivalent subscriptions share one reference-counted wire subscription.
 Like the results of the discovery, dev and sandbox tools, what these four
-return is held to 512 KiB: a larger one is refused, with its size, so narrow
-it with `select`, a filter, or a smaller `limit` or `n`.
+return is held to 512 KiB: a larger one is refused, with its size and how to
+make it smaller. That is `select`, a filter or a smaller `limit` for
+`query_entities`, a smaller `n` for `get_recent`, and `query_entities` with
+`select` in place of a `get_entity` or `list_entities` that is too large.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the
