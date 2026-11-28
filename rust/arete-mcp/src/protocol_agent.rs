@@ -678,21 +678,7 @@ impl ProtocolAgent {
         timeout: Option<Duration>,
     ) -> Result<Value> {
         let token = target.api.token(deployment, &TRANSACTION_SCOPES).await?;
-        let submitted = target
-            .api
-            .submit(&token, execution_id, signed)
-            .await
-            .map_err(|error| {
-                // A refusal is the API's answer; a request that failed in
-                // transit may still have been taken.
-                if error.downcast_ref::<reqwest::Error>().is_none() {
-                    return error;
-                }
-                anyhow!(
-                    "{error:#}. Execution {execution_id} may have been submitted: read it with \
-                     protocol_intent before submitting it or running the step again."
-                )
-            })?;
+        let submitted = target.api.submit(&token, execution_id, signed).await?;
         let waited = if wait.unwrap_or(true) {
             target
                 .api

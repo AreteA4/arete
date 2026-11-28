@@ -996,8 +996,7 @@ fn reset(state: &Shared) {
 
 /// Once the signed transactions are sent, a stalled API never costs the
 /// agent the execution id: a stalled status poll returns the execution,
-/// unsettled, with `pollError` and the do-not-resubmit hint, and a submit
-/// that stalls says to read the execution before running the step again.
+/// unsettled, with `pollError` and the do-not-resubmit hint.
 #[tokio::test]
 async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
     let (origin, state) = mock_api();
@@ -1051,18 +1050,6 @@ async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
     );
     assert!(!result.to_string().contains("a4_sk_test"), "{result}");
     assert!(!result.to_string().contains("session-token"), "{result}");
-
-    state.lock().unwrap().stall = Some(("POST", "/api/execution-intents/e-1/submit"));
-    let error = execute().await.unwrap_err().to_string();
-    assert!(
-        error.ends_with(
-            "Execution e-1 may have been submitted: read it with protocol_intent before \
-             submitting it or running the step again."
-        ),
-        "{error}"
-    );
-    assert!(!error.contains("a4_sk_test"), "{error}");
-    assert!(!error.contains("session-token"), "{error}");
 }
 
 /// `http://<address>` of an RPC that answers every request with a 200

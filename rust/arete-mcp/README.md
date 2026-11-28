@@ -226,9 +226,9 @@ No tool call waits on the network forever. Two bounds apply:
   `pollError` and a `next` that says to read it with `protocol_intent` and
   not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
   proxy's page), is read again until the wait ends, keeping the last state
-  and noting it in `pollError`. A submit request that fails in transit may
-  still have been taken, and its error names the execution to read before
-  running the step again. `dev_step` reports a failed status read after
+  and noting it in `pollError`. A submit request that fails in transit
+  answers with that request's error, and the submit may still have been
+  taken. `dev_step` reports a failed status read after
   its submit with the execution id and "do not resubmit"; a submit request
   it loses in transit is reported as `Submit of '<step>' failed`, so check
   the environment's state before running that step again.

@@ -3576,8 +3576,7 @@ impl AreteMcp {
                           per-transaction states with signatures. When `settled` is false, \
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
-                          the submit. A submit request that fails in transit may still have \
-                          been taken: its error names the execution to read first."
+                          the submit."
     )]
     async fn protocol_submit(
         &self,
