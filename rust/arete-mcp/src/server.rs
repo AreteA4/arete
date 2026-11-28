@@ -4446,7 +4446,9 @@ impl AreteMcp {
                           structured `filters` (LLM-friendly). Both are ANDed. \
                           `select` projects fields by dot-path. `limit` defaults \
                           to 100 and is capped at 1000. Waits up to 5s for the \
-                          subscription's snapshot (`ready`).\n\n\
+                          subscription's snapshot (`ready`). A result over the \
+                          512 KiB limit for a tool result is refused: narrow it \
+                          with `select`, a filter or a smaller `limit`.\n\n\
                           If this returns 0 entities, the view may be empty on this \
                           deployment — consider resubscribing with a different mode \
                           suffix (e.g. /list instead of /state); see the `subscribe` \
@@ -4504,9 +4506,7 @@ impl AreteMcp {
             "limit_applied": limit,
             "entities": matched,
         });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&payload).unwrap_or_default(),
-        )]))
+        shaped_result(&payload)
     }
 
     #[tool(
@@ -4537,9 +4537,7 @@ impl AreteMcp {
             "found": value.is_some(),
             "data": value,
         });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&payload).unwrap_or_default(),
-        )]))
+        shaped_result(&payload)
     }
 
     #[tool(description = "List entity keys currently cached for a subscription. \
@@ -4577,9 +4575,7 @@ impl AreteMcp {
             "truncated": truncated,
             "keys": keys,
         });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&payload).unwrap_or_default(),
-        )]))
+        shaped_result(&payload)
     }
 
     #[tool(description = "Return up to `n` entities from a subscription's exact \
@@ -4589,8 +4585,10 @@ impl AreteMcp {
                           `limit` is accepted as an alias). \
                           Example: {\"subscription_id\": \"sub_1\", \"n\": 10}\n\n\
                           Waits up to 5s for the subscription's snapshot; `ready: false` \
-                          means it has not arrived (check the view id). For a one-off \
-                          read without a subscription, use `read_view`.")]
+                          means it has not arrived (check the view id). Entities that \
+                          come to more than the 512 KiB limit for a tool result are \
+                          refused: ask for fewer. For a one-off read without a \
+                          subscription, use `read_view`.")]
     async fn get_recent(
         &self,
         Parameters(args): Parameters<GetRecentArgs>,
@@ -4614,9 +4612,7 @@ impl AreteMcp {
             "returned": recent.len(),
             "entities": recent,
         });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&payload).unwrap_or_default(),
-        )]))
+        shaped_result(&payload)
     }
 
     #[tool(description = "List active subscriptions, optionally filtered by connection_id.")]
@@ -4798,10 +4794,45 @@ fn first_install_name(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `value` as a tool result, if its JSON fits the 512 KiB tool-result cap.
+/// It is serialized into a buffer that holds no more than the cap, so a
+/// value over it is refused, with its size, without ever being held whole
+/// as text.
 fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string(value)
+    let mut text = Capped::default();
+    serde_json::to_writer(&mut text, value)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-    bounded_result(text)
+    if text.bytes > MAX_RESPONSE_BYTES {
+        return Err(oversized_result(text.bytes));
+    }
+    let text = String::from_utf8(text.kept)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+/// What a result serializes to: kept up to [`MAX_RESPONSE_BYTES`], and
+/// only counted past that.
+#[derive(Default)]
+struct Capped {
+    kept: Vec<u8>,
+    bytes: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes += bytes.len();
+        if self.bytes > MAX_RESPONSE_BYTES {
+            // Nothing kept will be returned.
+            self.kept = Vec::new();
+        } else {
+            self.kept.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Return reshaped text (a brief list, search page or vocabulary) only if it
@@ -6470,6 +6501,30 @@ mod explore_args_tests {
         let oversized = serde_json::json!({"blob": "x".repeat(MAX_RESPONSE_BYTES + 1)});
         let err = shaped_result(&oversized).unwrap_err();
         assert!(err.message.contains("byte limit"), "{}", err.message);
+
+        // To the byte: a value whose JSON is the cap is returned whole, and
+        // one byte more is refused with its size. The stream reads
+        // (`query_entities`, `get_recent`, `get_entity`, `list_entities`,
+        // `read_view`) answer through this, so their entities are held to
+        // the cap as well.
+        let entities = |pad: usize| serde_json::json!({"entities": ["x".repeat(pad)]});
+        let envelope = serde_json::to_string(&entities(0)).unwrap().len();
+        let fits = shaped_result(&entities(MAX_RESPONSE_BYTES - envelope)).unwrap();
+        let text = &fits.content[0].as_text().unwrap().text;
+        assert_eq!(text.len(), MAX_RESPONSE_BYTES);
+        let err = shaped_result(&entities(MAX_RESPONSE_BYTES - envelope + 1)).unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("is {} bytes", MAX_RESPONSE_BYTES + 1)),
+            "{}",
+            err.message
+        );
+
+        // What is over the cap is counted, not kept.
+        let mut capped = Capped::default();
+        serde_json::to_writer(&mut capped, &entities(4 * MAX_RESPONSE_BYTES)).unwrap();
+        assert_eq!(capped.bytes, 4 * MAX_RESPONSE_BYTES + envelope);
+        assert!(capped.kept.is_empty());
 
         // Reshaped list, search and vocabulary text is held to the same cap.
         let err = bounded_result("x".repeat(MAX_RESPONSE_BYTES + 1)).unwrap_err();
