@@ -48,9 +48,10 @@ const SWITCHES = [
   "usebasicparsing",
   "usedefaultcredentials",
 ];
-// `$name = 'literal'` or `$name = "literal"`, alone up to `;`, `|`, `#` or
-// the end of the line.
-const ASSIGNMENT = /\$(\w+)\s*=\s*(?:'([^']*)'|"([^"]*)")(?=\s*(?:$|[;|#]))/g;
+// An assignment to `$name`. The value is captured when it is a simple literal:
+// `'literal'` or `"literal"`, alone up to `;`, `|`, `#` or the end of the line.
+const ASSIGNMENT =
+  /\$(\w+)\s*=(?!=)(?:\s*(?:'([^']*)'|"([^"]*)")(?=\s*(?:$|[;|#])))?/g;
 
 // A file's text, or null when it is binary. Windows PowerShell 5.1's `>` and
 // Out-File write UTF-16LE with a BOM, which contains NUL bytes.
@@ -141,22 +142,25 @@ function cmdletUrl(text) {
   }
 }
 
-// The URLs one logical line fetches with PowerShell: each cmdlet call's URL
-// and the first argument of each WebClient DownloadString/DownloadFile call.
-// A call's arguments are read from at most WINDOW characters after its name,
-// which keeps a line full of cmdlet names or open brackets linear.
+// The URLs one logical line fetches with PowerShell, each with the index of
+// its call: each cmdlet call's URL and the first argument of each WebClient
+// DownloadString/DownloadFile call. A call's arguments are read from at most
+// WINDOW characters after its name, which keeps a line full of cmdlet names
+// or open brackets linear.
 const WINDOW = 1024;
 function fetchedUrls(line) {
   const urls = [];
   for (const m of line.matchAll(CMDLET)) {
     const start = m.index + m[0].length;
     const url = cmdletUrl(line.slice(start, start + WINDOW));
-    if (url !== null) urls.push(url);
+    if (url !== null) urls.push({ index: m.index, url });
   }
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
     const args = line.slice(start, start + WINDOW).trimStart();
-    if (args && args[0] !== ")") urls.push(readValue(args, 0)[0]);
+    if (args && args[0] !== ")") {
+      urls.push({ index: m.index, url: readValue(args, 0)[0] });
+    }
   }
   return urls;
 }
@@ -180,26 +184,31 @@ function isSkipped(file) {
 
 // `file:line: text` for each logical line of `text` that points a PowerShell
 // fetch at a redirecting host. A `$name` URL argument resolves through the
-// simple literal assignments (`$name = 'url'`) anywhere in the same file.
-// Concatenations, environment variables and computed strings are not
-// tracked.
+// nearest preceding assignment to that variable in the same file, as
+// PowerShell does, and only when that assignment is a simple literal
+// (`$name = 'url'`): an earlier or a later value of the variable is not what
+// the call fetches. Concatenations, environment variables and computed
+// strings are not tracked, so a variable last assigned one of those resolves
+// to nothing.
 function offendersIn(file, text) {
   if (isSkipped(file)) return [];
-  const lines = logicalLines(text);
   const vars = new Map();
-  for (const { text: line } of lines) {
-    for (const m of line.matchAll(ASSIGNMENT)) {
-      const name = m[1].toLowerCase();
-      vars.set(name, [...(vars.get(name) ?? []), m[2] ?? m[3]]);
-    }
-  }
   const offenders = [];
-  for (const { line, text: logical } of lines) {
-    const hit = fetchedUrls(logical).some((url) => {
-      const variable = /^\$(\w+)$/.exec(url);
-      const values = variable ? vars.get(variable[1].toLowerCase()) : [url];
-      return (values ?? []).some(isRedirectingHost);
-    });
+  for (const { line, text: logical } of logicalLines(text)) {
+    const steps = [...logical.matchAll(ASSIGNMENT), ...fetchedUrls(logical)];
+    steps.sort((a, b) => a.index - b.index);
+    let hit = false;
+    for (const step of steps) {
+      if (step.url === undefined) {
+        const value = step[2] ?? step[3];
+        if (value === undefined) vars.delete(step[1].toLowerCase());
+        else vars.set(step[1].toLowerCase(), value);
+        continue;
+      }
+      const variable = /^\$(\w+)$/.exec(step.url);
+      const url = variable ? vars.get(variable[1].toLowerCase()) : step.url;
+      if (url !== undefined && isRedirectingHost(url)) hit = true;
+    }
     if (hit) offenders.push(`${file}:${line}: ${logical.trim()}`);
   }
   return offenders;
@@ -277,13 +286,26 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
   assert.ok(performance.now() - started < 5_000);
 });
 
-test("a URL in a simple literal assignment is resolved (concatenations, environment variables and computed strings are not)", () => {
+test("a variable resolves through the nearest preceding simple literal assignment (concatenations, environment variables and computed strings are not resolved)", () => {
   assert.ok(flagged("$u = 'https://arete.run/install.ps1'\nirm $u | iex"));
   assert.ok(flagged('$U = "https://arete.run/install.ps1"\n\nirm -Uri $u'));
   assert.ok(!flagged("$u = 'https://docs.arete.run/install.ps1'\nirm $u"));
   assert.ok(
     !flagged("$site = 'https://arete.run/'\nirm https://docs.arete.run/x"),
   );
+  for (const snippet of [
+    "$url = 'https://docs.arete.run/install.ps1'\n$url = 'https://arete.run/install.ps1'\nirm $url",
+    "$url = 'https://arete.run/install.ps1'; irm $url",
+  ]) {
+    assert.ok(flagged(snippet), snippet);
+  }
+  for (const snippet of [
+    "$url = 'https://arete.run/'\n$url = 'https://docs.arete.run/install.ps1'\nirm $url",
+    "$url = 'https://arete.run/'\n$url = $docs + '/install.ps1'\nirm $url",
+    "irm $url\n$url = 'https://arete.run/install.ps1'",
+  ]) {
+    assert.ok(!flagged(snippet), snippet);
+  }
 });
 
 test("changelogs are not scanned, other files are", () => {
