@@ -2689,6 +2689,16 @@ mod tests {
             "At most 1024 requests may await a reply, with 64 KiB of string ids",
             "`Server busy` error (-32000) with its id, in its framing",
             "`Duplicate request id` error (-32600)",
+            // The cap on running handlers, which a cancelled request
+            // counts toward until its handler finishes.
+            "The request handlers running at once are capped at 1024 too, cancelled requests' included until their handler finishes (a cancelled call is not stopped, only its reply dropped)",
+            "a request past that cap gets the same `Server busy` error before more input is read",
+            // `a4 mcp` serves under that cap, so a cancelled request's id
+            // is held until its reply comes back.
+            "An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped",
+            "a request repeating it gets `Duplicate request id` until then",
+            "A handler that panics is answered with an `Internal error` (-32603)",
+            "Once stdin ends, replies left unread on stdout are given up after a few seconds and the server exits",
             "Nothing but MCP frames is written to stdout; logs go to stderr",
             // Listing conditions: a key for the configured API or a
             // sandbox id (a UUID; else warned and ignored). A saved choice
@@ -2723,6 +2733,9 @@ mod tests {
         ] {
             assert!(long.contains(needle), "{needle:?} missing:\n{long}");
         }
+        // Under the cap on running handlers a cancelled request's id is
+        // not free at once: the help must not say cancelling frees it.
+        assert!(!long.contains("answered or cancelled"), "{long}");
         // `Content-Length` framing is accepted: the help must not say
         // otherwise.
         assert!(!long.contains("not supported"), "{long}");
