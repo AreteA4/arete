@@ -496,7 +496,7 @@ fn hint_for(
             "This Arete API cannot list the sandboxes granted to this agent. Pass `sandbox` with the sandbox id, or set ARETE_SANDBOX_ID to it."
         }
         "sandbox-agent-key-required" => {
-            "A sandbox token is minted with the agent account's secret API key: log in as the agent (`a4 auth login --profile agent --key <a4_ak_...>`). ARETE_API_KEY counts only when no profile is selected, so not under the generated `a4 --profile agent mcp` config."
+            "A sandbox token is minted with the agent account's secret API key: log in for the profile and API this MCP server uses (the `--profile` and `--api-url` / ARETE_API_URL it is launched with). For a config written by `a4 init`, which runs `a4 --profile agent mcp` against the default API: `a4 --profile agent auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected, so not under that config."
         }
         "sandbox-session-invalid" | "sandbox-session-revoked" | "sandbox-session-expired" => {
             "The sandbox token no longer works and could not be renewed. Ask the owner whether this agent's access was revoked."
@@ -986,7 +986,7 @@ impl SandboxClient {
         self.api_key.as_deref().ok_or_else(|| {
             SandboxRefusal::local(
                 "sandbox-agent-key-required",
-                "No API key: log in as the agent (`a4 auth login --profile agent --key <a4_ak_...>`) to use a sandbox. ARETE_API_KEY counts only when no profile is selected, so not under the generated `a4 --profile agent mcp` config.",
+                "No API key: to use a sandbox, log in for the profile and API this MCP server uses (the `--profile` and `--api-url` / ARETE_API_URL it is launched with). For a config written by `a4 init`, which runs `a4 --profile agent mcp` against the default API: `a4 --profile agent auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected, so not under that config.",
             )
         })
     }
@@ -3019,9 +3019,21 @@ pub(crate) mod tests {
         assert_eq!(shown["code"], "sandbox-agent-key-required");
         // Followed literally under the generated `a4 --profile agent mcp`
         // config, "set ARETE_API_KEY" does nothing: the hint leads with the
-        // login and qualifies the environment key.
+        // login and qualifies the environment key. The login that counts
+        // is the one for the profile and API the server uses, so the hint
+        // says that, and gives the `agent` command only as the example for
+        // a config `a4 init` wrote: under another profile or API it would
+        // save a login the server never reads.
         let hint = shown["hint"].as_str().unwrap();
-        assert!(hint.contains("a4 auth login --profile agent"), "{hint}");
+        assert!(
+            hint.contains("log in for the profile and API this MCP server uses"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("For a config written by `a4 init`, which runs `a4 --profile agent mcp` against the default API: `a4 --profile agent auth login --key <a4_ak_...>`"),
+            "{hint}"
+        );
+        assert!(!hint.contains("log in as the agent"), "{hint}");
         assert!(
             hint.contains("ARETE_API_KEY counts only when no profile is selected"),
             "{hint}"
@@ -3036,6 +3048,17 @@ pub(crate) mod tests {
         let client = SandboxClient::from_values(None, None, Some(base));
         let shown = client.list().await.unwrap_err().to_json();
         assert_eq!(shown["code"], "sandbox-agent-key-required");
+        // The refusal made here, before anything is sent, says the same.
+        let error = shown["error"].as_str().unwrap();
+        assert!(
+            error.contains("log in for the profile and API this MCP server uses"),
+            "{error}"
+        );
+        assert!(
+            error.contains("For a config written by `a4 init`, which runs `a4 --profile agent mcp` against the default API: `a4 --profile agent auth login --key <a4_ak_...>`"),
+            "{error}"
+        );
+        assert!(!error.contains("log in as the agent"), "{error}");
         assert!(requests(&seen).is_empty());
     }
 
