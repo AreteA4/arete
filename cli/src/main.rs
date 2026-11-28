@@ -136,13 +136,16 @@ enum Commands {
     /// that framing; it is detected per message, and each request is
     /// answered in the framing it arrived in. Input that is not a message
     /// gets a JSON-RPC parse error, and a header block that cannot be used
-    /// gets one and closes the stream. Requests awaiting a reply are
-    /// capped, and so are the request handlers running at once, cancelled
-    /// requests' included until their handler finishes (a cancelled call is
-    /// not stopped, only its reply dropped): a request past either cap gets
-    /// a `Server busy` error (-32000), so no client can pile up running
-    /// handlers. Nothing but MCP frames is written to stdout; logs go to
-    /// stderr.
+    /// gets one and closes the stream. A client that does not read stdout
+    /// is held back rather than buffered for: at most 32 requests are
+    /// passed on whose reply is not yet written, and the next one waits,
+    /// with the rest of stdin unread, until a reply is written or a request
+    /// cancelled. The request handlers running at once are capped too, at
+    /// 1024, cancelled requests' included until their handler finishes (a
+    /// cancelled call is not stopped, only its reply dropped): a request
+    /// past that cap gets a `Server busy` error (-32000), so no client can
+    /// pile up running handlers. Nothing but MCP frames is written to
+    /// stdout; logs go to stderr.
     Mcp(commands::mcp::McpArgs),
 
     /// Run a protocol locally against a Surfpool fork and drive it (`a4 dev up`)

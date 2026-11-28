@@ -14,26 +14,44 @@ for clients that use it, detected per message and mirrored in each reply;
 stdout carries MCP frames only and logs go to stderr. Input that is not a
 message is answered with a JSON-RPC parse error, and a `Content-Length`
 header block that cannot be used (so where the message ends is unknown) is
-answered with one and then the stream is closed. Requests awaiting a reply
-are capped; one past the cap is answered with a `Server busy` error
-(`-32000`) in its own framing, and one that repeats the id of a request
-awaiting a reply with a `Duplicate request id` error (`-32600`) rather
-than a place under the cap. A cancelled request (`notifications/cancelled`)
-gives back its place under that cap at once, but its handler is not
-stopped: it runs to its end and its reply is dropped. So requests are
-capped a second way too, at 1024: each keeps its place until its handler
-finishes, cancelled or not, and until its reply is written or, once
-cancelled, dropped; a cancelled request's id stays taken until then, and a
-request repeating it is answered with `Duplicate request id`. A request past
-that cap is answered with the same `Server busy` error without being run,
-before more input is read. Cancelling calls to a slow tool so never piles up
-running handlers, or the tasks and memory they hold, and refusals wait on a
-stalled stdout rather than pile up. A handler that panics is answered with
-an `Internal error` (`-32603`) and gives its place back. Once stdin ends,
-replies the client leaves unread on stdout are given up after a few seconds
-and the server exits. This crate is a library
-(`arete_mcp::serve_stdio()`) that the `a4` binary links; you do not install
-it separately.
+answered with one and then the stream is closed. A request that repeats the
+id of one awaiting a reply is answered with a `Duplicate request id` error
+(`-32600`), and one that takes the string ids of the requests awaiting a
+reply past 64 KiB between them with a `Server busy` error (`-32000`), each
+in its own framing.
+
+A client that does not read stdout is held back rather than buffered for.
+At most 32 requests are passed on whose reply is not yet written: the next
+one waits, neither refused nor run, and the server reads no more of stdin
+than the 64 KiB it reads ahead, until a reply is written or a request
+cancelled. What then waits on stdout is the results of those 32 requests and
+one encoded reply, as a reply is encoded only when it is its turn to be
+written, and the client's own writes block until it reads again. A reply
+over the 16 MiB limit on a message is not sent: its request is answered with
+an `Internal error` (`-32603`) instead.
+
+A cancelled request (`notifications/cancelled`) gives its place among those
+32 back at once, but its handler is not stopped: it runs to its end and its
+reply is dropped. So request handlers are capped as well, at 1024: each
+request keeps a place under that cap until its handler finishes, cancelled
+or not, and until its reply is written or, once cancelled, dropped; a
+cancelled request's id stays taken until then, and a request repeating it is
+answered with `Duplicate request id`. A request past that cap is answered
+with a `Server busy` error without being run, before more input is read.
+Cancelling calls to a slow tool so never piles up running handlers, or the
+tasks and memory they hold, and refusals wait on a stalled stdout rather
+than pile up. A handler that panics is answered with an `Internal error`
+(`-32603`) and gives its place back.
+
+Once stdin ends, the server goes on passing on the requests it holds for as
+long as stdout takes bytes. When stdout has taken none for 5 seconds it
+drops what it still holds and ends the session, as it does once all of the
+input is passed on; replies the client leaves unread on stdout are then
+given up after a few seconds and the server exits. Stdin ending is only seen
+within the 64 KiB read ahead: past that, it is seen once stdout moves.
+
+This crate is a library (`arete_mcp::serve_stdio()`) that the `a4` binary
+links; you do not install it separately.
 
 > **Removed:** the standalone `a4-mcp` binary no longer exists as of this
 > version, and the `@usearete/mcp` npm package is deprecated. Update any MCP
@@ -441,6 +459,9 @@ entities separate from protocol v2 query membership. Every query tool below
 reads the exact membership bound to its `subscription_id`, so keyed or
 windowed subscriptions cannot leak entities from another query on the same
 view. Equivalent subscriptions share one reference-counted wire subscription.
+Like the results of the discovery, dev and sandbox tools, what these four
+return is held to 512 KiB: a larger one is refused, with its size, so narrow
+it with `select`, a filter, or a smaller `limit` or `n`.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the
