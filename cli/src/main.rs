@@ -149,9 +149,19 @@ enum Commands {
     /// between them; a request past either limit gets a `Server busy` error
     /// (-32000) with its id, in its framing. A request that repeats the id
     /// of one awaiting a reply gets a `Duplicate request id` error (-32600)
-    /// and takes no room in the budget; an id is free again once its
-    /// request is answered or cancelled. Nothing but MCP frames is written
-    /// to stdout; logs go to stderr.
+    /// and takes no room in the budget. The request handlers running at
+    /// once are capped at 1024 too, cancelled requests' included until
+    /// their handler finishes (a cancelled call is not stopped, only its
+    /// reply dropped): a request past that cap gets the same `Server busy`
+    /// error before more input is read, so no client can pile up running
+    /// handlers. An id is free again once its request is answered; a
+    /// cancelled request's id stays taken, and its bytes counted, until its
+    /// handler's reply comes back and is dropped, and a request repeating
+    /// it gets `Duplicate request id` until then. A handler that panics is
+    /// answered with an `Internal error` (-32603). Once stdin ends, replies
+    /// left unread on stdout are given up after a few seconds and the
+    /// server exits. Nothing but MCP frames is written to stdout; logs go
+    /// to stderr.
     ///
     /// The `sandbox_*` tools appear in `tools/list` under two visibility
     /// conditions. First, an account API key that resolves for the

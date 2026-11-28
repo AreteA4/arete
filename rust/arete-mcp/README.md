@@ -25,9 +25,23 @@ and logged. At most 1024
 requests may await a reply, with 64 KiB of string ids between them; a
 request past either limit gets a `Server busy` error (`-32000`) with its id,
 in its framing. A request that repeats the id of one awaiting a reply gets a
-`Duplicate request id` error (`-32600`) and takes no room in the budget; an
-id is free again once its request is answered or cancelled. stdout carries
-MCP frames only and logs go to stderr. This crate is a library
+`Duplicate request id` error (`-32600`) and takes no room in the budget. A
+cancelled request (`notifications/cancelled`) gives back its place among
+those 1024 at once, but its handler is not stopped: it runs to its end and
+its reply is dropped. So requests are capped a second way too, at 1024: each
+keeps its place until its handler finishes, cancelled or not, and until its
+reply is written or, once cancelled, dropped. A request past that cap is
+answered with the same `Server busy` error without being run, before more
+input is read. Cancelling calls to a slow tool so never piles up running
+handlers, or the tasks and memory they hold, and refusals wait on a stalled
+stdout rather than pile up. An id is free again once its request is
+answered; a cancelled request's id stays taken, and its bytes counted, until
+its handler's reply comes back and is dropped, and a request repeating it is
+answered with `Duplicate request id` until then. A handler that panics is
+answered with an `Internal error` (`-32603`) and gives its place back. Once
+stdin ends, replies the client leaves unread on stdout are given up after a
+few seconds and the server exits. stdout carries MCP frames only and logs go
+to stderr. This crate is a library
 (`arete_mcp::serve_stdio()`) that the `a4` binary links; you do not install
 it separately.
 
