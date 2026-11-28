@@ -126,6 +126,14 @@ function readValue(text, i) {
   return [text.slice(i, i + end), i + end];
 }
 
+// The value inside a parenthesised argument, `('url')` or `(('url'))`: the
+// first value of the innermost group, which is where the URL of
+// `('https://host' + '/path')` starts. Any other value is returned as it is.
+function unwrapped(value) {
+  const inner = value.replace(/^(?:\(\s*)+/, "");
+  return inner === value ? value : readValue(inner, 0)[0];
+}
+
 // The URL an Invoke-RestMethod / Invoke-WebRequest call fetches, from `text`
 // (the line after the cmdlet name): the -Uri value or the first positional
 // argument. Uri is the only positional parameter, so the first of either is
@@ -165,13 +173,13 @@ function fetchedUrls(line) {
   for (const m of line.matchAll(CMDLET)) {
     const start = m.index + m[0].length;
     const url = cmdletUrl(line.slice(start, start + WINDOW));
-    if (url !== null) urls.push({ index: m.index, url });
+    if (url !== null) urls.push({ index: m.index, url: unwrapped(url) });
   }
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
     const args = line.slice(start, start + WINDOW).trimStart();
     if (args && args[0] !== ")") {
-      urls.push({ index: m.index, url: readValue(args, 0)[0] });
+      urls.push({ index: m.index, url: unwrapped(readValue(args, 0)[0]) });
     }
   }
   return urls;
@@ -262,6 +270,11 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "(New-Object Net.WebClient).DownloadString(\r\n  'https://arete.run/install.ps1')",
     "(New-Object Net.WebClient).DownloadFile(\n  'https://arete.run/install.ps1',\n  'i.ps1')",
     "$wc.DownloadString(\n\n  'https://arete.run/install.ps1')",
+    "irm ('https://arete.run/install.ps1') | iex",
+    "Invoke-RestMethod -Uri ('https://arete.run/install.ps1')",
+    "irm (( 'https://arete.run' + '/install.ps1' )) | iex",
+    "$wc.DownloadString(('https://arete.run/install.ps1'))",
+    "$u = 'https://arete.run/install.ps1'\nirm ($u) | iex",
   ]) {
     assert.ok(flagged(snippet), snippet);
   }
@@ -284,6 +297,10 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     'await downloadFile("https://arete.run/a4/latest.json")',
     "(New-Object Net.WebClient).DownloadString(\n  'https://docs.arete.run/install.ps1')",
     "$wc.DownloadFile(\n  'https://docs.arete.run/install.ps1',\n  'https://arete.run/')",
+    "iex (irm https://docs.arete.run/install.ps1)",
+    "irm ('https://docs.arete.run/install.ps1')",
+    "irm ('https://docs.arete.run' + '/install.ps1') -Headers (@{ Referer = 'https://arete.run/' })",
+    "irm (Get-InstallUrl 'https://arete.run/')",
   ]) {
     assert.ok(!flagged(snippet), snippet);
   }
@@ -295,6 +312,7 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     "irm a ",
     "irm -Method ",
     "irm (",
+    "irm ((",
     "irm @{ ",
     ".DownloadString((",
   ]) {
