@@ -1615,9 +1615,9 @@ impl DevClient {
         let submitted = 'submitted: {
             match api.submit(&prepared.token, execution_id, &signed).await {
                 Ok(submitted) => submitted,
-                // Any 5xx, 408 or 429: the runtime may have taken the
-                // transactions, so one read settles it before reporting a
-                // failed submit.
+                // Any 5xx, 408 or 429, or a 2xx that names no state: the
+                // runtime may have taken the transactions, so one read
+                // settles it before reporting a failed submit.
                 Err(error) => {
                     let Some(answered) = error.downcast_ref::<crate::protocol_api::SubmitUnknown>()
                     else {
@@ -2109,9 +2109,10 @@ mod tests {
     /// `submit` completes, except that a `pending` step's submit is taken
     /// (`submitting`) and its status read fails; a `gateway` step's submit
     /// is answered 504 by a gateway but taken (`completed`), a `lost`
-    /// step's 502 while it stays `prepared`, and a `busy` step's is the
-    /// runtime's own 503 refusal. Returns its origin and the prepare paths
-    /// it saw.
+    /// step's 502 while it stays `prepared`, a `busy` step's is the
+    /// runtime's own 503 refusal, and a `page` step's a 200 that names no
+    /// state while it was taken (`completed`). Returns its origin and the
+    /// prepare paths it saw.
     fn mock_runtime() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Read};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2179,11 +2180,12 @@ mod tests {
                             .and_then(|rest| rest.split('/').next())
                             .unwrap_or("new-1")
                             .to_string();
-                        let execution =
-                            ["pending", "gateway", "lost", "busy", "internal", "refused"]
-                                .iter()
-                                .find(|step| path.contains(&format!("/steps/{step}/")))
-                                .map_or("e-1".to_string(), |step| format!("e-{step}"));
+                        let execution = [
+                            "pending", "gateway", "lost", "busy", "internal", "refused", "page",
+                        ]
+                        .iter()
+                        .find(|step| path.contains(&format!("/steps/{step}/")))
+                        .map_or("e-1".to_string(), |step| format!("e-{step}"));
                         (
                             200,
                             json!({
@@ -2192,6 +2194,10 @@ mod tests {
                             }),
                         )
                     }
+                } else if path.ends_with("/e-page/submit") {
+                    (200, json!("<html>sign in to the proxy</html>"))
+                } else if path == "/api/execution-intents/e-page" {
+                    (200, json!({ "state": "completed", "transactions": [] }))
                 } else if path.ends_with("/e-gateway/submit") {
                     (504, json!("<html>gateway timeout</html>"))
                 } else if path == "/api/execution-intents/e-gateway" {
@@ -2368,6 +2374,11 @@ mod tests {
         let done = run("internal").await.unwrap();
         assert_eq!(done["state"], "completed", "{done}");
         assert_eq!(done["executionId"], "e-internal", "{done}");
+
+        // A 200 that names no state, after the runtime took them.
+        let done = run("page").await.unwrap();
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["executionId"], "e-page", "{done}");
 
         let lost = run("lost").await.unwrap_err();
         assert!(lost.downcast_ref::<NotSubmitted>().is_some(), "{lost:#}");
