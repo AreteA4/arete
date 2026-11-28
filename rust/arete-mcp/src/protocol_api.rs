@@ -344,11 +344,7 @@ impl ProtocolApi {
         Ok(Prepared::Intent(prepared))
     }
 
-    /// Submit the signed transactions of a prepared intent. A 5xx, 408 or
-    /// 429 is [`SubmitUnknown`] whatever its body, a `code` included: a
-    /// gateway, or an API that failed after taking the transactions, may
-    /// have answered, so the caller settles it with one read. Only a body
-    /// that says `submissionState: "not_submitted"` marks it as refused.
+    /// Submit the signed transactions of a prepared intent.
     pub async fn submit(
         &self,
         token: &str,
@@ -364,15 +360,6 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            if retried_status(status) {
-                return Err(anyhow!(SubmitUnknown {
-                    status,
-                    body: bounded_body(&submitted),
-                    not_submitted: ["submissionState", "submission_state"]
-                        .iter()
-                        .any(|field| submitted[*field] == "not_submitted"),
-                }));
-            }
             bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
         }
         Ok(submitted)
@@ -392,22 +379,6 @@ impl ProtocolApi {
             bail!("Reading execution {execution_id} failed ({status}): {body}");
         }
         Ok(body)
-    }
-
-    /// One read after a submit whose outcome is unknown: the intent's state
-    /// when the API took the transactions (any state but `prepared`), `None`
-    /// while it is still `prepared`. An answer without a state is an error:
-    /// it shows neither.
-    pub async fn taken_state(&self, token: &str, execution_id: &str) -> Result<Option<Value>> {
-        let state = self.intent(token, execution_id).await?;
-        match state["state"].as_str() {
-            Some("prepared") => Ok(None),
-            Some(_) => Ok(Some(state)),
-            None => bail!(
-                "Reading execution {execution_id} returned no state: {}",
-                bounded_body(&state)
-            ),
-        }
     }
 
     /// Poll the intent from `state` until it settles or `timeout` passes;
@@ -509,34 +480,6 @@ fn bounded_body(body: &Value) -> String {
         other => other.to_string(),
     })
 }
-
-/// A submit answered with a 5xx, 408 or 429: a gateway, or an API that
-/// failed after taking the transactions, may have answered, so the
-/// transactions may have been taken unless the body says otherwise.
-#[derive(Debug)]
-pub struct SubmitUnknown {
-    pub status: reqwest::StatusCode,
-    pub body: String,
-    /// The body says `submissionState: "not_submitted"`: the API refused
-    /// the transactions without taking them.
-    pub not_submitted: bool,
-}
-
-impl std::fmt::Display for SubmitUnknown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.not_submitted {
-            write!(
-                f,
-                "The submit was refused with {}, not submitted ({})",
-                self.status, self.body
-            )
-        } else {
-            write!(f, "The submit was answered {} ({})", self.status, self.body)
-        }
-    }
-}
-
-impl std::error::Error for SubmitUnknown {}
 
 /// The Squads onboarding routes of a deployment
 /// (`/protocol-deployments/{d}/squads/*`), read with a read-only session.
