@@ -1123,7 +1123,8 @@ async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
     let error = error.to_string();
     assert!(
         error.contains(
-            "; a read then showed it still `prepared`. Execution e-1 may have been submitted"
+            "; a read then showed it still `prepared`. Execution e-1 on deployment d-1 may \
+             have been submitted"
         ),
         "{error}"
     );
@@ -1171,11 +1172,12 @@ fn taken(state: &str) -> (u16, Value) {
 /// the error's data).
 fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String {
     let mut text = format!(
-        "Execution {execution} may have been submitted, even if protocol_intent shows it \
-         `prepared`. Do not prepare and sign the step again: resend the same signed \
-         transactions with protocol_submit{}, which cannot land twice (the chain takes a \
-         signed transaction once), or wait until protocol_intent shows the execution settled \
-         or `expired` (expiresAt {expires_at}).",
+        "Execution {execution} on deployment d-1 may have been submitted, even if \
+         protocol_intent shows it `prepared`. Do not prepare and sign the step again: resend \
+         the same signed transactions with protocol_submit{}, which is always safe (the chain \
+         takes a signed transaction once) (expiresAt {expires_at}). Run the step again only \
+         after checking that this execution's transactions did not land: `expired` alone does \
+         not show that.",
         if execute {
             " (`signedTransactions` in this error's data)"
         } else {
@@ -1185,9 +1187,9 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
     if execute {
         text.push_str(
             " Running protocol_execute again for this step with the same args or the same \
-             `idempotencyKey` resends them itself, but restarting a4 mcp clears that guard: \
-             after a restart, a run would \
-             prepare and sign a new execution.",
+             `idempotencyKey` resends them itself, and a new run needs a new `idempotencyKey`; \
+             restarting a4 mcp clears that guard: after a restart, a run would prepare and \
+             sign a new execution.",
         );
     }
     text
@@ -1458,7 +1460,9 @@ async fn a_submit_answer_lost_after_its_headers_is_settled_with_one_read() {
         assert_eq!(unknown.signed.as_ref(), Some(&submitted), "{case}");
         let message = error.to_string();
         assert!(
-            message.contains("; a read then showed it still `prepared`. Execution e-1 may"),
+            message.contains(
+                "; a read then showed it still `prepared`. Execution e-1 on deployment d-1 may"
+            ),
             "{case}: {message}"
         );
         if stalled {
@@ -1622,8 +1626,9 @@ async fn a_matching_call_inside_the_hold_is_answered_from_memory() {
             "This is the remembered answer of the protocol_execute of step 'tip' that \
              completed as execution e-1: nothing was prepared, signed or sent for this call. \
              A matching call (the same args without an `idempotencyKey`, or this key) is \
-             answered this way until {}. To run the step again on purpose, pass a new \
-             `idempotencyKey`.",
+             answered this way until {}; after then it would run the step again, so read \
+             execution e-1 with protocol_intent first. To run the step again on purpose, pass \
+             a new `idempotencyKey`.",
             shown_time(until)
         ));
         assert_eq!(again, expected);
@@ -2255,11 +2260,12 @@ async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
             format!(
                 "This is the remembered answer of the protocol_execute of step 'tip' that \
                  ended `chain_failed` as execution e-1: nothing was prepared, signed or sent \
-                 for this call. Its transaction 0 (`confirmed`) landed or may have, so do not \
-                 run the step again as it is: a new run would send every transaction of the \
-                 step again. A matching call (the same args without an `idempotencyKey`, or \
-                 this key) is answered this way until {}; only a new `idempotencyKey` runs \
-                 the step again.",
+                 for this call. Its transaction 0 (`confirmed`) is not reported failed on \
+                 chain, so it landed or may still land. Do not run the step again as it is: a \
+                 new run would send every transaction of the step again. A matching call (the \
+                 same args without an `idempotencyKey`, or this key) is answered this way \
+                 until {}; after then it would run the step again. Pass a new \
+                 `idempotencyKey` only once you have checked that they did not land.",
                 again["heldUntil"].as_str().unwrap()
             ),
             "{again}"
@@ -2280,7 +2286,7 @@ async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
     ends(
         &state,
         json!([
-            { "index": 0, "signature": "sig-0", "state": "failed", "error": "blockhash not found" },
+            { "index": 0, "signature": "sig-0", "state": "chain_failed", "error": "blockhash not found" },
             { "index": 1, "signature": "sig-1", "state": "failed" },
         ]),
     );
@@ -2322,17 +2328,36 @@ fn only_proof_that_nothing_landed_frees_a_finished_run() {
         ("chain_failed", json!([unsent.clone()]), true),
         ("chain_failed", json!([]), true),
         ("chain_failed", Value::Null, true),
-        ("expired", json!([unsent.clone()]), false),
+        // The per-transaction state fixtures show for a chain failure.
+        (
+            "chain_failed",
+            json!([sent("chain_failed"), sent("failed")]),
+            false,
+        ),
+        // Neither `expired` nor a missing signature shows that a
+        // transaction did not land: an expired intent can land after all.
+        ("expired", json!([unsent.clone()]), true),
+        (
+            "expired",
+            json!([{ "index": 0, "signature": null, "state": "expired" }]),
+            true,
+        ),
+        (
+            "expired",
+            json!([{ "index": 0, "signature": null, "state": "unknown" }]),
+            true,
+        ),
         (
             "expired",
             json!([{ "index": 0, "state": "prepared" }]),
-            false,
+            true,
         ),
-        ("expired", json!([unsent.clone(), sent("failed")]), false),
+        ("expired", json!([unsent.clone(), sent("failed")]), true),
+        ("expired", json!([sent("failed")]), false),
         ("expired", json!([unsent.clone(), sent("sent")]), true),
         ("expired", json!([sent("pending")]), true),
         ("expired", json!([]), true),
-        ("rejected", json!([unsent.clone()]), false),
+        ("rejected", json!([unsent.clone()]), true),
         ("rejected", json!([sent("confirmed")]), true),
         ("rejected", Value::Null, true),
         ("rejected", json!("not a list"), true),
@@ -2374,11 +2399,68 @@ async fn a_held_run_that_lists_no_transactions_says_any_may_have_landed() {
         note.contains(
             "that ended `expired` as execution e-1: nothing was prepared, signed or sent for \
              this call. Its final status lists no transactions, which does not show that none \
-             landed, so do not run the step again as it is"
+             landed. Do not run the step again as it is"
         ),
         "{note}"
     );
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+}
+
+/// An execution that reads `expired` may still land, whatever its
+/// transactions' `signature` says: after an unknown submit, reading it as
+/// `expired` with an unsigned-looking transaction holds the run, and the
+/// same call again is answered from memory instead of preparing a second
+/// execution. Only a new `idempotencyKey` prepares again.
+#[tokio::test]
+async fn an_expired_execution_is_held_after_an_unknown_submit() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let call = tip_call(&args);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((504, Value::Null));
+        guard.intent_answer = Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
+    }
+    let error = exec(&agent, &call, None).await.unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
+
+    state.lock().unwrap().intent_answer = Some((
+        200,
+        json!({ "executionId": "e-1", "state": "expired",
+            "transactions": [{ "index": 0, "signature": null, "state": "expired" }] }),
+    ));
+    let read = agent.intent(&target, "e-1").await.unwrap();
+    assert_eq!(read["state"], "expired", "{read}");
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = None;
+        guard.intent_answer = None;
+    }
+    let again = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["executionId"], "e-1", "{again}");
+    assert_eq!(again["state"], "expired", "{again}");
+    let note = again["note"].as_str().unwrap();
+    assert!(
+        note.contains(
+            "Its transaction 0 (`expired`) is not reported failed on chain, so it landed or \
+             may still land. Do not run the step again as it is"
+        ),
+        "{note}"
+    );
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+
+    let keyed = StepCall {
+        idempotency_key: Some("after-checking-the-chain"),
+        ..tip_call(&args)
+    };
+    let anew = exec(&agent, &keyed, None).await.unwrap();
+    assert!(anew.get("replayed").is_none(), "{anew}");
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 }
 
 /// Every read of an execution is reconciled the same way, `protocol_intent`
@@ -2757,10 +2839,11 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
              and its execution e-1 has not settled; nothing was prepared or signed for this \
              call. Repeat that call (the same args without an `idempotencyKey`, or that key) \
              to answer for that execution; once that answer, protocol_intent, or \
-             protocol_submit with its signed transactions, shows it settled, the step runs \
-             again. Restarting a4 mcp \
-             clears this guard, so after a restart do not run the step until protocol_intent \
-             shows execution e-1 settled or `expired`."
+             protocol_submit with its signed transactions, shows it final, the step is free \
+             for other calls. Restarting a4 mcp clears this guard: after a restart, resend its \
+             signed transactions with protocol_submit, and run the step again only after \
+             checking that execution e-1's transactions did not land (`expired` alone does \
+             not show that)."
         )
     );
     // The same args under another key are another operation too.
@@ -3683,4 +3766,164 @@ fn setup_required_refusals_print_the_dashboard_link() {
     assert!(text.contains("Set it up: https://app.arete.run/dashboard/squads/Ms1"));
     assert!(text.contains("Initiate only"));
     assert!(text.contains("a4 squads status Ms1"));
+}
+
+/// What recovery needs travels in the JSON-RPC error's `data`, and the
+/// message names the execution and its deployment for a host that shows
+/// only that: an unknown submit carries the signed transactions and the
+/// `idempotencyKey`; another operation is refused `step-unsettled`; and a
+/// key that names the unsettled run with other args is refused
+/// `idempotency-key-reused`, also when passed as `idempotency_key`.
+#[tokio::test]
+async fn recovery_data_reaches_the_wire() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let mut session =
+        crate::server::deadline_tests::Session::open(crate::server::AreteMcp::with_agents(
+            signing_agent(dir.path(), &origin),
+            crate::sandbox::SandboxClient::from_values(None, None, None),
+        ))
+        .await;
+    let execute = |id: u64, extra: Value| {
+        let mut arguments = json!({"step": "tip", "instance": "i-1", "deployment": "d-1"});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "protocol_execute", "arguments": arguments,
+        }})
+        .to_string()
+    };
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((504, Value::Null));
+        guard.intent_answer = Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
+    }
+    session
+        .send(&execute(31, json!({"args": {}, "idempotencyKey": "pay-1"})))
+        .await;
+    let unknown = session.reply(31).await;
+    let submitted = sent(&state, "POST", "/submit")[0].body["signedTransactions"].clone();
+    assert!(submitted[0].is_string(), "{submitted}");
+    assert_eq!(
+        unknown["error"]["data"],
+        json!({"code": "submit-outcome-unknown", "retryable": false, "executionId": "e-1",
+            "expiresAt": 1_900_000_000, "deploymentId": "d-1",
+            "signedTransactions": submitted, "idempotencyKey": "pay-1"}),
+        "{unknown}"
+    );
+    let message = unknown["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Execution e-1 on deployment d-1 may have been submitted"),
+        "{message}"
+    );
+
+    session
+        .send(&execute(32, json!({"args": {"amount": "2"}})))
+        .await;
+    let unsettled = session.reply(32).await;
+    assert_eq!(
+        unsettled["error"]["data"],
+        json!({"code": "step-unsettled", "retryable": false, "executionId": "e-1"}),
+        "{unsettled}"
+    );
+
+    // The unsettled run's key with other args, under either spelling.
+    for (id, spelling) in [(33, "idempotencyKey"), (34, "idempotency_key")] {
+        session
+            .send(&execute(
+                id,
+                json!({"args": {"amount": "2"}, spelling: "pay-1"}),
+            ))
+            .await;
+        let reused = session.reply(id).await;
+        assert_eq!(
+            reused["error"]["data"],
+            json!({"code": "idempotency-key-reused", "retryable": false, "executionId": "e-1"}),
+            "{spelling}: {reused}"
+        );
+    }
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+}
+
+/// A held run answers its matching call even while another operation of
+/// the step is in flight; a call matching the running one is refused.
+#[tokio::test]
+async fn a_held_run_answers_its_call_while_another_is_in_flight() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let call = tip_call(&args);
+    let other_args = json!({ "amount": "2" });
+    let other = tip_call(&other_args);
+    exec(&agent, &call, None).await.unwrap();
+
+    state.lock().unwrap().stall = Some(("POST", "/api/protocol-instances/i-1/steps/tip/prepare"));
+    let running = tokio::time::timeout(
+        Duration::from_secs(3),
+        agent.execute(&target, &other, None, None),
+    );
+    let (stalled, (again, busy)) = tokio::join!(running, async {
+        eventually("the other call never reached its prepare", || {
+            sent(&state, "POST", "/prepare").len() == 2
+        })
+        .await;
+        (
+            exec(&agent, &call, None).await,
+            exec(&agent, &other, None).await,
+        )
+    });
+    assert!(stalled.is_err(), "the other call was still running");
+    let again = again.unwrap();
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["executionId"], "e-1", "{again}");
+    let error = busy.unwrap_err();
+    let busy = error.downcast_ref::<StepBusy>().expect("busy");
+    assert_eq!(busy.code, "step-in-flight");
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+}
+
+/// Every protocol_execute, protocol_submit and protocol_intent call
+/// forgets the held runs whose hold has ended, so the server holds no more
+/// than the executions that finished within the longest hold.
+#[tokio::test]
+async fn every_call_forgets_the_runs_whose_hold_has_ended() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = signing_agent(dir.path(), &origin);
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    exec(&agent, &tip_call(&args), None).await.unwrap();
+    let signed: Vec<String> = sent(&state, "POST", "/submit")[0].body["signedTransactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|signed| signed.as_str().unwrap().to_string())
+        .collect();
+    let mut ended = agent.held.get("e-1").unwrap().clone();
+    ended.until = std::time::Instant::now();
+    let elsewhere = StepCall {
+        instance: Some("i-2"),
+        ..tip_call(&args)
+    };
+    // The run the last call makes is another execution.
+    state.lock().unwrap().numbered = true;
+    for call in ["protocol_intent", "protocol_submit", "protocol_execute"] {
+        agent.held.insert("e-1".to_string(), ended.clone());
+        match call {
+            "protocol_intent" => drop(agent.intent(&target, "e-9").await.unwrap()),
+            "protocol_submit" => drop(
+                agent
+                    .submit(&target, "e-9", &signed, Some(false), None)
+                    .await
+                    .unwrap(),
+            ),
+            _ => drop(exec(&agent, &elsewhere, None).await.unwrap()),
+        }
+        assert!(!agent.held.contains_key("e-1"), "{call}");
+    }
 }

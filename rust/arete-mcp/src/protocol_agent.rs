@@ -121,13 +121,17 @@ impl std::fmt::Display for MaybeSubmitted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}. Execution {} may have been submitted, even if protocol_intent shows it \
+            "{}. Execution {}{} may have been submitted, even if protocol_intent shows it \
              `prepared`. Do not prepare and sign the step again: resend the same signed \
-             transactions with protocol_submit{}, which cannot land twice (the chain takes \
-             a signed transaction once), or wait until protocol_intent shows the execution \
-             settled or `expired`{}.",
+             transactions with protocol_submit{}, which is always safe (the chain takes a \
+             signed transaction once){}. Run the step again only after checking that this \
+             execution's transactions did not land: `expired` alone does not show that.",
             self.cause,
             self.execution_id,
+            match &self.deployment_id {
+                Some(deployment) => format!(" on deployment {deployment}"),
+                None => String::new(),
+            },
             if self.signed.is_some() {
                 " (`signedTransactions` in this error's data)"
             } else {
@@ -142,8 +146,9 @@ impl std::fmt::Display for MaybeSubmitted {
             write!(
                 f,
                 " Running protocol_execute again for this step with the same args or the same \
-                 `idempotencyKey` resends them itself, but restarting a4 mcp clears that \
-                 guard: after a restart, a run would prepare and sign a new execution."
+                 `idempotencyKey` resends them itself, and a new run needs a new \
+                 `idempotencyKey`; restarting a4 mcp clears that guard: after a restart, a \
+                 run would prepare and sign a new execution."
             )?;
         }
         Ok(())
@@ -371,14 +376,16 @@ fn outcome(
     result
 }
 
+/// The per-transaction states this repo's clients and fixtures show for a
+/// transaction that failed on chain.
+const FAILED_ON_CHAIN: [&str; 2] = ["failed", "chain_failed"];
+
 /// The transactions of a finished execution (or of the answer made from
-/// it) that landed or are not proven not to have landed, each as its index
-/// and state; `None` when it lists no transactions, which proves nothing
-/// either way. A transaction is proven not to have landed when it is
-/// reported `failed`, or, in an `expired` or `rejected` execution, was
-/// never sent (it has no `signature`).
+/// it) that are not reported failed on chain, each as its index and state;
+/// `None` when it lists no transactions, which proves nothing either way.
+/// Nothing else proves a transaction did not land: not `expired`, not a
+/// missing `signature` (an intent that expired can land after all).
 fn unproven(intent: &Value) -> Option<Vec<String>> {
-    let never_sent = matches!(intent["state"].as_str(), Some("expired" | "rejected"));
     let listed = intent["transactions"]
         .as_array()
         .filter(|listed| !listed.is_empty())?;
@@ -387,9 +394,9 @@ fn unproven(intent: &Value) -> Option<Vec<String>> {
             .iter()
             .enumerate()
             .filter(|(_, transaction)| {
-                let failed = transaction["state"] == "failed";
-                let unsent = never_sent && transaction.get("signature").is_none_or(Value::is_null);
-                !failed && !unsent
+                !transaction["state"]
+                    .as_str()
+                    .is_some_and(|state| FAILED_ON_CHAIN.contains(&state))
             })
             .map(|(position, transaction)| {
                 let index = transaction["index"].as_u64().unwrap_or(position as u64);
@@ -403,10 +410,11 @@ fn unproven(intent: &Value) -> Option<Vec<String>> {
 }
 
 /// Whether a run whose execution ended as `intent` is held: when it
-/// completed, and when it ended otherwise unless its final status proves
-/// that nothing landed (see [`unproven`]). A step of several transactions
-/// can end `chain_failed` with its first transfer confirmed, and running
-/// it again from a fresh prepare would repeat that transfer.
+/// completed, and when it ended otherwise unless its final status lists
+/// its transactions and reports every one failed on chain (see
+/// [`unproven`]). A step of several transactions can end `chain_failed`
+/// with its first transfer confirmed, and an `expired` one can still
+/// land: running either again from a fresh prepare could repeat a transfer.
 fn must_hold(intent: &Value) -> bool {
     intent["state"] == "completed" || unproven(intent).is_none_or(|landed| !landed.is_empty())
 }
@@ -425,15 +433,22 @@ fn replayed(step: &str, run: &HeldRun) -> Value {
             "This is the remembered answer of the protocol_execute of step '{step}' that \
              completed as execution {execution}: nothing was prepared, signed or sent for \
              this call. A matching call (the same args without an `idempotencyKey`, or this \
-             key) is answered this way until {held_until}. To run the step again on purpose, \
-             pass a new `idempotencyKey`."
+             key) is answered this way until {held_until}; after then it would run the step \
+             again, so read execution {execution} with protocol_intent first. To run the \
+             step again on purpose, pass a new `idempotencyKey`."
         )
     } else {
         let landed = match unproven(&answer) {
-            Some(landed) if landed.len() == 1 => {
-                format!("Its transaction {} landed or may have", landed[0])
-            }
-            Some(landed) => format!("Its transactions {} landed or may have", landed.join(", ")),
+            Some(landed) if landed.len() == 1 => format!(
+                "Its transaction {} is not reported failed on chain, so it landed or may \
+                 still land",
+                landed[0]
+            ),
+            Some(landed) => format!(
+                "Its transactions {} are not reported failed on chain, so they landed or may \
+                 still land",
+                landed.join(", ")
+            ),
             None => "Its final status lists no transactions, which does not show that none \
                      landed"
                 .to_string(),
@@ -441,10 +456,11 @@ fn replayed(step: &str, run: &HeldRun) -> Value {
         format!(
             "This is the remembered answer of the protocol_execute of step '{step}' that \
              ended `{}` as execution {execution}: nothing was prepared, signed or sent for \
-             this call. {landed}, so do not run the step again as it is: a new run would \
-             send every transaction of the step again. A matching call (the same args \
-             without an `idempotencyKey`, or this key) is answered this way until \
-             {held_until}; only a new `idempotencyKey` runs the step again.",
+             this call. {landed}. Do not run the step again as it is: a new run would send \
+             every transaction of the step again. A matching call (the same args without an \
+             `idempotencyKey`, or this key) is answered this way until {held_until}; after \
+             then it would run the step again. Pass a new `idempotencyKey` only once you \
+             have checked that they did not land.",
             answer["state"].as_str().unwrap_or_default()
         )
     };
@@ -1661,10 +1677,11 @@ impl ProtocolAgent {
                              that call (the same args without an `idempotencyKey`, or that \
                              key) to answer for that execution; once that answer, \
                              protocol_intent, or protocol_submit with its signed \
-                             transactions, shows it settled, the step runs again. \
-                             Restarting a4 mcp clears this guard, so \
-                             after a restart do not run the step until protocol_intent shows \
-                             execution {execution} settled or `expired`.",
+                             transactions, shows it final, the step is free for other calls. \
+                             Restarting a4 mcp clears this guard: after a restart, resend its \
+                             signed transactions with protocol_submit, and run the step again \
+                             only after checking that execution {execution}'s transactions \
+                             did not land (`expired` alone does not show that).",
                             call.step, run.args, run.key
                         ),
                         execution_id,

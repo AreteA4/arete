@@ -3619,9 +3619,11 @@ impl AreteMcp {
                           that one read cannot show taken fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
                           and `expiresAt`. A read showing it `prepared` does not rule out that it \
-                          was taken: never prepare and sign the step again; resend these same \
-                          signed transactions here (the chain takes a signed transaction \
-                          once), or wait until protocol_intent shows it settled or `expired`. \
+                          was taken: never prepare and sign the step again; resending these \
+                          same signed transactions here is always safe (the chain takes a \
+                          signed transaction once). Prepare the step again only after checking \
+                          that the execution's transactions did not land: `expired` alone does \
+                          not show that. \
                           In this a4 mcp session, calling this again for an execution it sent \
                           reads it before sending anything."
     )]
@@ -3724,8 +3726,9 @@ impl AreteMcp {
                           \"rejected\"` like protocol_prepare. Every answer carries the \
                           `idempotencyKey` the run went under (generated when you pass \
                           none).\n\n\
-                          Calling it again never sends the step a second time by accident, \
-                          within this a4 mcp session. A call matches a remembered run when it \
+                          Within this a4 mcp session, calling it again does not send the step \
+                          a second time while a run is in flight, unsettled or held. A call \
+                          matches a remembered run when it \
                           passes that run's `idempotencyKey`, or passes no key and the same \
                           `args`. One run per step (deployment, instance, step, signer) is in \
                           flight or unsettled at a time. While one is in flight, another call \
@@ -3739,17 +3742,21 @@ impl AreteMcp {
                           until that answer, protocol_intent or protocol_submit shows the \
                           execution final. A \
                           run that completed, or that ended `chain_failed`, `expired` or \
-                          `rejected` without its final status proving that none of its \
-                          transactions landed (each `failed`, or never sent), is held until \
-                          its `expiresAt`, for at least 10 \
+                          `rejected` unless its final status reports every one of its \
+                          transactions failed on chain, is held until its `expiresAt`, for at \
+                          least 10 \
                           minutes and at most 1 hour: a matching call gets its answer again \
                           with `replayed: true`, `finishedAt` and `heldUntil`, and nothing is \
-                          sent. Nothing another call does ends that hold. To run the step \
-                          again on purpose, pass a new `idempotencyKey`; a key that already \
+                          sent. Nothing another call does ends that hold. After the hold a \
+                          matching call runs the step again, so read the execution with \
+                          protocol_intent first. To run the step \
+                          again on purpose, pass a new `idempotencyKey`, for a run that did \
+                          not complete only after checking that its transactions did not land \
+                          (`expired` alone does not show that); a key that already \
                           names a run with other `args` is refused with \
                           `idempotency-key-reused`. A restart forgets all of this: after one, \
-                          resend the `signedTransactions` or wait until the execution is \
-                          `expired`."
+                          resend the `signedTransactions` with protocol_submit, which is \
+                          always safe, before anything else."
     )]
     async fn protocol_execute(
         &self,
@@ -9068,11 +9075,12 @@ pub(crate) mod deadline_tests {
         let message = answer["error"]["message"].as_str().unwrap();
         assert!(
             message.ends_with(
-                "Execution e-gw may have been submitted, even if protocol_intent shows it \
-                 `prepared`. Do not prepare and sign the step again: resend the same signed \
-                 transactions with protocol_submit, which cannot land twice (the chain takes a \
-                 signed transaction once), or wait until protocol_intent shows the execution \
-                 settled or `expired`."
+                "Execution e-gw on deployment d-1 may have been submitted, even if \
+                 protocol_intent shows it `prepared`. Do not prepare and sign the step again: \
+                 resend the same signed transactions with protocol_submit, which is always \
+                 safe (the chain takes a signed transaction once). Run the step again only \
+                 after checking that this execution's transactions did not land: `expired` \
+                 alone does not show that."
             ),
             "{message}"
         );
@@ -9270,8 +9278,10 @@ pub(crate) mod deadline_tests {
             "A call matches a remembered run when it passes that run's `idempotencyKey`, or \
              passes no key and the same `args`.",
             "Nothing another call does ends that hold.",
-            "To run the step again on purpose, pass a new `idempotencyKey`; a key that already \
-             names a run with other `args` is refused with `idempotency-key-reused`.",
+            "After the hold a matching call runs the step again, so read the execution with \
+             protocol_intent first.",
+            "a key that already names a run with other `args` is refused with \
+             `idempotency-key-reused`.",
         ] {
             assert!(description.contains(sentence), "{description}");
         }

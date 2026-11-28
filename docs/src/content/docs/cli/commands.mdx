@@ -516,21 +516,25 @@ a 5xx, 408 or 429 said `"submissionState": "not_submitted"`, it is a refusal;
 otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
 the `executionId`, its `deploymentId` and `expiresAt` and, from
 `protocol_execute`, the `signedTransactions` and `idempotencyKey`. A `prepared`
-read does not rule out that it was taken: resend the same signed transactions
-with `protocol_submit`, which cannot land twice, or wait until `protocol_intent`
-shows the execution settled or `expired`, but never prepare and sign the step
-again. Within one `a4 mcp` session (a restart forgets it), `protocol_submit` run
-again reads the execution first and sends it again only while it is still
-`prepared`, and a `protocol_execute` retry never sends a step twice. A call
+read does not rule out that it was taken: resending the same signed transactions
+with `protocol_submit` is always safe, since they cannot land twice, but never
+prepare and sign the step again without checking that the earlier execution's
+transactions did not land (`expired` alone does not show that), and then with a
+new `idempotencyKey`. Within one `a4 mcp` session (a restart forgets it),
+`protocol_submit` run again reads the execution first and sends it again only
+while it is still `prepared`, and a `protocol_execute` retry does not send a
+step again while its run is in flight, unsettled or held. A call
 matches an earlier run when it passes that run's `idempotencyKey` (every answer
 carries one, generated when none is passed) or no key and the same args. One run
 per step is in flight (another call gets `step-in-flight`) or unsettled (a
 matching call answers for it and any other gets `step-unsettled`, until that
 answer, `protocol_intent` or `protocol_submit` shows it final). A finished run
-that completed, or whose final status does not prove that none of its
-transactions landed, is held until its `expiresAt`, for at least 10 minutes and
-at most 1 hour: a matching call gets its answer again with `replayed: true`,
-whatever other calls did in between. Only a new `idempotencyKey` runs the step
+that completed, or whose final status does not report every one of its
+transactions failed on chain, is held until its `expiresAt`, for at least 10
+minutes and at most 1 hour: a matching call gets its answer again with
+`replayed: true`, whatever other calls did in between. After the hold a
+matching call runs the step again, so read the execution with `protocol_intent`
+first. Only a new `idempotencyKey` runs the step
 again, and a key reused with other args is refused with
 `idempotency-key-reused`. A host that gives up on a call (its own timeout, or
 `notifications/cancelled`) does not stop it, and its answer is lost: read the
@@ -541,7 +545,9 @@ execution with `protocol_intent` before running the step again. Once
 `settled: false` and `pollError` (with the status), with a `next` that says to
 read it with `protocol_intent` and not resubmit; a 5xx, 408 or 429 read, or a
 2xx without a state, is read again until the wait ends, keeping the last state.
-`dev_step` settles its submit the same way and says why its read did not, and
+`dev_step` settles a submit whose answer is lost the same way (a 2xx whose body
+breaks off and a request that fails in transit included) and says why its read
+did not, and
 reports a failed status read
 after its
 submit with the execution id and "do not resubmit", but a submit request it

@@ -237,8 +237,9 @@ No tool call waits on the network forever. Two bounds apply:
   not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
   proxy's page), is read again until the wait ends, keeping the last state
   and noting it in `pollError`.
-  `dev_step` settles any 5xx, 408 or 429 answer to its submit, and a 2xx
-  that names no state, the same
+  `dev_step` settles any 5xx, 408 or 429 answer to its submit, a 2xx
+  that names no state or whose body cannot be read to its end, and a
+  submit request that fails in transit, the same
   way: taken, the step completes; otherwise its error says why the read
   did not settle it and to wait until `protocol_intent` (`dev: true`)
   shows the execution settled or `expired` before running the step again.
@@ -250,8 +251,12 @@ No tool call waits on the network forever. Two bounds apply:
 ### protocol_execute and protocol_submit: idempotency and recovery
 
 This is the contract for when calling one of these tools again sends a
-second transaction. In short: a retry never does; only a call that says so,
-with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
+second transaction. In short: while the server remembers a run (in flight,
+unsettled, or held for 10 minutes to 1 hour after it finished), a retry
+does not send the step again; only a call that says so, with a new
+`idempotencyKey`, does. After the hold a matching call runs the step
+again, so read the execution with `protocol_intent` first. It holds
+within one `a4 mcp` session.
 
 **Terms.**
 
@@ -265,8 +270,9 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
 - _Matching._ A call with a key matches only the remembered run with that
   key. A call without a key matches a remembered run with the same `args`,
   whatever key that run had; when several do, the last one made. So leaving
-  the key out of a retry is always safe (it replays), and only a
-  deliberately new key sends the step again. A key that already names a
+  the key out of a retry is safe while the run is remembered (it replays),
+  and until its hold ends only a deliberately new key sends the step
+  again. A key that already names a
   run of the step call with other `args` is refused before anything is
   prepared, with `{"code": "idempotency-key-reused", "retryable": false}`.
 
@@ -286,9 +292,10 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
      refused with `{"code": "step-unsettled", "retryable": false,
      "executionId": ...}`.
    - A call that ends before it signs (a policy refusal, a guard
-     rejection, an error), and one whose submit the API refused (a 4xx, or
-     a 5xx that says `"submissionState": "not_submitted"`) or never
-     received (the session mint failed), leaves nothing active.
+     rejection, an error), and one whose first submit the API refused (a
+     4xx, or a 5xx that says `"submissionState": "not_submitted"`) or
+     never received (the session mint failed), leaves nothing active. A
+     refusal of a later resend of an unsettled run leaves it unsettled.
 2. _Held: finished runs, each until its hold ends._ They are kept apart
    from the active run, one entry per finished execution. Nothing that
    happens to another operation removes or shortens a held run: not a run
@@ -296,15 +303,16 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
    expires, is rejected, fails on chain or completes.
    - A run is held when its execution ended `completed`. It is also held
      when it ended `chain_failed`, `expired` or `rejected` and any of its
-     transactions landed or is not proven not to have landed: a
-     multi-transaction step whose first transfer confirmed and whose second
-     failed ends `chain_failed`, and running it again from a fresh prepare
-     would repeat the first transfer.
+     transactions is not reported failed on chain: a multi-transaction
+     step whose first transfer confirmed and whose second failed ends
+     `chain_failed`, and an `expired` execution can still land. Running
+     either again from a fresh prepare could repeat a transfer.
    - A run is not held, so a matching call prepares and sends again, only
-     when the final status proves nothing landed: it lists its
-     transactions, and each is reported `failed` or, for `expired` and
-     `rejected`, was never sent (it has no `signature`). A final status
-     that lists no transactions proves nothing, so the run is held.
+     when the final status lists its transactions and reports every one
+     failed on chain (a transaction `state` of `failed` or
+     `chain_failed`). Nothing else counts: not `expired`, `unknown` or
+     `sent`, not a missing `signature`, and a final status that lists no
+     transactions proves nothing, so the run is held.
    - The hold lasts until the execution's `expiresAt`, but at least 10
      minutes and at most 1 hour after the run finished. It is measured on
      the monotonic clock; wall-clock times appear only in the answer.
@@ -314,15 +322,18 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
      `summary`) plus `replayed: true`, `finishedAt`, `heldUntil` and a
      `note` that says how to run the step again on purpose: pass a new
      `idempotencyKey`. For a held run that did not complete, the `note`
-     names the transactions that landed or may have and says not to run
-     the step again as it is.
+     names the transactions not reported failed on chain, says not to run
+     the step again as it is, and to pass a new key only after checking
+     that they did not land. After the hold a matching call runs the step
+     again, and the `note` says so.
    - Held runs whose hold has ended are forgotten at the next
      `protocol_execute`, `protocol_submit` or `protocol_intent` call, so
      the server holds at most one entry per execution that finished within
      the last hour.
 3. _One reconciliation._ `protocol_execute` (when it settles or answers
    for an unsettled run), `protocol_submit` and `protocol_intent` all read
-   an execution's state, and each read is reconciled the same way. It
+   an execution's state, and the state each of them ends with is
+   reconciled the same way (the polls inside a settle wait are not). It
    touches only the active run that signed that execution for that
    deployment. A final state ends the run: it becomes held, or is cleared,
    by the rule above, and the step call is free. A `404` with a JSON body
@@ -341,10 +352,13 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
    "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, and from
    `protocol_execute` also the `signedTransactions` it signed and the
    `idempotencyKey`. A read that shows the execution `prepared` does not
-   rule out that it was taken, so do not prepare and sign the step again:
-   resend the same signed transactions with `protocol_submit` (the chain
-   takes a signed transaction once), or wait until `protocol_intent` shows
-   the execution settled or `expired`. `protocol_submit` called again for
+   rule out that it was taken, so do not prepare and sign the step again.
+   Resending the same signed transactions with `protocol_submit` is always
+   safe (the chain takes a signed transaction once). Running the step
+   again needs a new `idempotencyKey`, and only after checking that the
+   earlier execution's transactions did not land: `expired` alone does not
+   show that. The error's message names the execution and its deployment
+   too. `protocol_submit` called again for
    an execution this server sent reads it first: taken, the call waits on
    it and sends nothing; unreadable, nothing is sent; only while it is
    still `prepared` are the transactions sent again.
@@ -360,13 +374,34 @@ with a new `idempotencyKey`, does. It holds within one `a4 mcp` session.
   `protocol_execute` would prepare and sign a new execution. After a
   restart, follow what the last answer or error said: for an unsettled or
   unknown execution, resend the same signed transactions with
-  `protocol_submit` (the error's `deploymentId` names where), or wait until
-  `protocol_intent` shows it settled or `expired`, before running the step
-  again.
+  `protocol_submit` (the error's `deploymentId` names where), which is
+  always safe. Run the step again only after checking that the earlier
+  execution's transactions did not land.
 
-`dev_step` is outside this contract: it settles any 5xx, 408 or 429 answer
-to its submit, and a 2xx that names no state, with one read, but keeps no
-run and takes no `idempotencyKey`.
+**Limits.**
+
+- The signed transactions of an unknown submit travel in the JSON-RPC
+  error's `data`. A host may show the model only the error's message,
+  which names the execution and its deployment but not the bytes; without
+  them, recovery after a restart is the chain check above.
+- After a hold ends the run is forgotten, and a matching call, with or
+  without its key, runs the step again.
+- An active run is cleared on a `404` with a JSON body after its
+  `expiresAt`. That takes any such `404` for the API's own, trusts the
+  local wall clock for "after", and assumes the API does not forget an
+  execution it took. Reads are matched by deployment id and execution id.
+  When the read that settles an unknown submit meets such a `404`, the
+  run is cleared although the error still says a re-run resends it. A 4xx
+  to a first submit clears the run at once.
+- An unsettled run stays until a read shows its execution final: one
+  entry per step call left `settled: false` and never read again. Only a
+  restart drops it otherwise.
+- A first call without a key, retried with a key once it has finished,
+  is a new operation and sends the step again.
+
+`dev_step` is outside this contract: it settles a submit whose answer is
+lost with one read, as above, but keeps no run and takes no
+`idempotencyKey`.
 
 ### Which tools are listed
 
@@ -765,7 +800,8 @@ or a package reference `protocol`; `dev: true` targets the project's dev deploym
   `ARETE_MCP_SIGNER_CONFIG` names): prepares, checks the signer's policy
   (`deployments`, `maxSolPerTransaction`, optional `programs`,
   `maxTokenAmounts`, `clusters`), signs, submits and waits. A refusal names
-  the rule. A retry never sends the step twice, and only a new
+  the rule. While a run is in flight, unsettled or held, a retry does not
+  send the step again, and only a new
   `idempotencyKey` runs it again, within one `a4 mcp` session (see
   [idempotency and recovery](#protocol_execute-and-protocol_submit-idempotency-and-recovery)).
   The keypair never appears in output, errors or logs. The caps

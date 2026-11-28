@@ -166,14 +166,15 @@ cannot show the API took it, the error has code `submit-outcome-unknown`, the
 `executionId`, its `deploymentId` and its `expiresAt`; from `protocol_execute`
 also the `signedTransactions` it signed and its `idempotencyKey`. A read that
 shows it `prepared` does not mean it was not taken, so never prepare and sign
-the step again: resend the same signed transactions with `protocol_submit` (the
-chain takes a signed transaction once), or wait until `protocol_intent` shows
-the execution settled or `expired`.
+the step again. Resending the same signed transactions with `protocol_submit`
+is always safe (the chain takes a signed transaction once). Running the step
+again needs a new `idempotencyKey`, and only after checking that the earlier
+execution's transactions did not land: `expired` alone does not show that.
 
 ### Running a step again
 
-Within one `a4 mcp` session, calling `protocol_execute` again never sends a
-step twice by accident:
+Within one `a4 mcp` session, calling `protocol_execute` again does not send a
+step a second time while its run is in flight, unsettled or held:
 
 - Every answer carries an `idempotencyKey`: yours (1-128 characters), or one
   generated when you pass none. A call matches an earlier run when it passes
@@ -190,15 +191,21 @@ step twice by accident:
   most 1 hour. A matching call gets its answer again with `replayed: true`,
   `finishedAt` and `heldUntil`, and nothing is sent. This covers a run that
   `completed`, and one that ended `chain_failed`, `expired` or `rejected`
-  unless its final status proves that none of its transactions landed (each is
-  `failed`, or was never sent). Nothing another call does ends a hold.
-- To run the step again on purpose, pass a new `idempotencyKey`. A key that
-  already names a run with other `args` is refused with
+  unless its final status reports every one of its transactions failed on
+  chain. Nothing another call does ends a hold.
+- After the hold a matching call runs the step again, so read the execution
+  with `protocol_intent` first.
+- To run the step again on purpose, pass a new `idempotencyKey`; for a run that
+  did not complete, only after checking that its transactions did not land. A
+  key that already names a run with other `args` is refused with
   `idempotency-key-reused`.
 
 A restarted server forgets all of this. After a restart follow the last
-answer's guidance: resend the signed transactions with `protocol_submit`, or
-wait until the execution is `expired`, before running the step again.
+answer's guidance: resend the signed transactions with `protocol_submit`, which
+is always safe, and run the step again only after checking that the earlier
+execution's transactions did not land. The signed transactions are in the
+error's `data`, which a host may not show; its message names the execution and
+its deployment.
 
 ## Receipts
 
