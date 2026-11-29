@@ -176,7 +176,11 @@ function readValue(text, i) {
   if ("({[".includes(text[i])) {
     let depth = 0;
     for (; i < text.length; i++) {
-      if (text[i] === "'" || text[i] === '"') {
+      if (text.startsWith("<#", i)) {
+        // The quotes and brackets of a comment are not the group's.
+        const end = text.indexOf("#>", i + 2);
+        i = end < 0 ? text.length : end + 1;
+      } else if (text[i] === "'" || text[i] === '"') {
         i = readValue(text, i)[1] - 1;
       } else if ("({[".includes(text[i])) depth++;
       else if (")}]".includes(text[i]) && --depth === 0) break;
@@ -189,15 +193,20 @@ function readValue(text, i) {
 
 // The URL an argument stands for: the argument itself or, when it is a
 // parenthesised group, the single value that fills the whole group,
-// `('url')` or `(( 'url' ))`. A group that holds anything else, such as
-// `('url'.Replace('a', 'b'))` or `('https://host' + $path)`, is computed:
-// its value is not known here, so it is null and the call is not checked.
+// comments aside: `('url')`, `(( 'url' ))` or `(<# old #> 'url')`. A group
+// that holds anything else, such as `('url'.Replace('a', 'b'))` or
+// `('https://host' + $path)`, is computed: its value is not known here, so
+// it is null and the call is not checked.
 function unwrapped(value) {
-  const open = /^(?:\(\s*)+/.exec(value);
-  if (!open) return value;
-  const [inner, next] = readValue(value, open[0].length);
-  const close = ")".repeat(open[0].replace(/\s/g, "").length);
-  return value.slice(next).replace(/\s/g, "") === close ? inner : null;
+  let depth = 0;
+  let i = 0;
+  for (; value[i] === "("; depth++) i = nextToken(value, i + 1);
+  if (!depth) return value;
+  const [inner, next] = readValue(value, i);
+  for (i = nextToken(value, next); value[i] === ")"; depth--) {
+    i = nextToken(value, i + 1);
+  }
+  return depth === 0 && i === value.length ? inner : null;
 }
 
 // The URL the argument at `i` of `text` stands for, and the index after the
@@ -217,13 +226,20 @@ function argument(text, i) {
 // (the line after the cmdlet name): the -Uri value or the first positional
 // argument. Uri is the only positional parameter, so the first of either is
 // the URL. Arguments end at a pipe, `;`, `,`, a closing bracket or a comment.
-// Null when the call has no URL argument or a computed one.
+// A splatted variable (`@options`) is no URL and is not evaluated: it is
+// skipped. Null when the call has no URL argument or a computed one.
 function cmdletUrl(text) {
   let i = 0;
   for (;;) {
     i = nextToken(text, i);
     if (i >= text.length || "|;,)}]".includes(text[i])) return null;
-    const param = /^-([A-Za-z]\w*)(:?)/.exec(text.slice(i));
+    const rest = text.slice(i);
+    const splat = /^@\w+/.exec(rest);
+    if (splat) {
+      i += splat[0].length;
+      continue;
+    }
+    const param = /^-([A-Za-z]\w*)(:?)/.exec(rest);
     if (!param) return argument(text, i)[0];
     i += param[0].length;
     const name = param[1].toLowerCase();
@@ -349,6 +365,13 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "Invoke-WebRequest -Uri <# installer #> https://arete.run/install.ps1",
     "irm <# installer #> https://arete.run/install.ps1 | iex",
     "Run irm 'https://arete.run/install.ps1'. Then restart.",
+    "$options = @{ UseBasicParsing = $true }; iwr @options -Uri 'https://arete.run/install.ps1'",
+    "irm @options https://arete.run/install.ps1 | iex",
+    "irm (<# Windows installer #> 'https://arete.run/install.ps1')",
+    "irm ('https://arete.run/install.ps1' <# 308 #>) | iex",
+    "Invoke-RestMethod -Uri ( <# old #> 'https://arete.run/install.ps1' <# 308 #> )",
+    "irm (<# the site's installer :) #> 'https://arete.run/install.ps1') | iex",
+    "$wc.DownloadString((<# old #> 'https://arete.run/install.ps1'))",
   ]) {
     assert.ok(flagged(snippet), snippet);
   }
@@ -385,6 +408,12 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "irm ('https://arete.run/install.ps1').Replace('://arete.', '://docs.arete.') | iex",
     "irm -Uri ('https://arete.run/', 'https://docs.arete.run/install.ps1')[1]",
     "irm -ErrorAction Stop https://docs.arete.run/install.ps1 # not https://arete.run/",
+    "irm (<# old #> 'https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
+    "irm ('https://arete.run' <# host #> + '/install.ps1') | iex",
+    "irm (<# not 'https://arete.run/' #> 'https://docs.arete.run/install.ps1')",
+    // A splat is skipped, not evaluated.
+    "iwr @options -Uri 'https://docs.arete.run/install.ps1'",
+    "$options = @{ Uri = 'https://arete.run/install.ps1' }; iwr @options",
     // Nor is a fetch through a variable, whatever was assigned to it.
     "$u = 'https://arete.run/install.ps1'\nirm $u | iex",
     "$u = 'https://arete.run/install.ps1'; Invoke-WebRequest -Uri $u",
@@ -413,6 +442,9 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     "irm <# #> ",
     "irm 'a'.b ",
     ".DownloadString('a' <# ",
+    "irm @a ",
+    "irm (<# ",
+    "irm (<# #> ",
   ]) {
     assert.deepEqual(offendersIn("big.js", unit.repeat(10_000)), []);
   }
