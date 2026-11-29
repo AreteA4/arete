@@ -1644,8 +1644,9 @@ impl DevClient {
                     };
                     return Err(anyhow!(
                         "{error:#}; {why}; execution {execution_id} may have been taken, even if \
-                     protocol_intent (`dev: true`) shows it `prepared`: wait until it shows the \
-                     execution settled or `expired` before running the step again"
+                     protocol_intent (`dev: true`) shows it `prepared`: check the outcome of \
+                     its transactions before running the step again; only a read that shows \
+                     every one of them failed makes a new run safe"
                     )
                     .context(NotSubmitted {
                         step: step.to_string(),
@@ -2376,8 +2377,9 @@ mod tests {
         let guidance = |execution: &str| {
             format!(
                 "execution {execution} may have been taken, even if protocol_intent (`dev: \
-                 true`) shows it `prepared`: wait until it shows the execution settled or \
-                 `expired` before running the step again"
+                 true`) shows it `prepared`: check the outcome of its transactions before \
+                 running the step again; only a read that shows every one of them failed makes \
+                 a new run safe"
             )
         };
 
