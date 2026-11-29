@@ -545,10 +545,14 @@ again, and a key reused with other args is refused with
 execution with `protocol_intent` before running the step again. Once
 `protocol_submit` or
 `protocol_execute` has submitted, each status read gets only the time left of
-`timeoutSeconds`; one that fails, stalls or is refused returns `executionId`,
-`settled: false` and `pollError` (with the status), with a `next` that says to
-read it with `protocol_intent` and not resubmit; a 5xx, 408 or 429 read, or a
-2xx without a state, is read again until the wait ends, keeping the last state.
+`timeoutSeconds`; one that fails, stalls, is refused or whose body breaks off
+returns `executionId`, `settled: false`, the last state read and `pollError`
+(with the status), with a `next` that says to read it with `protocol_intent` and
+not resubmit; a 5xx, 408 or 429 read, or a complete 2xx without a state, is read
+again until the wait ends, keeping the last state. A result for a submitted
+execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
+`settled`, `pollError`, `next` and a `note`, and leaves the rest to
+`protocol_intent`.
 `dev_step` settles a submit whose answer is lost the same way (a 2xx whose body
 breaks off and a request that fails in transit included); when the read does
 not settle it, its error says why and to check the outcome of the execution's

@@ -68,6 +68,10 @@ struct MockState {
     mints_left: Option<u32>,
     /// A prepare answers two transactions instead of one.
     two: bool,
+    /// A request (method, path) the mock answers with 200 headers and a
+    /// body that breaks off before its announced length, closing the
+    /// connection.
+    truncate: Option<(&'static str, &'static str)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -480,6 +484,14 @@ fn mock_api() -> (String, Shared) {
                         b"HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"executionId\":",
                     );
                     held.push(stream);
+                    continue;
+                }
+                if guard.truncate == Some((method.as_str(), path.as_str())) {
+                    guard.seen.push(Seen { method, path, body });
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{\"executionId\": \"e-1\", \"sta",
+                    );
                     continue;
                 }
             }
@@ -3237,6 +3249,51 @@ async fn a_host_cancel_mid_wait_sends_the_step_once() {
     );
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
+}
+
+/// A status read that answers 200 and then breaks off is not a missing
+/// state to read again: it ends the wait with the execution id, the last
+/// state and the read failure, with its status, in `pollError`.
+#[tokio::test]
+async fn submit_reports_a_status_body_that_breaks_off() {
+    let (origin, state) = mock_api();
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = b64(&legacy_transaction(&[[9; 32]], &[true], &[], &[PROGRAM]));
+    state.lock().unwrap().truncate = Some(("GET", "/api/execution-intents/e-1"));
+    let started = std::time::Instant::now();
+    let result = crate::deadline::watchdog(
+        Duration::from_secs(10),
+        agent.submit(
+            &hosted(Some("d-1")),
+            "e-1",
+            &[signed],
+            None,
+            Some(Duration::from_secs(4)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "read again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["executionId"], "e-1", "{result}");
+    assert_eq!(result["settled"], false, "{result}");
+    assert_eq!(result["state"], "submitting", "{result}");
+    assert_eq!(
+        result["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    let poll_error = result["pollError"].as_str().unwrap();
+    assert!(
+        poll_error.starts_with(&format!(
+            "The protocol API's answer (200 OK) from {origin}/api/execution-intents/e-1 \
+             could not be read to its end"
+        )),
+        "{poll_error}"
+    );
+    assert!(!result.to_string().contains("session-token"), "{result}");
 }
 
 /// `http://<address>` of an RPC that answers every request with a 200

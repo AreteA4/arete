@@ -453,11 +453,12 @@ impl ProtocolApi {
 
     /// Poll the intent from `state` until it settles or `timeout` passes;
     /// each read gets only the time left. The transactions are already
-    /// submitted, so a read that fails, times out or is refused ends the
-    /// wait with the last state read and the failure in `poll_error`
-    /// instead of an error that would lose the execution id. A 5xx, 408 or
-    /// 429, or a 2xx that names no state (a proxy's page), is read again
-    /// until the wait ends, keeping the last state.
+    /// submitted, so a read that fails, times out, is refused or whose body
+    /// cannot be read to its end ends the wait with the last state read and
+    /// the failure in `poll_error` instead of an error that would lose the
+    /// execution id. A 5xx, 408 or 429, or a complete 2xx that names no
+    /// state (a proxy's page), is read again until the wait ends, keeping
+    /// the last state.
     pub async fn wait_intent(
         &self,
         token: &str,

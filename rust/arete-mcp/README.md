@@ -231,12 +231,19 @@ No tool call waits on the network forever. Two bounds apply:
   [the next section](#protocol_execute-and-protocol_submit-idempotency-and-recovery). Once
   `protocol_submit` or `protocol_execute` has submitted, the settle wait
   (`timeoutSeconds`) gives each status read only the time left; a read
-  that fails, times out or is refused (its status and a short body) ends
-  the wait with `executionId`, `settled: false`, the failure in
+  that fails, times out, is refused (its status and a short body) or whose
+  body breaks off or stalls after the headers (its status) ends the wait
+  with `executionId`, `settled: false`, the last state read, the failure in
   `pollError` and a `next` that says to read it with `protocol_intent` and
-  not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
-  proxy's page), is read again until the wait ends, keeping the last state
-  and noting it in `pollError`.
+  not resubmit, while a 5xx, 408 or 429, or a complete 2xx that names no
+  state (a proxy's page), is read again until the wait ends, keeping the
+  last state and noting it in `pollError`.
+  A `protocol_submit` or `protocol_execute` result for a submitted
+  execution that is over the 512 KiB tool-result cap (a long transaction
+  list or simulation summary) is not refused for its size: it answers with
+  `executionId`, `state`, `settled`, `pollError` when the status read
+  failed, `next` and a `note` saying the rest was left out and to read the
+  execution with `protocol_intent`.
   `dev_step` settles any 5xx, 408 or 429 answer to its submit, a 2xx
   that names no state or whose body cannot be read to its end, and a
   submit request that fails in transit, the same
@@ -507,7 +514,9 @@ descriptor tools return the registry's sign-in error.
 Summaries, sections, views and operations are cut from the full descriptor on
 the client (`arete_mcp::descriptor`, shared with `a4 explore`). `full: true`
 bodies are the registry's JSON, passed through unchanged. Any tool result over
-512 KB is refused rather than truncated. Install descriptors are read up to
+512 KB is refused rather than truncated, except that of an execution
+`protocol_submit` or `protocol_execute` has submitted (see
+[Deadlines](#deadlines)). Install descriptors are read up to
 8 MB so the summary, views and WebSocket URL of a stack with large programs
 still come back; only `full: true` on such a descriptor is refused, with the
 arguments that return less. Past 8 MB, `explore_stack_schema` still lists the
