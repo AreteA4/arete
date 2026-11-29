@@ -29,16 +29,22 @@ until one of them is answered or cancelled. While they wait the server
 still reads stdin, so a cancellation, or any other message of up to 64 KiB
 that is not a request, is acted on at once, and a request cancelled while
 it waits is dropped unanswered; once 64 KiB of requests wait it decodes no
-more, reads 64 KiB further ahead and leaves the rest in the pipe. What then
-waits on stdout is the results of those 32 requests and one encoded reply,
-as a reply is encoded only when it is its turn to be written, and the
-client's own writes block until it reads again. A reply over the 16 MiB
-limit on a message is not sent: its request is answered with an
-`Internal error` (`-32603`) instead.
+more, reads 64 KiB further ahead and leaves the rest in the pipe. With all
+32 places taken, no more than 64 KiB of a message is read until a place is
+free, so a long request is never read whole only to wait. What then waits
+on stdout is one encoded reply, as a reply is encoded only when it is its
+turn to be written, and the results behind it. Those the calls have
+returned are held to 32 MiB between them, counted as JSON, until each is
+written or dropped: a call whose result does not fit finishes only once
+there is room, keeping its place among the 32 meanwhile. The client's own
+writes block until it reads again. A reply over the 16 MiB limit on a
+message, which the newline that ends a line counts toward, is not sent:
+its request is answered with an `Internal error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
 32 back at once, but its handler is not stopped: it runs to its end and its
-reply is dropped. So request handlers are capped as well, at 1024: each
+reply is dropped; a result it had already returned stays counted toward the
+32 MiB until then. So request handlers are capped as well, at 1024: each
 request keeps a place under that cap until its handler finishes, cancelled
 or not, and until its reply is written or, once cancelled, dropped; a
 cancelled request's id stays taken until then, and a request repeating it is

@@ -142,12 +142,15 @@ enum Commands {
     /// `ping` included, wait until a reply is written or a request
     /// cancelled, however fast the client reads. A cancellation sent behind
     /// them is still acted on; past 64 KiB of waiting requests the rest of
-    /// stdin is left to back up. The request handlers running at once are
-    /// capped too, at 1024, cancelled requests' included until their
-    /// handler finishes (a cancelled call is not stopped, only its reply
-    /// dropped): a request past that cap gets a `Server busy` error
-    /// (-32000), so no client can pile up running handlers. Nothing but MCP
-    /// frames is written to stdout; logs go to stderr.
+    /// stdin is left to back up. The results calls have returned are held
+    /// to 32 MiB between them until they are written: a call whose result
+    /// does not fit finishes once there is room. The request handlers
+    /// running at once are capped too, at 1024, cancelled requests'
+    /// included until their handler finishes (a cancelled call is not
+    /// stopped, only its reply dropped): a request past that cap gets a
+    /// `Server busy` error (-32000), so no client can pile up running
+    /// handlers. Nothing but MCP frames is written to stdout; logs go to
+    /// stderr.
     Mcp(commands::mcp::McpArgs),
 
     /// Run a protocol locally against a Surfpool fork and drive it (`a4 dev up`)
