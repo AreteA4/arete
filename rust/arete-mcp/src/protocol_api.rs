@@ -24,6 +24,26 @@ pub const TRANSACTION_SCOPES: [&str; 3] =
     ["protocol:read", "protocol:submit", "protocol:prepare:*"];
 /// Intent states after which nothing changes.
 pub const FINAL_INTENT_STATES: [&str; 4] = ["completed", "chain_failed", "expired", "rejected"];
+/// Every intent state, as the TypeScript client's `ProtocolIntentStatus`
+/// union lists them (`typescript/core/src/protocol/types.ts`). Any other
+/// `state` in an answer is not an intent's state at all.
+pub const INTENT_STATES: [&str; 8] = [
+    "prepared",
+    "submitting",
+    "partially_completed",
+    "completed",
+    "chain_failed",
+    "submitted_unknown",
+    "expired",
+    "rejected",
+];
+
+/// The intent state `body` names, when it is one of [`INTENT_STATES`].
+fn intent_state(body: &Value) -> Option<&str> {
+    body["state"]
+        .as_str()
+        .filter(|state| INTENT_STATES.contains(state))
+}
 /// The access rejection codes a session mint or a prepare may answer with.
 const ACCESS_CODES: [&str; 3] = [
     "step_requires_secret_key",
@@ -381,7 +401,10 @@ impl ProtocolApi {
             }
             bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
         }
-        if !submitted["state"].is_string() {
+        // Only an intent state other than `prepared` shows the API took
+        // the transactions: `prepared`, a string that is no intent state
+        // (a JSON error page) or no state at all shows nothing.
+        if !intent_state(&submitted).is_some_and(|state| state != "prepared") {
             return Err(anyhow!(SubmitUnknown {
                 status,
                 body: bounded_body(&submitted),
@@ -391,8 +414,7 @@ impl ProtocolApi {
         Ok(submitted)
     }
 
-    /// The execution intent's current state. A 404 with a JSON body, the
-    /// API saying it knows no such execution, fails with [`IntentGone`].
+    /// The execution intent's current state.
     pub async fn intent(&self, token: &str, execution_id: &str) -> Result<Value> {
         let (status, body) = self
             .api_json(
@@ -403,24 +425,25 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            let message = format!("Reading execution {execution_id} failed ({status}): {body}");
-            if status == reqwest::StatusCode::NOT_FOUND && body.is_object() {
-                return Err(anyhow!(IntentGone(message)));
-            }
-            bail!(message);
+            bail!("Reading execution {execution_id} failed ({status}): {body}");
         }
         Ok(body)
     }
 
     /// One read after a submit whose outcome is unknown: the intent's state
-    /// when the API took the transactions (any state but `prepared`), `None`
-    /// while it is still `prepared`. An answer without a state is an error:
-    /// it shows neither.
+    /// when the API took the transactions (an intent state other than
+    /// `prepared`), `None` while it is still `prepared`. An answer without
+    /// a state, or with one that is no intent state, is an error: it shows
+    /// neither.
     pub async fn taken_state(&self, token: &str, execution_id: &str) -> Result<Option<Value>> {
         let state = self.intent(token, execution_id).await?;
-        match state["state"].as_str() {
+        match intent_state(&state) {
             Some("prepared") => Ok(None),
             Some(_) => Ok(Some(state)),
+            None if state["state"].is_string() => bail!(
+                "Reading execution {execution_id} returned a state that is no intent state: {}",
+                bounded_body(&state)
+            ),
             None => bail!(
                 "Reading execution {execution_id} returned no state: {}",
                 bounded_body(&state)
@@ -527,19 +550,6 @@ fn bounded_body(body: &Value) -> String {
         other => other.to_string(),
     })
 }
-
-/// The API answered a read of an execution with a 404 of its own (a JSON
-/// body, not a proxy's page): it knows no such execution.
-#[derive(Debug)]
-pub struct IntentGone(String);
-
-impl std::fmt::Display for IntentGone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for IntentGone {}
 
 /// A submit answered with a 5xx, 408 or 429, or with a 2xx that names no
 /// intent state: a gateway, or an API that failed after taking the

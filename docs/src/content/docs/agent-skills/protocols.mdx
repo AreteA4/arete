@@ -186,12 +186,16 @@ step a second time while its run is in flight, unsettled or held:
 - While a run is unsettled (`settled: false`, or `submit-outcome-unknown`), a
   matching call answers for that execution and any other is refused with
   `step-unsettled`, until that answer, `protocol_intent` or `protocol_submit`
-  shows the execution final.
+  shows the execution final. A read that fails settles nothing, and a 404
+  never frees the step: when the execution can no longer be read, resend the
+  same signed transactions with `protocol_submit` if you have them, check
+  their signatures on chain, and restart `a4 mcp` to run the step again in
+  that session.
 - A finished run is held until its `expiresAt`, for at least 10 minutes and at
   most 1 hour. A matching call gets its answer again with `replayed: true`,
   `finishedAt` and `heldUntil`, and nothing is sent. This covers a run that
   `completed`, and one that ended `chain_failed`, `expired` or `rejected`
-  unless its final status reports every one of its transactions failed on
+  unless its final status reports every transaction it signed failed on
   chain. Nothing another call does ends a hold.
 - After the hold a matching call runs the step again, so read the execution
   with `protocol_intent` first.

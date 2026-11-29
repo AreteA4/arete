@@ -148,7 +148,10 @@ impl std::fmt::Display for MaybeSubmitted {
                 " Running protocol_execute again for this step with the same args or the same \
                  `idempotencyKey` resends them itself, and a new run needs a new \
                  `idempotencyKey`; restarting a4 mcp clears that guard: after a restart, a \
-                 run would prepare and sign a new execution."
+                 run would prepare and sign a new execution. If the execution can no longer \
+                 be read, the step stays reserved (a 404 never frees it): check the \
+                 transactions' signatures on chain, and restart a4 mcp to run the step again \
+                 in this session."
             )?;
         }
         Ok(())
@@ -225,6 +228,8 @@ struct HeldRun {
     until: Instant,
     /// When it finished, in Unix seconds: for display only.
     finished_at: i64,
+    /// How many transactions it signed and submitted.
+    transactions: usize,
 }
 
 /// Whether a call names the operation remembered under `key` with `args`:
@@ -381,42 +386,59 @@ fn outcome(
 const FAILED_ON_CHAIN: [&str; 2] = ["failed", "chain_failed"];
 
 /// The transactions of a finished execution (or of the answer made from
-/// it) that are not reported failed on chain, each as its index and state;
-/// `None` when it lists no transactions, which proves nothing either way.
+/// it) that have no failure reported on chain, out of the `signed` ones
+/// the run submitted, each as its index and what the status says of it. A
+/// transaction is proven failed only by a row with its `index` reported
+/// failed and no row for it in another state; a row without an `index`, or
+/// with one the run did not sign, proves nothing and is listed too.
 /// Nothing else proves a transaction did not land: not `expired`, not a
-/// missing `signature` (an intent that expired can land after all).
-fn unproven(intent: &Value) -> Option<Vec<String>> {
-    let listed = intent["transactions"]
+/// missing `signature` (an intent that expired can land after all), and
+/// not being left out of the list.
+fn unproven(intent: &Value, signed: usize) -> Vec<String> {
+    let rows = intent["transactions"]
         .as_array()
-        .filter(|listed| !listed.is_empty())?;
-    Some(
-        listed
+        .map_or(&[][..], Vec::as_slice);
+    let failed = |row: &Value| {
+        row["state"]
+            .as_str()
+            .is_some_and(|state| FAILED_ON_CHAIN.contains(&state))
+    };
+    let shown = |row: &Value| match row["state"].as_str() {
+        Some(state) => format!("`{state}`"),
+        None => "no state".to_string(),
+    };
+    let signed = signed as u64;
+    let mut without = Vec::new();
+    for index in 0..signed {
+        let mut own = rows
             .iter()
-            .enumerate()
-            .filter(|(_, transaction)| {
-                !transaction["state"]
-                    .as_str()
-                    .is_some_and(|state| FAILED_ON_CHAIN.contains(&state))
-            })
-            .map(|(position, transaction)| {
-                let index = transaction["index"].as_u64().unwrap_or(position as u64);
-                match transaction["state"].as_str() {
-                    Some(state) => format!("{index} (`{state}`)"),
-                    None => index.to_string(),
-                }
-            })
-            .collect(),
-    )
+            .filter(|row| row["index"].as_u64() == Some(index))
+            .peekable();
+        if own.peek().is_none() {
+            without.push(format!("{index} (not listed)"));
+        } else if let Some(row) = own.find(|row| !failed(row)) {
+            without.push(format!("{index} ({})", shown(row)));
+        }
+    }
+    for row in rows {
+        match row["index"].as_u64() {
+            Some(index) if index < signed => {}
+            Some(index) => without.push(format!("{index} ({}, not one it signed)", shown(row))),
+            None => without.push(format!("a row without an index ({})", shown(row))),
+        }
+    }
+    without
 }
 
-/// Whether a run whose execution ended as `intent` is held: when it
-/// completed, and when it ended otherwise unless its final status lists
-/// its transactions and reports every one failed on chain (see
-/// [`unproven`]). A step of several transactions can end `chain_failed`
-/// with its first transfer confirmed, and an `expired` one can still
-/// land: running either again from a fresh prepare could repeat a transfer.
-fn must_hold(intent: &Value) -> bool {
-    intent["state"] == "completed" || unproven(intent).is_none_or(|landed| !landed.is_empty())
+/// Whether a run that signed `signed` transactions and whose execution
+/// ended as `intent` is held: when it completed, and when it ended
+/// otherwise unless its final status reports every one of those
+/// transactions failed on chain (see [`unproven`]). A step of several
+/// transactions can end `chain_failed` with its first transfer confirmed,
+/// and an `expired` one can still land: running either again from a fresh
+/// prepare could repeat a transfer.
+fn must_hold(intent: &Value, signed: usize) -> bool {
+    intent["state"] == "completed" || signed == 0 || !unproven(intent, signed).is_empty()
 }
 
 /// A held run's answer to a matching call: what it answered, marked as a
@@ -438,20 +460,19 @@ fn replayed(step: &str, run: &HeldRun) -> Value {
              step again on purpose, pass a new `idempotencyKey`."
         )
     } else {
-        let landed = match unproven(&answer) {
-            Some(landed) if landed.len() == 1 => format!(
+        let landed = unproven(&answer, run.transactions);
+        let landed = if landed.len() == 1 {
+            format!(
                 "Its transaction {} is not reported failed on chain, so it landed or may \
                  still land",
                 landed[0]
-            ),
-            Some(landed) => format!(
+            )
+        } else {
+            format!(
                 "Its transactions {} are not reported failed on chain, so they landed or may \
                  still land",
                 landed.join(", ")
-            ),
-            None => "Its final status lists no transactions, which does not show that none \
-                     landed"
-                .to_string(),
+            )
         };
         format!(
             "This is the remembered answer of the protocol_execute of step '{step}' that \
@@ -1131,52 +1152,30 @@ impl ProtocolAgent {
     }
 
     /// Bring what the step calls hold in line with a read of
-    /// `execution_id` on `deployment`: the intent it showed, or the error
-    /// it failed with. Every path that reads an execution's state ends
-    /// here (`protocol_execute`, `protocol_submit` and `protocol_intent`),
-    /// and it touches only the active run that may have sent that
-    /// execution to that deployment. A final state ends the run: it is held
-    /// when [`must_hold`] says so, and the step call is free either way. So
-    /// does the API no longer knowing the execution
-    /// ([`crate::protocol_api::IntentGone`]) once its `expiresAt` has
-    /// passed, which holds nothing. Returns whether the run ended that way.
-    fn reconcile(
-        &self,
-        deployment: &str,
-        execution_id: &str,
-        read: Result<&Value, &anyhow::Error>,
-    ) -> bool {
-        match read {
-            Ok(intent) if crate::protocol_api::is_final(intent) => {}
-            Err(error)
-                if error
-                    .downcast_ref::<crate::protocol_api::IntentGone>()
-                    .is_some() => {}
-            _ => return false,
+    /// `execution_id` on `deployment`, which showed `intent`. Every path
+    /// that reads an execution's state ends here (`protocol_execute`,
+    /// `protocol_submit` and `protocol_intent`), and it touches only the
+    /// active run that may have sent that execution to that deployment. A
+    /// final state ends the run: it is held when [`must_hold`] says so, and
+    /// the step call is free either way. Nothing else ends one: a read that
+    /// fails, a 404 included, says nothing about what the API took.
+    fn reconcile(&self, deployment: &str, execution_id: &str, intent: &Value) {
+        if !crate::protocol_api::is_final(intent) {
+            return;
         }
         let Some(call) = self.active_call(deployment, execution_id) else {
-            return false;
+            return;
         };
         let dashmap::mapref::entry::Entry::Occupied(active) = self.active.entry(call.clone())
         else {
-            return false;
+            return;
         };
         let run = active.get();
         if !run.sent(deployment, execution_id) {
-            return false;
+            return;
         }
-        let Ok(intent) = read else {
-            let expired = self
-                .executions
-                .get(execution_id)
-                .and_then(|entry| entry.expires_at.as_ref().and_then(unix_seconds))
-                .is_some_and(|at| at < crate::dev::unix_now() as i64);
-            if expired {
-                active.remove();
-            }
-            return expired;
-        };
-        if must_hold(intent) {
+        let signed = run.signed.as_ref().map_or(0, Vec::len);
+        if must_hold(intent, signed) {
             let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
             let mut answer = outcome(execution_id, remembered.as_ref(), intent, true);
             if let Some(summary) = &run.summary {
@@ -1195,12 +1194,12 @@ impl ProtocolAgent {
                     finished,
                     until: finished + hold_for(expires_at.as_ref(), finished_at, self.hold),
                     finished_at,
+                    transactions: signed,
                 },
             );
         }
         // Held first, freed second: a matching call never finds neither.
         active.remove();
-        false
     }
 
     /// [`ProtocolApi::taken_state`], reconciled: the one read that settles
@@ -1211,14 +1210,12 @@ impl ProtocolAgent {
         token: &str,
         deployment: &str,
         execution_id: &str,
-    ) -> (Result<Option<Value>>, bool) {
+    ) -> Result<Option<Value>> {
         let read = target.api.taken_state(token, execution_id).await;
-        let gone = match &read {
-            Ok(Some(state)) => self.reconcile(deployment, execution_id, Ok(state)),
-            Ok(None) => false,
-            Err(error) => self.reconcile(deployment, execution_id, Err(error)),
-        };
-        (read, gone)
+        if let Ok(Some(state)) = &read {
+            self.reconcile(deployment, execution_id, state);
+        }
+        read
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1253,7 +1250,7 @@ impl ProtocolAgent {
                 poll_error: None,
             }
         };
-        self.reconcile(deployment, execution_id, Ok(&waited.state));
+        self.reconcile(deployment, execution_id, &waited.state);
         let mut result = outcome(execution_id, remembered, &waited.state, waited.settled);
         if let Some(error) = waited.poll_error {
             result["pollError"] = json!(error);
@@ -1283,17 +1280,9 @@ impl ProtocolAgent {
             .is_some_and(|entry| entry.sent);
         if sent {
             match self.taken(target, token, deployment, execution_id).await {
-                (Ok(Some(state)), _) => return Ok(state),
-                (Ok(None), _) => {}
-                // The step call was freed: nothing is left to resend.
-                (Err(error), true) => {
-                    return Err(error.context(format!(
-                        "Execution {execution_id} no longer exists and its expiresAt has \
-                         passed, so its transactions were not sent again; the step is free \
-                         to run again"
-                    )))
-                }
-                (Err(error), false) => return Err(self.maybe_submitted(execution_id, &error)),
+                Ok(Some(state)) => return Ok(state),
+                Ok(None) => {}
+                Err(error) => return Err(self.maybe_submitted(execution_id, &error)),
             }
         }
         self.executions
@@ -1313,7 +1302,7 @@ impl ProtocolAgent {
             None if error.downcast_ref::<reqwest::Error>().is_some() => false,
             None => return Err(error),
         };
-        match self.taken(target, token, deployment, execution_id).await.0 {
+        match self.taken(target, token, deployment, execution_id).await {
             Ok(Some(state)) => Ok(state),
             _ if refused => Err(error),
             Ok(None) => Err(self.maybe_submitted(
@@ -1353,7 +1342,9 @@ impl ProtocolAgent {
             .await?;
         self.prune_held();
         let read = target.api.intent(&token, execution_id).await;
-        self.reconcile(&deployment, execution_id, read.as_ref());
+        if let Ok(intent) = &read {
+            self.reconcile(&deployment, execution_id, intent);
+        }
         read
     }
 
@@ -1678,8 +1669,10 @@ impl ProtocolAgent {
                              key) to answer for that execution; once that answer, \
                              protocol_intent, or protocol_submit with its signed \
                              transactions, shows it final, the step is free for other calls. \
-                             Restarting a4 mcp clears this guard: after a restart, resend its \
-                             signed transactions with protocol_submit, and run the step again \
+                             If that execution can no longer be read, the step stays reserved \
+                             (a 404 never frees it): resend its signed transactions with \
+                             protocol_submit if you have them, check their signatures on \
+                             chain, and restart a4 mcp to run the step again in this session, \
                              only after checking that execution {execution}'s transactions \
                              did not land (`expired` alone does not show that).",
                             call.step, run.args, run.key

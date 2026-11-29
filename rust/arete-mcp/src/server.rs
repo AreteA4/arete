@@ -3656,8 +3656,8 @@ impl AreteMcp {
                           protocol_receipt). When a protocol_execute of this a4 mcp session \
                           left this execution unsettled, a read that shows it final settles \
                           that step too: its run is held or cleared as protocol_execute \
-                          describes, and the step is free for other calls. So does a 404 for \
-                          it after its `expiresAt`."
+                          describes, and the step is free for other calls. A read that fails \
+                          settles nothing: a 404 never frees the step."
     )]
     async fn protocol_intent(
         &self,
@@ -3740,10 +3740,13 @@ impl AreteMcp {
                           protocol_submit), a matching call answers for that execution \
                           (`note` says so) and any other is refused with `step-unsettled`, \
                           until that answer, protocol_intent or protocol_submit shows the \
-                          execution final. A \
+                          execution final; a 404 never frees the step, so when the execution \
+                          can no longer be read, resend the `signedTransactions` with \
+                          protocol_submit if you have them, check their signatures on chain, \
+                          and restart a4 mcp to run the step again in this session. A \
                           run that completed, or that ended `chain_failed`, `expired` or \
-                          `rejected` unless its final status reports every one of its \
-                          transactions failed on chain, is held until its `expiresAt`, for at \
+                          `rejected` unless its final status reports every transaction it \
+                          signed failed on chain, is held until its `expiresAt`, for at \
                           least 10 \
                           minutes and at most 1 hour: a matching call gets its answer again \
                           with `replayed: true`, `finishedAt` and `heldUntil`, and nothing is \

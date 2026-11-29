@@ -528,9 +528,13 @@ matches an earlier run when it passes that run's `idempotencyKey` (every answer
 carries one, generated when none is passed) or no key and the same args. One run
 per step is in flight (another call gets `step-in-flight`) or unsettled (a
 matching call answers for it and any other gets `step-unsettled`, until that
-answer, `protocol_intent` or `protocol_submit` shows it final). A finished run
-that completed, or whose final status does not report every one of its
-transactions failed on chain, is held until its `expiresAt`, for at least 10
+answer, `protocol_intent` or `protocol_submit` shows it final; a 404 never
+frees the step, so when the execution can no longer be read, resend the signed
+transactions with `protocol_submit` if you have them, check their signatures
+on chain, and restart `a4 mcp` to run the step again in that session). A
+finished run
+that completed, or whose final status does not report every transaction it
+signed failed on chain, is held until its `expiresAt`, for at least 10
 minutes and at most 1 hour: a matching call gets its answer again with
 `replayed: true`, whatever other calls did in between. After the hold a
 matching call runs the step again, so read the execution with `protocol_intent`
@@ -546,8 +550,10 @@ execution with `protocol_intent` before running the step again. Once
 read it with `protocol_intent` and not resubmit; a 5xx, 408 or 429 read, or a
 2xx without a state, is read again until the wait ends, keeping the last state.
 `dev_step` settles a submit whose answer is lost the same way (a 2xx whose body
-breaks off and a request that fails in transit included) and says why its read
-did not, and
+breaks off and a request that fails in transit included); when the read does
+not settle it, its error says why and to check the outcome of the execution's
+transactions before running the step again, since only a read that shows every
+one of them failed makes a new run safe. It
 reports a failed status read
 after its
 submit with the execution id and "do not resubmit", but a submit request it

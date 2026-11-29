@@ -66,6 +66,8 @@ struct MockState {
     /// How many more session mints succeed before each is refused with a
     /// 503 (default: all succeed).
     mints_left: Option<u32>,
+    /// A prepare answers two transactions instead of one.
+    two: bool,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -343,6 +345,19 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
             true => format!("e-{}", guard.prepared),
             false => "e-1".to_string(),
         };
+        // With `two`, a second transaction that writes another account.
+        let mut transactions = vec![tx];
+        if guard.two {
+            transactions.push(legacy_transaction(
+                &[wallet],
+                &[false],
+                &[[77; 32]],
+                &[program],
+            ));
+        }
+        let per_transaction = |entry: &dyn Fn(usize) -> Value| -> Value {
+            (0..transactions.len()).map(entry).collect()
+        };
         return (
             200,
             json!({
@@ -352,12 +367,15 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
                     "expiresAt": guard.expires_at.clone().unwrap_or(json!(1_900_000_000)),
                     "deployment": { "deploymentId": "d-1" } },
                 "intentHash": "h",
-                "transactions": [{ "index": 0, "transactionBase64": b64(&tx), "messageSha256": "m",
-                    "requiredWalletSigners": [b58(&wallet)] }],
-                "anatomy": [{ "index": 0, "memo": "", "instructions": [
-                    { "role": "program", "kind": "program", "programId": b58(&program) }
-                ] }],
-                "simulation": [{ "index": 0, "unitsConsumed": "1200" }],
+                "transactions": per_transaction(&|index| json!({ "index": index,
+                    "transactionBase64": b64(&transactions[index]), "messageSha256": "m",
+                    "requiredWalletSigners": [b58(&wallet)] })),
+                "anatomy": per_transaction(&|index| json!({ "index": index, "memo": "",
+                    "instructions": [
+                        { "role": "program", "kind": "program", "programId": b58(&program) }
+                    ] })),
+                "simulation": per_transaction(&|index| json!({ "index": index,
+                    "unitsConsumed": "1200" })),
             }),
         );
     }
@@ -1189,7 +1207,9 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
             " Running protocol_execute again for this step with the same args or the same \
              `idempotencyKey` resends them itself, and a new run needs a new `idempotencyKey`; \
              restarting a4 mcp clears that guard: after a restart, a run would prepare and \
-             sign a new execution.",
+             sign a new execution. If the execution can no longer be read, the step stays \
+             reserved (a 404 never frees it): check the transactions' signatures on chain, \
+             and restart a4 mcp to run the step again in this session.",
         );
     }
     text
@@ -2222,6 +2242,8 @@ async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
         restart(state);
         let mut guard = state.lock().unwrap();
         guard.numbered = true;
+        // The step really has the two transactions its status lists.
+        guard.two = true;
         guard.submit_answer = Some(taken("submitting"));
         guard.intent_answer = Some((
             200,
@@ -2301,80 +2323,174 @@ async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
     assert_eq!(counts(&state), (2, 2));
 }
 
-/// A finished run is held unless its final status proves nothing landed:
-/// every transaction it lists is reported `failed`, or, when it ended
-/// `expired` or `rejected`, was never sent. A status that lists no
-/// transactions, or a transaction in any other state, proves nothing.
+/// A finished run is freed only when its final status reports a failure
+/// on chain for every transaction it signed, matched by `index`, and lists
+/// no row in any other state. A transaction left out, a row repeated in
+/// its place, a row without an `index` or outside what was signed, and any
+/// other state (`expired` and a missing signature included) hold the run.
 #[test]
-fn only_proof_that_nothing_landed_frees_a_finished_run() {
-    let sent = |state: &str| json!({ "index": 0, "signature": "sig", "state": state });
-    let unsent = json!({ "index": 0, "signature": null, "state": "prepared" });
+fn only_a_failure_reported_for_every_signed_transaction_frees_a_run() {
+    let row =
+        |index: u64, state: &str| json!({ "index": index, "signature": "sig", "state": state });
     let cases = [
-        ("completed", json!([sent("confirmed")]), true),
-        ("completed", json!([]), true),
+        ("completed", 1, json!([row(0, "confirmed")]), true),
+        ("completed", 1, json!([row(0, "failed")]), true),
+        ("chain_failed", 1, json!([row(0, "failed")]), false),
+        ("chain_failed", 1, json!([row(0, "chain_failed")]), false),
+        ("expired", 1, json!([row(0, "failed")]), false),
         (
             "chain_failed",
-            json!([sent("confirmed"), sent("failed")]),
+            2,
+            json!([row(0, "chain_failed"), row(1, "failed")]),
+            false,
+        ),
+        (
+            "chain_failed",
+            2,
+            json!([row(0, "confirmed"), row(1, "failed")]),
             true,
         ),
-        ("chain_failed", json!([sent("failed"), sent("sent")]), true),
+        // Only the failed second row, once or twice: the first transaction
+        // has no evidence.
+        ("chain_failed", 2, json!([row(1, "failed")]), true),
         (
             "chain_failed",
-            json!([sent("failed"), sent("failed")]),
-            false,
+            2,
+            json!([row(1, "failed"), row(1, "failed")]),
+            true,
         ),
-        // A transaction that was never sent proves nothing after a chain
-        // failure: the status then contradicts itself.
-        ("chain_failed", json!([unsent.clone()]), true),
-        ("chain_failed", json!([]), true),
-        ("chain_failed", Value::Null, true),
-        // The per-transaction state fixtures show for a chain failure.
         (
             "chain_failed",
-            json!([sent("chain_failed"), sent("failed")]),
-            false,
+            2,
+            json!([row(0, "failed"), row(0, "failed")]),
+            true,
         ),
+        // A failed row beside another state for the same transaction.
+        (
+            "chain_failed",
+            1,
+            json!([row(0, "failed"), row(0, "sent")]),
+            true,
+        ),
+        // Rows that name no signed transaction.
+        (
+            "chain_failed",
+            1,
+            json!([row(0, "failed"), row(1, "failed")]),
+            true,
+        ),
+        ("chain_failed", 1, json!([{ "state": "failed" }]), true),
+        (
+            "chain_failed",
+            1,
+            json!([row(0, "failed"), { "state": "failed" }]),
+            true,
+        ),
+        ("chain_failed", 1, json!([]), true),
+        ("chain_failed", 1, Value::Null, true),
+        ("chain_failed", 1, json!("not a list"), true),
         // Neither `expired` nor a missing signature shows that a
         // transaction did not land: an expired intent can land after all.
-        ("expired", json!([unsent.clone()]), true),
         (
             "expired",
+            1,
             json!([{ "index": 0, "signature": null, "state": "expired" }]),
             true,
         ),
         (
             "expired",
+            1,
             json!([{ "index": 0, "signature": null, "state": "unknown" }]),
             true,
         ),
         (
             "expired",
+            1,
             json!([{ "index": 0, "state": "prepared" }]),
             true,
         ),
-        ("expired", json!([unsent.clone(), sent("failed")]), true),
-        ("expired", json!([sent("failed")]), false),
-        ("expired", json!([unsent.clone(), sent("sent")]), true),
-        ("expired", json!([sent("pending")]), true),
-        ("expired", json!([]), true),
-        ("rejected", json!([unsent.clone()]), true),
-        ("rejected", json!([sent("confirmed")]), true),
-        ("rejected", Value::Null, true),
-        ("rejected", json!("not a list"), true),
+        ("expired", 1, json!([row(0, "sent")]), true),
+        ("rejected", 1, json!([row(0, "confirmed")]), true),
+        ("rejected", 1, json!([]), true),
+        // A run that signed nothing proves nothing.
+        ("chain_failed", 0, json!([]), true),
     ];
-    for (state, transactions, held) in cases {
+    for (state, signed, transactions, held) in cases {
         let intent = json!({ "state": state, "transactions": transactions });
-        assert_eq!(must_hold(&intent), held, "{intent}");
+        assert_eq!(must_hold(&intent, signed), held, "{signed}: {intent}");
     }
-    // What a held run that did not complete says landed.
+    // What a held run that did not complete says has no failure reported.
     let intent = json!({ "state": "chain_failed", "transactions": [
-        sent("confirmed"), { "index": 1, "state": "failed" }, { "signature": "s" },
+        row(0, "confirmed"), row(1, "failed"), row(5, "failed"), { "signature": "s" },
     ] });
     assert_eq!(
-        unproven(&intent),
-        Some(vec!["0 (`confirmed`)".to_string(), "2".to_string()])
+        unproven(&intent, 3),
+        [
+            "0 (`confirmed`)",
+            "2 (not listed)",
+            "5 (`failed`, not one it signed)",
+            "a row without an index (no state)"
+        ]
     );
-    assert_eq!(unproven(&json!({ "state": "expired" })), None);
+    assert_eq!(
+        unproven(&json!({ "state": "expired" }), 2),
+        ["0 (not listed)", "1 (not listed)"]
+    );
+}
+
+/// A two-transaction step that ends `chain_failed` with only its failed
+/// second transaction listed, once or twice, says nothing of the first:
+/// the run is held, the same call replays and names the transaction with
+/// no failure reported, and the step is prepared once. With both reported
+/// failed the run is freed and the step runs again.
+#[tokio::test]
+async fn a_failed_step_is_freed_only_with_a_failure_for_every_transaction() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({});
+    let call = tip_call(&args);
+    let failed = |index: u64| json!({ "index": index, "signature": "sig", "state": "failed" });
+    let ends = |state: &Shared, transactions: Value| {
+        restart(state);
+        let mut guard = state.lock().unwrap();
+        guard.two = true;
+        guard.numbered = true;
+        guard.submit_answer = Some(taken("submitting"));
+        guard.intent_answer = Some((
+            200,
+            json!({ "state": "chain_failed", "transactions": transactions }),
+        ));
+    };
+    for transactions in [json!([failed(1)]), json!([failed(1), failed(1)])] {
+        ends(&state, transactions.clone());
+        let agent = signing_agent(dir.path(), &origin);
+        let first = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(first["state"], "chain_failed", "{first}");
+        let signed = sent(&state, "POST", "/submit")[0].body["signedTransactions"].clone();
+        assert_eq!(signed.as_array().map(Vec::len), Some(2), "{signed}");
+        let again = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(again["replayed"], true, "{transactions}: {again}");
+        assert_eq!(again["executionId"], "e-1", "{again}");
+        let note = again["note"].as_str().unwrap();
+        assert!(
+            note.contains(
+                "Its transaction 0 (not listed) is not reported failed on chain, so it landed \
+                 or may still land. Do not run the step again as it is"
+            ),
+            "{note}"
+        );
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{transactions}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{transactions}");
+    }
+
+    ends(&state, json!([failed(0), failed(1)]));
+    let agent = signing_agent(dir.path(), &origin);
+    exec(&agent, &call, None).await.unwrap();
+    assert!(agent.held.is_empty());
+    let again = exec(&agent, &call, None).await.unwrap();
+    assert_eq!(again["executionId"], "e-2", "{again}");
+    assert!(again.get("replayed").is_none(), "{again}");
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 }
 
 /// A held run that ended without listing its transactions says so, and
@@ -2398,8 +2514,8 @@ async fn a_held_run_that_lists_no_transactions_says_any_may_have_landed() {
     assert!(
         note.contains(
             "that ended `expired` as execution e-1: nothing was prepared, signed or sent for \
-             this call. Its final status lists no transactions, which does not show that none \
-             landed. Do not run the step again as it is"
+             this call. Its transaction 0 (not listed) is not reported failed on chain, so it \
+             landed or may still land. Do not run the step again as it is"
         ),
         "{note}"
     );
@@ -2526,12 +2642,15 @@ async fn reading_a_final_intent_settles_the_step_it_belongs_to() {
     assert_eq!(sent(&state, "POST", "/submit").len(), 2);
 }
 
-/// An execution the API no longer knows (a 404 of its own) after its
-/// `expiresAt` frees the step it left unsettled, read with
-/// `protocol_intent` or by the matching call itself. Before its
-/// `expiresAt`, or when a proxy answers the 404, the step stays unsettled.
+/// No 404 ends a run: not a proxy's page, not a JSON gateway 404, not the
+/// API's own, and not after `expiresAt`. The API answers 404 for any
+/// execution the session may not read, so it never shows the transactions
+/// were not taken. Whether the submit had answered `submitting` or its
+/// outcome was unknown, the step stays reserved: another call gets
+/// `step-unsettled`, the matching call answers for the unsettled run, and
+/// nothing is prepared a second time.
 #[tokio::test]
-async fn an_execution_gone_after_its_expiry_frees_its_step() {
+async fn a_404_never_frees_a_step() {
     let (origin, state) = mock_api();
     let dir = tempfile::tempdir().unwrap();
     let target = hosted(Some("d-1"));
@@ -2539,77 +2658,147 @@ async fn an_execution_gone_after_its_expiry_frees_its_step() {
     let call = tip_call(&args);
     let other_args = json!({ "amount": "2" });
     let other = tip_call(&other_args);
-    // A run left unsettled by a call that did not wait, whose execution
-    // then reads as `gone` answers.
-    let unsettled = |expires_at: Value, gone: (u16, Value)| {
-        let (state, origin, target, call, dir) = (&state, &origin, &target, &call, dir.path());
-        async move {
-            restart(state);
-            state.lock().unwrap().expires_at = Some(expires_at);
-            let agent = signing_agent(dir, origin);
+    let gone = [
+        json!("<html>no such page</html>"),
+        json!({ "message": "Not Found" }),
+        json!({ "error": "Execution intent not found", "code": "execution-intent-not-found" }),
+    ];
+    for (body, unknown) in gone.iter().flat_map(|body| [(body, false), (body, true)]) {
+        let case = format!("{body}, unknown submit: {unknown}");
+        restart(&state);
+        // Already past its `expiresAt`.
+        state.lock().unwrap().expires_at = Some(json!(1));
+        let agent = signing_agent(dir.path(), &origin);
+        if unknown {
+            {
+                let mut guard = state.lock().unwrap();
+                guard.submit_answer = Some((504, Value::Null));
+                guard.intent_answer =
+                    Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
+            }
+            let error = exec(&agent, &call, None).await.unwrap_err();
+            assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{case}");
+        } else {
             let pending = agent
-                .execute(target, call, Some(false), None)
+                .execute(&target, &call, Some(false), None)
                 .await
                 .unwrap();
-            assert_eq!(pending["settled"], false, "{pending}");
-            state.lock().unwrap().intent_answer = Some(gone);
-            agent
+            assert_eq!(pending["state"], "submitting", "{case}: {pending}");
         }
-    };
-    let not_found = || {
-        (
-            404,
-            json!({ "error": "not found", "code": "intent-not-found" }),
-        )
-    };
-    let ahead = json!(crate::dev::unix_now() + 600);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.submit_answer = None;
+            guard.intent_answer = Some((404, body.clone()));
+        }
 
-    // Read with protocol_intent: the step is free for other args.
-    let agent = unsettled(json!(1), not_found()).await;
-    let error = agent.intent(&target, "e-1").await.unwrap_err();
-    assert!(error.to_string().contains("(404 Not Found)"), "{error}");
-    assert!(agent.active.is_empty());
-    assert!(agent.held.is_empty());
-    state.lock().unwrap().intent_answer = None;
-    let fresh = exec(&agent, &other, None).await.unwrap();
-    assert!(fresh.get("replayed").is_none(), "{fresh}");
-
-    // Read by the matching call: it says so, and the next one runs anew.
-    let agent = unsettled(json!(1), not_found()).await;
-    let error = exec(&agent, &call, None).await.unwrap_err();
-    assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
-    assert!(
-        error.to_string().starts_with(
-            "Execution e-1 no longer exists and its expiresAt has passed, so its \
-             transactions were not sent again; the step is free to run again"
-        ),
-        "{error}"
-    );
-    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
-    state.lock().unwrap().intent_answer = None;
-    let anew = exec(&agent, &call, None).await.unwrap();
-    assert!(anew.get("note").is_none(), "{anew}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
-
-    // Not yet expired, or not the API's own 404: still unsettled.
-    for (expires_at, gone) in [
-        (ahead, not_found()),
-        (json!(1), (404, json!("<html>no such page</html>"))),
-        (Value::Null, not_found()),
-    ] {
-        let agent = unsettled(expires_at.clone(), gone).await;
-        agent.intent(&target, "e-1").await.unwrap_err();
+        let error = agent.intent(&target, "e-1").await.unwrap_err();
+        assert!(error.to_string().contains("(404 Not Found)"), "{case}");
+        assert_eq!(agent.active.len(), 1, "{case}");
         let error = exec(&agent, &other, None).await.unwrap_err();
         let busy = error.downcast_ref::<StepBusy>().expect("busy");
-        assert_eq!(busy.code, "step-unsettled", "{expires_at}: {error}");
+        assert_eq!(busy.code, "step-unsettled", "{case}: {error}");
+        // The matching call answers for the unsettled run: it cannot read
+        // it, so it sends nothing and names the execution.
         let error = exec(&agent, &call, None).await.unwrap_err();
-        assert!(
-            error.downcast_ref::<MaybeSubmitted>().is_some(),
-            "{expires_at}: {error}"
-        );
-        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{expires_at}");
-        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{expires_at}");
+        let unsettled = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unsettled.execution_id, "e-1", "{case}");
+        assert!(unsettled.signed.is_some(), "{case}");
+        assert_eq!(agent.active.len(), 1, "{case}");
+        assert!(agent.held.is_empty(), "{case}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
+
+        // Readable again: the same run settles, still prepared once.
+        state.lock().unwrap().intent_answer = None;
+        let done = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(done["executionId"], "e-1", "{case}: {done}");
+        assert_eq!(done["state"], "completed", "{case}: {done}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
     }
+}
+
+/// A 2xx submit answer shows the transactions were taken only when it
+/// names an intent state other than `prepared`. A JSON error page with a
+/// `state` of its own, or an answer that still says `prepared`, is settled
+/// with one read like any lost answer, with `wait: false` as with `wait:
+/// true`: still `prepared`, the call fails as an unknown submit with the
+/// signed transactions; taken, it carries on. A settle read that names a
+/// state that is no intent state shows neither.
+#[tokio::test]
+async fn a_submit_answer_that_names_no_taken_state_is_settled_with_one_read() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({});
+    let call = tip_call(&args);
+    let target = hosted(Some("d-1"));
+    let answers = [
+        json!({ "state": "error", "message": "upstream" }),
+        json!({ "executionId": "e-1", "state": "prepared" }),
+    ];
+    let prepared = || (200, json!({ "executionId": "e-1", "state": "prepared" }));
+    for (answer, wait) in answers
+        .iter()
+        .flat_map(|answer| [(answer, false), (answer, true)])
+    {
+        let case = format!("{answer}, wait: {wait}");
+        for read in [
+            prepared(),
+            taken(if wait { "completed" } else { "submitting" }),
+        ] {
+            let still_prepared = read.1["state"] == "prepared";
+            restart(&state);
+            {
+                let mut guard = state.lock().unwrap();
+                guard.submit_answer = Some((200, answer.clone()));
+                guard.intent_answer = Some(read);
+            }
+            let agent = signing_agent(dir.path(), &origin);
+            let result = agent.execute(&target, &call, Some(wait), None).await;
+            assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
+            if still_prepared {
+                let error = result.unwrap_err();
+                let unknown = error
+                    .downcast_ref::<MaybeSubmitted>()
+                    .unwrap_or_else(|| panic!("{case}: {error:#}"));
+                assert!(unknown.signed.is_some(), "{case}");
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("The submit was answered 200 OK ("),
+                    "{case}: {error}"
+                );
+                assert_eq!(
+                    sent(&state, "GET", "/execution-intents/e-1").len(),
+                    1,
+                    "{case}"
+                );
+            } else {
+                let result = result.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(result["executionId"], "e-1", "{case}: {result}");
+                assert_eq!(result["settled"], wait, "{case}: {result}");
+            }
+        }
+    }
+
+    // The settle read names a state that is no intent state either.
+    restart(&state);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((504, Value::Null));
+        guard.intent_answer = Some((200, json!({ "state": "error", "message": "upstream" })));
+    }
+    let error = exec(&signing_agent(dir.path(), &origin), &call, None)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("returned a state that is no intent state"),
+        "{error}"
+    );
 }
 
 /// Running `protocol_submit` again for an execution whose submit had an
@@ -2840,10 +3029,11 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
              call. Repeat that call (the same args without an `idempotencyKey`, or that key) \
              to answer for that execution; once that answer, protocol_intent, or \
              protocol_submit with its signed transactions, shows it final, the step is free \
-             for other calls. Restarting a4 mcp clears this guard: after a restart, resend its \
-             signed transactions with protocol_submit, and run the step again only after \
-             checking that execution e-1's transactions did not land (`expired` alone does \
-             not show that)."
+             for other calls. If that execution can no longer be read, the step stays reserved \
+             (a 404 never frees it): resend its signed transactions with protocol_submit if you \
+             have them, check their signatures on chain, and restart a4 mcp to run the step \
+             again in this session, only after checking that execution e-1's transactions did \
+             not land (`expired` alone does not show that)."
         )
     );
     // The same args under another key are another operation too.

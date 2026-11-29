@@ -241,8 +241,10 @@ No tool call waits on the network forever. Two bounds apply:
   that names no state or whose body cannot be read to its end, and a
   submit request that fails in transit, the same
   way: taken, the step completes; otherwise its error says why the read
-  did not settle it and to wait until `protocol_intent` (`dev: true`)
-  shows the execution settled or `expired` before running the step again.
+  did not settle it and to check the outcome of the execution's
+  transactions before running the step again: only a read that shows every
+  one of them failed makes a new run safe (not `completed`, and not
+  `expired` alone).
   It reports a failed status read after its submit with the execution id
   and "do not resubmit"; a submit request it loses in transit is reported
   as `Submit of '<step>' failed`, so check the environment's state before
@@ -308,11 +310,12 @@ within one `a4 mcp` session.
      `chain_failed`, and an `expired` execution can still land. Running
      either again from a fresh prepare could repeat a transfer.
    - A run is not held, so a matching call prepares and sends again, only
-     when the final status lists its transactions and reports every one
-     failed on chain (a transaction `state` of `failed` or
-     `chain_failed`). Nothing else counts: not `expired`, `unknown` or
-     `sent`, not a missing `signature`, and a final status that lists no
-     transactions proves nothing, so the run is held.
+     when the final status reports a failure on chain (a transaction
+     `state` of `failed` or `chain_failed`) for every transaction the run
+     signed and submitted, matched by `index`, and lists no row in another
+     state. Nothing else counts: not `expired`, `unknown` or `sent`, not a
+     missing `signature`, not a transaction left out of the list, a row
+     repeated in its place, or a row without an `index`.
    - The hold lasts until the execution's `expiresAt`, but at least 10
      minutes and at most 1 hour after the run finished. It is measured on
      the monotonic clock; wall-clock times appear only in the answer.
@@ -336,8 +339,9 @@ within one `a4 mcp` session.
    reconciled the same way (the polls inside a settle wait are not). It
    touches only the active run that signed that execution for that
    deployment. A final state ends the run: it becomes held, or is cleared,
-   by the rule above, and the step call is free. A `404` with a JSON body
-   for that execution after its `expiresAt` clears it too. So after
+   by the rule above, and the step call is free. Nothing else ends a run:
+   a read that fails says nothing about what the API took, and a `404`
+   never frees a run, whoever answers it and whenever. So after
    `settled: false`, reading the execution with `protocol_intent` until it
    is final frees the step for other `args`, and so does `protocol_submit`
    with its signed transactions.
@@ -386,16 +390,20 @@ within one `a4 mcp` session.
   them, recovery after a restart is the chain check above.
 - After a hold ends the run is forgotten, and a matching call, with or
   without its key, runs the step again.
-- An active run is cleared on a `404` with a JSON body after its
-  `expiresAt`. That takes any such `404` for the API's own, trusts the
-  local wall clock for "after", and assumes the API does not forget an
-  execution it took. Reads are matched by deployment id and execution id.
-  When the read that settles an unknown submit meets such a `404`, the
-  run is cleared although the error still says a re-run resends it. A 4xx
-  to a first submit clears the run at once.
+- A run whose execution can no longer be read stays unsettled, since no
+  `404` frees it: the API answers `404` for any execution the session may
+  not read, and a gateway can answer one too. To get out, resend the same
+  signed transactions with `protocol_submit` if you have them, check their
+  signatures on chain, and restart `a4 mcp` to run the step again in that
+  session. Reads are matched by deployment id and execution id. A 4xx to a
+  first submit clears the run at once.
 - An unsettled run stays until a read shows its execution final: one
   entry per step call left `settled: false` and never read again. Only a
   restart drops it otherwise.
+- Whether a failed run is freed rests on the final status listing a row
+  reported failed on chain for every transaction the run signed, matched
+  by `index`; a status that leaves one out, repeats a row or lists one
+  without an `index` holds the run.
 - A first call without a key, retried with a key once it has finished,
   is a new operation and sends the step again.
 
