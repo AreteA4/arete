@@ -3637,7 +3637,10 @@ impl AreteMcp {
                           that the execution's transactions did not land: `expired` alone does \
                           not show that. \
                           In this a4 mcp session, calling this again for an execution it sent \
-                          reads it before sending anything. A result over the 512 KiB \
+                          reads it before sending anything, and sends nothing when that read \
+                          fails: then check the transactions' signatures on chain and, to \
+                          send the same signed transactions again, restart a4 mcp and resend \
+                          them here. A result over the 512 KiB \
                           tool-result cap keeps only `executionId`, `state`, `settled`, \
                           `pollError`, `next` and a `note`; protocol_intent returns the \
                           execution's state and each transaction's index, state and \
@@ -9353,7 +9356,11 @@ pub(crate) mod deadline_tests {
                  resend the same signed transactions with protocol_submit, which is always \
                  safe (the chain takes a signed transaction once). Run the step again only \
                  after checking that this execution's transactions did not land: `expired` \
-                 alone does not show that."
+                 alone does not show that. In this a4 mcp session, protocol_submit for an \
+                 execution the session already sent reads it first and sends nothing when \
+                 that read fails. When the execution cannot be read, check the transactions' \
+                 signatures on chain; to send the same signed transactions again (they cannot \
+                 land twice), restart a4 mcp, then resend them with protocol_submit."
             ),
             "{message}"
         );

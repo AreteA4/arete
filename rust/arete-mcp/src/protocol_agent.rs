@@ -144,19 +144,25 @@ impl std::fmt::Display for MaybeSubmitted {
                 None => String::new(),
             }
         )?;
+        // For every caller, a direct protocol_submit included: a resend
+        // through this session repeats the read that failed.
+        write!(
+            f,
+            " In this a4 mcp session, protocol_submit for an execution the session already \
+             sent reads it first and sends nothing when that read fails. When the execution \
+             cannot be read, check the transactions' signatures on chain; to send the same \
+             signed transactions again (they cannot land twice), restart a4 mcp, then resend \
+             them with protocol_submit."
+        )?;
         if self.signed.is_some() {
             write!(
                 f,
                 " Running protocol_execute again for this step with the same args or the same \
                  `idempotencyKey` resends them itself, and a new run needs a new \
                  `idempotencyKey`; restarting a4 mcp clears that guard: after a restart, a \
-                 run would prepare and sign a new execution. If the execution can no longer \
-                 be read, the step stays reserved (a 404 never frees it), and protocol_submit \
-                 for an execution this session sent reads it first and sends nothing when \
-                 that read fails: check the transactions' signatures on chain. To run the \
-                 step again, only if none landed and none can still land, restart a4 mcp, \
-                 then run it. To send these same signed transactions again instead (they \
-                 cannot land twice), restart a4 mcp, then resend them with protocol_submit."
+                 run would prepare and sign a new execution. While the execution cannot be \
+                 read the step stays reserved (a 404 never frees it): to run the step again, \
+                 only if none landed and none can still land, restart a4 mcp, then run it."
             )?;
         }
         Ok(())

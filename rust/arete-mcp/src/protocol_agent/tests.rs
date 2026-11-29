@@ -1242,18 +1242,21 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
             ""
         }
     );
+    text.push_str(
+        " In this a4 mcp session, protocol_submit for an execution the session already sent \
+         reads it first and sends nothing when that read fails. When the execution cannot be \
+         read, check the transactions' signatures on chain; to send the same signed \
+         transactions again (they cannot land twice), restart a4 mcp, then resend them with \
+         protocol_submit.",
+    );
     if execute {
         text.push_str(
             " Running protocol_execute again for this step with the same args or the same \
              `idempotencyKey` resends them itself, and a new run needs a new `idempotencyKey`; \
              restarting a4 mcp clears that guard: after a restart, a run would prepare and \
-             sign a new execution. If the execution can no longer be read, the step stays \
-             reserved (a 404 never frees it), and protocol_submit for an execution this \
-             session sent reads it first and sends nothing when that read fails: check the \
-             transactions' signatures on chain. To run the step again, only if none landed and \
-             none can still land, restart a4 mcp, then run it. To send these same signed \
-             transactions again instead (they cannot land twice), restart a4 mcp, then resend \
-             them with protocol_submit.",
+             sign a new execution. While the execution cannot be read the step stays reserved \
+             (a 404 never frees it): to run the step again, only if none landed and none can \
+             still land, restart a4 mcp, then run it.",
         );
     }
     text
@@ -3467,6 +3470,65 @@ async fn no_answer_to_a_submit_is_a_refusal() {
         error.to_string().contains("answered 404 Not Found"),
         "{error}"
     );
+}
+
+/// A direct `protocol_submit` caller holds the signed transactions, so the
+/// error carries none. Its message still says what this session does on a
+/// retry (it reads first, and sends nothing when that read fails) and the
+/// way on with the same bytes, without the advice that is for
+/// `protocol_execute`. The retry itself sends nothing.
+#[tokio::test]
+async fn a_direct_submit_retry_with_an_unreadable_intent_names_the_way_on() {
+    let (origin, state) = mock_api();
+    let target = hosted(Some("d-1"));
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((404, json!({ "message": "Not Found" })));
+        guard.intent_answer = Some((502, json!("<html>bad gateway</html>")));
+    }
+    for attempt in 1..=2 {
+        let error = agent
+            .submit(&target, "e-1", &signed, None, None)
+            .await
+            .unwrap_err();
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("attempt {attempt}: {error:#}"));
+        assert_eq!(unknown.signed, None, "attempt {attempt}");
+        let message = error.to_string();
+        assert!(
+            message.ends_with(
+                " In this a4 mcp session, protocol_submit for an execution the session already \
+                 sent reads it first and sends nothing when that read fails. When the execution \
+                 cannot be read, check the transactions' signatures on chain; to send the same \
+                 signed transactions again (they cannot land twice), restart a4 mcp, then \
+                 resend them with protocol_submit."
+            ),
+            "attempt {attempt}: {message}"
+        );
+        assert!(
+            !message.contains("idempotencyKey"),
+            "attempt {attempt}: {message}"
+        );
+        // The retry read first, and that read failed: nothing more was sent.
+        assert_eq!(
+            sent(&state, "POST", "/submit").len(),
+            1,
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            sent(&state, "GET", "/execution-intents/e-1").len(),
+            attempt,
+            "attempt {attempt}"
+        );
+    }
 }
 
 /// A protocol_execute dropped mid-call (a host cancelled it) frees its
