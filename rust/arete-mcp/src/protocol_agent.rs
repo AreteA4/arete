@@ -97,7 +97,8 @@ struct Remembered {
 }
 
 /// A submit whose outcome is unknown: it failed in transit, or was answered
-/// 5xx, 408 or 429, and one read did not show the API took the
+/// with anything but a 2xx that names its execution taken, and one read
+/// did not show the API took the
 /// transactions. A read that shows the execution `prepared` does not rule
 /// that out, so the safe ways on are the same signed bytes again, which
 /// cannot land twice, or waiting until the execution is `expired`.
@@ -1262,10 +1263,10 @@ impl ProtocolAgent {
     /// never sending an execution twice: one this server already sent is
     /// sent again only when a read shows the API never took it (still
     /// `prepared`), so the same signed bytes go again. A submit whose
-    /// outcome is unknown (lost in transit, timed out, or any 5xx, 408 or
-    /// 429) is settled with one read: taken, its state is returned; a 5xx
-    /// whose body says `not_submitted` is a refusal; otherwise it fails
-    /// with [`MaybeSubmitted`].
+    /// outcome is unknown (lost in transit, timed out, or answered with
+    /// anything but a 2xx, a 4xx included) is settled with one read: taken,
+    /// its state is returned; an answer whose body says `not_submitted` is
+    /// a refusal; otherwise it fails with [`MaybeSubmitted`].
     async fn send_once(
         &self,
         target: &Target,

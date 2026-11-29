@@ -509,10 +509,11 @@ transaction (`sandbox_invoke`, `protocol_submit`, `protocol_execute`,
 is bounded. `sandbox_invoke` returns its idempotency key and says to look a
 timed-out action, or one a gateway answered, up with `sandbox_action` and retry
 it only under that key. A `protocol_submit` or `protocol_execute` submit whose
-answer is lost (it fails in transit, times out, is answered 5xx, 408 or 429
-with a `code` or without, or is a 2xx whose body breaks off or names no state)
-is settled with one read: if the API took it, the call goes on as submitted; if
-a 5xx, 408 or 429 said `"submissionState": "not_submitted"`, it is a refusal;
+answer is lost (it fails in transit, times out, is answered with anything but a
+2xx, a 4xx included, with a `code` or without, or is a 2xx whose body breaks off
+or names no state for that execution) is settled with one read: if the API took
+it, the call goes on as submitted; if the answer said
+`"submissionState": "not_submitted"`, it is a refusal;
 otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
 the `executionId`, its `deploymentId` and `expiresAt` and, from
 `protocol_execute`, the `signedTransactions` and `idempotencyKey`. A `prepared`
@@ -553,8 +554,9 @@ again until the wait ends, keeping the last state. A result for a submitted
 execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
 `settled`, `pollError`, `next` and a `note`, and leaves the rest to
 `protocol_intent`.
-`dev_step` settles a submit whose answer is lost the same way (a 2xx whose body
-breaks off and a request that fails in transit included); when the read does
+`dev_step` settles a submit whose answer is lost the same way (a 4xx, a 2xx
+whose body breaks off and a request that fails in transit included); when the
+read does
 not settle it, its error says why and to check the outcome of the execution's
 transactions before running the step again, since only a read that shows every
 one of them failed makes a new run safe. It

@@ -382,11 +382,13 @@ impl ProtocolApi {
         Ok(Prepared::Intent(prepared))
     }
 
-    /// Submit the signed transactions of a prepared intent. A 5xx, 408 or
-    /// 429 is [`SubmitUnknown`] whatever its body, a `code` included: a
-    /// gateway, or an API that failed after taking the transactions, may
-    /// have answered, so the caller settles it with one read. Only a body
-    /// that says `submissionState: "not_submitted"` marks it as refused. A
+    /// Submit the signed transactions of a prepared intent. Any answer
+    /// that is not a 2xx is [`SubmitUnknown`] whatever its status and
+    /// body, a 4xx and a `code` included: a gateway, a retry of the POST
+    /// that met the first one, or an API that failed after taking the
+    /// transactions, may have answered, so the caller settles it with one
+    /// read. Only a body that says `submissionState: "not_submitted"`, at
+    /// its top level or under `error`, marks it as refused. A
     /// 2xx whose body names no intent state (a proxy's page, a truncated
     /// answer), or names one for another execution or for none, is
     /// [`SubmitUnknown`] too: it does not show the API took them.
@@ -405,16 +407,16 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            if retried_status(status) {
-                return Err(anyhow!(SubmitUnknown {
-                    status,
-                    body: bounded_body(&submitted),
-                    not_submitted: ["submissionState", "submission_state"]
-                        .iter()
-                        .any(|field| submitted[*field] == "not_submitted"),
-                }));
-            }
-            bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
+            let not_submitted = [&submitted, &submitted["error"]].iter().any(|body| {
+                ["submissionState", "submission_state"]
+                    .iter()
+                    .any(|field| body[*field] == "not_submitted")
+            });
+            return Err(anyhow!(SubmitUnknown {
+                status,
+                body: bounded_body(&submitted),
+                not_submitted,
+            }));
         }
         // Only an intent state other than `prepared`, for this execution,
         // shows the API took the transactions: `prepared`, a string that
@@ -594,10 +596,10 @@ fn bounded_body(body: &Value) -> String {
     })
 }
 
-/// A submit answered with a 5xx, 408 or 429, or with a 2xx that names no
-/// intent state: a gateway, or an API that failed after taking the
-/// transactions, may have answered, so the transactions may have been
-/// taken unless the body says otherwise.
+/// A submit answered with anything but a 2xx, or with a 2xx that names no
+/// intent state for its execution: a gateway, or an API that failed after
+/// taking the transactions, may have answered, so the transactions may
+/// have been taken unless the body says otherwise.
 #[derive(Debug)]
 pub struct SubmitUnknown {
     pub status: reqwest::StatusCode,

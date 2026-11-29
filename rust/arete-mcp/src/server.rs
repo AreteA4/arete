@@ -3614,9 +3614,11 @@ impl AreteMcp {
                           per-transaction states with signatures. When `settled` is false, \
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
-                          the submit. A submit whose answer was lost (in transit, any 5xx, \
-                          408 or 429, or a 2xx whose body breaks off or names no state) and \
-                          that one read cannot show taken fails with \
+                          the submit. A submit whose answer was lost (in transit, anything \
+                          but a 2xx, a 4xx included, unless it says `submissionState: \
+                          \"not_submitted\"`, or a 2xx whose body breaks off or names no \
+                          state for this execution) and that one read cannot show taken \
+                          fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
                           and `expiresAt`. A read showing it `prepared` does not rule out that it \
                           was taken: never prepare and sign the step again; resending these \

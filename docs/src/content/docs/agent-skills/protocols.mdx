@@ -160,16 +160,19 @@ later with `protocol_intent`. Do not submit it again. When reading its state
 failed after the submit, `pollError` says why; the transactions were still
 submitted.
 
-When the submit's own answer was lost (it failed in transit, was answered 5xx,
-408 or 429, or was a 2xx whose body broke off or named no state) and one read
-cannot show the API took it, the error has code `submit-outcome-unknown`, the
+When the submit's own answer was lost (it failed in transit, was answered with
+anything but a 2xx, a 4xx included, or was a 2xx whose body broke off or named no
+state for that execution) and one read cannot show the API took it, the error
+has code `submit-outcome-unknown`, the
 `executionId`, its `deploymentId` and its `expiresAt`; from `protocol_execute`
 also the `signedTransactions` it signed and its `idempotencyKey`. A read that
 shows it `prepared` does not mean it was not taken, so never prepare and sign
 the step again. Resending the same signed transactions with `protocol_submit`
 is always safe (the chain takes a signed transaction once). Running the step
 again needs a new `idempotencyKey`, and only after checking that the earlier
-execution's transactions did not land: `expired` alone does not show that.
+execution's transactions did not land: `expired` alone does not show that. Only
+an answer that says `"submissionState": "not_submitted"` is a refusal that took
+nothing.
 
 ### Running a step again
 

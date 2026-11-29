@@ -1615,9 +1615,10 @@ impl DevClient {
         let submitted = 'submitted: {
             match api.submit(&prepared.token, execution_id, &signed).await {
                 Ok(submitted) => submitted,
-                // Any 5xx, 408 or 429, or a 2xx that names no state: the
-                // runtime may have taken the transactions, so one read
-                // settles it before reporting a failed submit.
+                // Anything but a 2xx (a 4xx included), or a 2xx that names
+                // no state for this execution: the runtime may have taken
+                // the transactions, so one read settles it before
+                // reporting a failed submit.
                 Err(error) => {
                     // Classified as the hosted path does: a request that
                     // failed in transit, or whose answer could not be read
@@ -2188,7 +2189,7 @@ mod tests {
                             .to_string();
                         let execution = [
                             "pending", "gateway", "lost", "busy", "internal", "refused", "page",
-                            "cutlost", "cut",
+                            "cutlost", "cut", "gone", "conflict", "badsig",
                         ]
                         .iter()
                         .find(|step| path.contains(&format!("/steps/{step}/")))
@@ -2236,6 +2237,21 @@ mod tests {
                         json!({ "code": "runtime-busy", "submissionState": "not_submitted" }),
                     )
                 } else if path == "/api/execution-intents/e-refused" {
+                    (200, json!({ "state": "prepared", "transactions": [] }))
+                } else if path.ends_with("/e-gone/submit") {
+                    // A gateway's 404; the status read gets the mock's 404.
+                    (404, json!({ "message": "Not Found" }))
+                } else if path.ends_with("/e-conflict/submit") {
+                    (409, json!({ "code": "intent-already-submitted" }))
+                } else if path == "/api/execution-intents/e-conflict" {
+                    (200, json!({ "state": "completed", "transactions": [] }))
+                } else if path.ends_with("/e-badsig/submit") {
+                    (
+                        400,
+                        json!({ "error": { "code": "intent-invalid",
+                            "submissionState": "not_submitted" } }),
+                    )
+                } else if path == "/api/execution-intents/e-badsig" {
                     (200, json!({ "state": "prepared", "transactions": [] }))
                 } else if path.ends_with("/e-pending/submit") {
                     (200, json!({ "state": "submitting", "transactions": [] }))
@@ -2446,6 +2462,22 @@ mod tests {
         );
         let message = format!("{refused:#}");
         assert!(message.contains("not submitted"), "{message}");
+        assert!(!message.contains("may have been taken"), "{message}");
+
+        // A 4xx is no refusal by itself: a gateway's 404 whose settle read
+        // fails too is an unknown outcome, a conflict whose read shows the
+        // execution taken carries on, and only one that says
+        // `not_submitted` (here under `error`) is a plain failed submit.
+        let gone = run("gone").await.unwrap_err();
+        let message = format!("{gone:#}");
+        assert!(message.contains("answered 404 Not Found"), "{message}");
+        assert!(message.ends_with(&guidance("e-gone")), "{message}");
+        let done = run("conflict").await.unwrap();
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["executionId"], "e-conflict", "{done}");
+        let refused = run("badsig").await.unwrap_err();
+        let message = format!("{refused:#}");
+        assert!(message.contains("refused with 400 "), "{message}");
         assert!(!message.contains("may have been taken"), "{message}");
     }
 
