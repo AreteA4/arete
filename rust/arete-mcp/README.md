@@ -235,15 +235,21 @@ No tool call waits on the network forever. Two bounds apply:
   body breaks off or stalls after the headers (its status) ends the wait
   with `executionId`, `settled: false`, the last state read, the failure in
   `pollError` and a `next` that says to read it with `protocol_intent` and
-  not resubmit, while a 5xx, 408 or 429, or a complete 2xx that names no
-  state (a proxy's page), is read again until the wait ends, keeping the
-  last state and noting it in `pollError`.
+  not resubmit, while a 5xx, 408 or 429 (whether or not its body arrives
+  whole), or a complete 2xx that names no state (a proxy's page), is read
+  again until the wait ends, keeping the last state and noting it in
+  `pollError`.
   A `protocol_submit` or `protocol_execute` result for a submitted
   execution that is over the 512 KiB tool-result cap (a long transaction
   list or simulation summary) is not refused for its size: it answers with
   `executionId`, `state`, `settled`, `pollError` when the status read
-  failed, `next` and a `note` saying the rest was left out and to read the
-  execution with `protocol_intent`.
+  failed, `next` and a `note` saying the rest was left out. `protocol_intent`
+  then returns the execution's state and each transaction's index, state
+  and signature: an intent over the cap, like a `dev_step` result over it,
+  keeps its fields that are not lists or objects (and `wallet`), each
+  transaction's `index`, `state` and `signature`, and a `note`, with the
+  other per-transaction details left out. The simulation summary is not
+  kept.
   `dev_step` settles any answer to its submit that is not a 2xx (a 4xx
   included), a 2xx that names no state for its execution or whose body
   cannot be read to its end, and a submit request that fails in transit,

@@ -487,14 +487,57 @@ impl ProtocolApi {
         }
     }
 
+    /// One status read for [`Self::wait_intent`], bounded by `left` (the
+    /// time left of the wait) in two phases, so a failure after the headers
+    /// still names the status. Unlike [`Self::api_json`], an answer whose
+    /// body cannot be read to its end (cut off, past the client timeout, or
+    /// stalled until `left` ran out) is an error that names its status, not
+    /// an empty body. The exception is a status the wait reads again
+    /// ([`retried_status`]): its body says nothing the wait needs, so it is
+    /// returned with an empty body whether or not the body arrived whole.
+    async fn poll_json(
+        &self,
+        path: &str,
+        token: &str,
+        left: Duration,
+    ) -> Result<(reqwest::StatusCode, Value)> {
+        let url = format!("{}{path}", self.api_base);
+        let started = Instant::now();
+        let response = crate::deadline::within(left, &url, async {
+            self.http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .with_context(|| format!("The protocol API is unreachable at {url}"))
+        })
+        .await?;
+        let status = response.status();
+        let left = left.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(left, response.text()).await {
+            Ok(Ok(text)) => text,
+            _ if retried_status(status) => String::new(),
+            Ok(Err(error)) => {
+                return Err(anyhow!(error).context(format!(
+                    "The protocol API's answer ({status}) from {url} could not be read to its end"
+                )))
+            }
+            Err(_) => {
+                bail!("The protocol API's answer ({status}) from {url} stalled before its end")
+            }
+        };
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, value))
+    }
+
     /// Poll the intent from `state` until it settles or `timeout` passes;
     /// each read gets only the time left. The transactions are already
     /// submitted, so a read that fails, times out, is refused or whose body
     /// cannot be read to its end ends the wait with the last state read and
     /// the failure in `poll_error` instead of an error that would lose the
-    /// execution id. A 5xx, 408 or 429, or a complete 2xx that names no
-    /// state (a proxy's page), is read again until the wait ends, keeping
-    /// the last state.
+    /// execution id. A 5xx, 408 or 429 (whether or not its body arrives
+    /// whole), or a complete 2xx that names no state (a proxy's page), is
+    /// read again until the wait ends, keeping the last state.
     pub async fn wait_intent(
         &self,
         token: &str,
@@ -503,7 +546,6 @@ impl ProtocolApi {
         timeout: Duration,
     ) -> Result<Settled> {
         let path = format!("/execution-intents/{}", path_segment(execution_id)?);
-        let url = format!("{}{path}", self.api_base);
         let deadline = Instant::now() + timeout;
         let mut poll_error = None;
         loop {
@@ -527,12 +569,7 @@ impl ProtocolApi {
             if left.is_zero() {
                 continue;
             }
-            let read = crate::deadline::within(
-                left,
-                &url,
-                self.api_json(reqwest::Method::GET, &path, token, None),
-            );
-            match read.await {
+            match self.poll_json(&path, token, left).await {
                 Ok((status, body))
                     if status.is_success()
                         && body["state"].is_string()
@@ -1038,6 +1075,34 @@ mod wait_tests {
         origin
     }
 
+    /// An API at `<origin>/api` that answers request number `n` (from 0)
+    /// with the raw response `answer(n)` returns, then closes the
+    /// connection, or holds it open when the flag is set.
+    fn scripted(answer: impl Fn(usize) -> (&'static str, bool) + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (n, mut stream) in listener.incoming().flatten().enumerate() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let (response, hold) = answer(n);
+                let _ = stream.write_all(response.as_bytes());
+                if hold {
+                    held.push(stream);
+                }
+            }
+        });
+        origin
+    }
+
+    /// A 200 that announces more body than it sends.
+    const SHORT_200: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\nconnection: close\r\n\r\n{\"state\": \"comp";
+    /// A 503 that announces more body than it sends.
+    const SHORT_503: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 400\r\nconnection: close\r\n\r\n<html>upstr";
+    const COMPLETED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 41\r\nconnection: close\r\n\r\n{\"executionId\":\"e-1\",\"state\":\"completed\"}";
+
     fn api(origin: &str) -> ProtocolApi {
         // No client timeout: only the wait bounds a read.
         ProtocolApi::new(
@@ -1083,6 +1148,60 @@ mod wait_tests {
             error.starts_with(&format!("request to {base} timed out after")),
             "{error}"
         );
+    }
+
+    /// A status read whose body stalls after its headers ends the wait at
+    /// the wait's own deadline, and `poll_error` still names the status the
+    /// headers carried.
+    #[tokio::test]
+    async fn a_body_that_stalls_past_the_wait_keeps_its_status() {
+        let origin = scripted(|_| (SHORT_200, true));
+        let (settled, took) = wait(&origin, Duration::from_secs(1)).await;
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(!settled.settled);
+        assert_eq!(settled.state, json!({ "state": "submitting" }));
+        assert_eq!(
+            settled.poll_error.unwrap(),
+            format!(
+                "The protocol API's answer (200 OK) from {origin}/api/execution-intents/e-1 \
+                 stalled before its end"
+            )
+        );
+    }
+
+    /// A 503 is read again whether or not its body arrives whole: after one
+    /// whose body breaks off, the next read settles the wait; when every
+    /// read is one, or one whose body stalls, the wait runs to its deadline
+    /// and reports the 503.
+    #[tokio::test]
+    async fn a_gateway_error_with_a_cut_body_is_read_again() {
+        let origin = scripted(|n| match n {
+            0 => (SHORT_503, false),
+            _ => (COMPLETED, false),
+        });
+        let (settled, took) = wait(&origin, Duration::from_secs(5)).await;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(settled.settled, "{:?}", settled.poll_error);
+        assert_eq!(
+            settled.state,
+            json!({ "executionId": "e-1", "state": "completed" })
+        );
+        assert_eq!(settled.poll_error, None);
+
+        for hold in [false, true] {
+            let origin = scripted(move |_| (SHORT_503, hold));
+            let (settled, took) = wait(&origin, Duration::from_millis(1200)).await;
+            assert!(took >= Duration::from_millis(1200), "read again: {took:?}");
+            assert!(took < Duration::from_millis(1700), "{took:?}");
+            assert!(!settled.settled);
+            assert_eq!(settled.state, json!({ "state": "submitting" }));
+            let error = settled.poll_error.unwrap();
+            assert!(
+                error.starts_with("Reading execution e-1 failed (503 Service Unavailable)"),
+                "{error}"
+            );
+        }
     }
 
     /// A refused status read ends the wait at once with its status and

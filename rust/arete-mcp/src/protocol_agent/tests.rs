@@ -74,6 +74,9 @@ struct MockState {
     /// body that breaks off before its announced length, closing the
     /// connection.
     truncate: Option<(&'static str, &'static str)>,
+    /// Bytes of logs on the transaction a submit answers with (default:
+    /// the answer lists no transaction).
+    submitted_logs: usize,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -409,9 +412,13 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
         }
         // Taken: the intent reads as its default from here on.
         guard.intent_answer = None;
+        let transactions = match guard.submitted_logs {
+            0 => json!([]),
+            bytes => json!([{ "index": 0, "state": "sent", "logs": "x".repeat(bytes) }]),
+        };
         return (
             200,
-            json!({ "executionId": asked, "state": "submitting", "transactions": [] }),
+            json!({ "executionId": asked, "state": "submitting", "transactions": transactions }),
         );
     }
     if path_only.starts_with("/api/execution-intents/") {
@@ -3657,6 +3664,81 @@ async fn submit_reports_a_status_body_that_breaks_off() {
         "{poll_error}"
     );
     assert!(!result.to_string().contains("session-token"), "{result}");
+}
+
+/// `protocol_execute`, called over the stdio transport with a signer, does
+/// not lose a submitted execution to the tool-result cap: a submit answer
+/// that makes the result too large comes back as the compact result that
+/// names the execution, not as the size refusal.
+#[tokio::test]
+async fn an_oversized_execute_result_still_names_the_execution() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (origin, state) = mock_api();
+    state.lock().unwrap().submitted_logs = crate::registry::MAX_RESPONSE_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let (signer, _) = signer(
+        dir.path(),
+        &origin,
+        &format!(
+            "deployments = [\"d-1\"]\nmaxSolPerTransaction = 0.01\nprograms = [\"{}\"]\n",
+            b58(&PROGRAM)
+        ),
+    );
+    let server = crate::AreteMcp::with_protocol_agent(
+        ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test"),
+    );
+
+    let (client, server_end) = tokio::io::duplex(1 << 20);
+    let (output, mut input) = tokio::io::split(client);
+    let (read, write) = tokio::io::split(server_end);
+    // `wait: false` answers with the submit's own, oversized, answer.
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "protocol_execute",
+        "arguments": {"step": "tip", "instance": "i-1", "deployment": "d-1", "wait": false},
+    }});
+    for message in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"execute-test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        &call.to_string(),
+    ] {
+        input
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let transport = crate::stdio_framing::StdioTransport::new(read, write);
+    let running = rmcp::ServiceExt::serve(server, transport).await.unwrap();
+    tokio::spawn(running.waiting());
+    let mut replies = tokio::io::BufReader::new(output).lines();
+    let answer = crate::deadline::watchdog(Duration::from_secs(10), async {
+        loop {
+            let line = replies.next_line().await.unwrap().expect("session ended");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == json!(2) {
+                return message;
+            }
+        }
+    })
+    .await;
+
+    assert!(
+        seen(&state)
+            .iter()
+            .any(|seen| seen.method == "POST" && seen.path.ends_with("/e-1/submit")),
+        "{answer}"
+    );
+    assert!(answer.get("error").is_none(), "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["executionId"], "e-1", "{body}");
+    assert_eq!(body["state"], "submitting", "{body}");
+    assert_eq!(body["settled"], false, "{body}");
+    assert_eq!(
+        body["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    assert!(body["note"].as_str().unwrap().contains("protocol_intent"));
+    assert!(body.get("transactions").is_none() && body.get("summary").is_none());
 }
 
 /// `http://<address>` of an RPC that answers every request with a 200
