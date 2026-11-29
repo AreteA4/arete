@@ -39,8 +39,19 @@ ignore = [
     { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (via futures-util); no maintained release to move to yet" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (direct dep of the CLI, auth and MCP crates; also via object_store, rmcp, schemars); no maintained release to move to yet" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (via object_store); no maintained release to move to yet" },
-    # curve25519-dalek 4.1.3 picks its AVX-512 backend at run time only when
-    # built with a nightly compiler; this workspace pins stable
-    # (rust-toolchain.toml), which is the advisory's own workaround for 4.x.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 scalar multiplication (via ed25519-dalek); not reachable on the pinned stable toolchain, and the fix needs the curve25519-dalek 5 / ed25519-dalek major bump, tracked separately" },
+    # curve25519-dalek, AVX-512 scalar multiplication. Accepted for one
+    # reviewed configuration only:
+    #   - every lockfile resolves curve25519-dalek at exactly 4.1.3, which
+    #     compiles the AVX-512 backend only with a nightly compiler;
+    #   - rust-toolchain.toml pins a numbered stable release;
+    #   - nothing sets the `curve25519_dalek_backend` cfg.
+    # scripts/check-curve25519-exception.sh fails the advisories workflow when
+    # one of these stops holding or the date below has passed. Look at the
+    # advisory again then; do not just move the date.
+    # 4.1.3 comes in through ed25519-dalek 2.2.0 and solana-pubkey 2.4.0, and
+    # the fix (5.1.0) is outside both of their 4.x requirements. Remove this
+    # entry and the script once no lockfile resolves a version below 5.1.0;
+    # moving ed25519-dalek alone does not get there.
+    # RUSTSEC-2026-0620 review-by: 2027-02-28
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via ed25519-dalek 2.2.0 and solana-pubkey 2.4.0) builds the affected AVX-512 backend only on nightly, and the toolchain is pinned to stable; the fix, 5.1.0, is outside both dependents' 4.x requirements. Bounded by scripts/check-curve25519-exception.sh" },
 ]
