@@ -3616,7 +3616,8 @@ impl AreteMcp {
                           `pollError` then says why, when reading its state failed after \
                           the submit. A submit whose answer was lost (in transit, anything \
                           but a 2xx, a 4xx included, unless it says `submissionState: \
-                          \"not_submitted\"`, or a 2xx whose body breaks off or names no \
+                          \"not_submitted\"` and a read then shows the execution still \
+                          `prepared`, or a 2xx whose body breaks off or names no \
                           state for this execution) and that one read cannot show taken \
                           fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \

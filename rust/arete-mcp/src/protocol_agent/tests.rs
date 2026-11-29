@@ -3326,8 +3326,10 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
 /// step stays reserved, and a retry with the same key prepares nothing.
 /// When the read shows the execution taken, the call carries on. Only a
 /// 4xx that says `submissionState: "not_submitted"`, at the top level or
-/// under `error`, is a refusal that frees the step. `protocol_submit`
-/// classifies a 4xx the same way.
+/// under `error`, and whose read shows the execution still `prepared`, is
+/// a refusal that frees the step: the marker names no execution, so when
+/// the read after it fails the outcome is unknown like any other.
+/// `protocol_submit` classifies a 4xx the same way.
 #[tokio::test]
 async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
     let (origin, state) = mock_api();
@@ -3410,6 +3412,38 @@ async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
         exec(&agent, &keyed, None).await.unwrap();
         assert_eq!(sent(&state, "POST", "/prepare").len(), 2, "{refusal}");
     }
+
+    // The same marker when the read after it fails: nothing tied to this
+    // execution says it was not taken, so the step stays reserved and a
+    // retry with the same key prepares nothing.
+    restart(&state);
+    let agent = signing_agent(dir.path(), &origin);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((
+            400,
+            json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
+        ));
+        guard.intent_answer = Some((502, json!("<html>bad gateway</html>")));
+    }
+    let error = exec(&agent, &keyed, None).await.unwrap_err();
+    let unknown = error
+        .downcast_ref::<MaybeSubmitted>()
+        .unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(unknown.execution_id, "e-1");
+    assert_eq!(unknown.signed.as_ref().map(Vec::len), Some(1));
+    assert!(
+        error
+            .to_string()
+            .starts_with("The submit was refused with 400 Bad Request"),
+        "{error}"
+    );
+    assert_eq!(agent.active.len(), 1);
+    let error = exec(&agent, &keyed, None).await.unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
+    assert_eq!(agent.active.len(), 1);
+    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
+    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
 
     // protocol_submit, for an execution this server did not prepare.
     restart(&state);

@@ -1635,7 +1635,9 @@ impl DevClient {
                     let read = api.taken_state(&prepared.token, execution_id).await;
                     let why = match read {
                         Ok(Some(state)) => break 'submitted state,
-                        _ if refused => {
+                        // The marker names no execution, so it is a plain
+                        // refusal only with a read of this one that agrees.
+                        Ok(None) if refused => {
                             return Err(error.context(NotSubmitted {
                                 step: step.to_string(),
                             }))
@@ -2189,7 +2191,7 @@ mod tests {
                             .to_string();
                         let execution = [
                             "pending", "gateway", "lost", "busy", "internal", "refused", "page",
-                            "cutlost", "cut", "gone", "conflict", "badsig",
+                            "cutlost", "cut", "gone", "conflict", "badsig", "marked",
                         ]
                         .iter()
                         .find(|step| path.contains(&format!("/steps/{step}/")))
@@ -2253,6 +2255,13 @@ mod tests {
                     )
                 } else if path == "/api/execution-intents/e-badsig" {
                     (200, json!({ "state": "prepared", "transactions": [] }))
+                } else if path.ends_with("/e-marked/submit") {
+                    // Marked as not submitted; the status read gets the
+                    // mock's 404.
+                    (
+                        400,
+                        json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
+                    )
                 } else if path.ends_with("/e-pending/submit") {
                     (200, json!({ "state": "submitting", "transactions": [] }))
                 } else if path == "/api/execution-intents/e-pending" {
@@ -2383,7 +2392,8 @@ mod tests {
     /// with one read: taken, the step completes; otherwise the error says
     /// why the read did not settle it and to wait for the execution to
     /// settle or expire, since a `prepared` read does not rule out that it
-    /// was taken. Only a body that says `not_submitted` is a plain refusal.
+    /// was taken. Only a body that says `not_submitted`, followed by a read
+    /// that shows the execution still `prepared`, is a plain refusal.
     #[tokio::test]
     async fn a_gateway_answer_to_a_submit_is_settled_with_one_read() {
         let (origin, _) = mock_runtime();
@@ -2467,7 +2477,8 @@ mod tests {
         // A 4xx is no refusal by itself: a gateway's 404 whose settle read
         // fails too is an unknown outcome, a conflict whose read shows the
         // execution taken carries on, and only one that says
-        // `not_submitted` (here under `error`) is a plain failed submit.
+        // `not_submitted` (here under `error`) and whose read shows the
+        // execution still `prepared` is a plain failed submit.
         let gone = run("gone").await.unwrap_err();
         let message = format!("{gone:#}");
         assert!(message.contains("answered 404 Not Found"), "{message}");
@@ -2479,6 +2490,20 @@ mod tests {
         let message = format!("{refused:#}");
         assert!(message.contains("refused with 400 "), "{message}");
         assert!(!message.contains("may have been taken"), "{message}");
+        // The same marker when the read after it fails: the marker names no
+        // execution, so the outcome is unknown.
+        let marked = run("marked").await.unwrap_err();
+        assert!(
+            marked.downcast_ref::<NotSubmitted>().is_some(),
+            "{marked:#}"
+        );
+        let message = format!("{marked:#}");
+        assert!(message.contains("refused with 400 "), "{message}");
+        assert!(
+            message.contains("; then Reading execution e-marked failed (404 "),
+            "{message}"
+        );
+        assert!(message.ends_with(&guidance("e-marked")), "{message}");
     }
 
     #[tokio::test]

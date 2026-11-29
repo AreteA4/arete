@@ -170,9 +170,10 @@ shows it `prepared` does not mean it was not taken, so never prepare and sign
 the step again. Resending the same signed transactions with `protocol_submit`
 is always safe (the chain takes a signed transaction once). Running the step
 again needs a new `idempotencyKey`, and only after checking that the earlier
-execution's transactions did not land: `expired` alone does not show that. Only
-an answer that says `"submissionState": "not_submitted"` is a refusal that took
-nothing.
+execution's transactions did not land: `expired` alone does not show that. An
+answer that says `"submissionState": "not_submitted"` is a refusal that took
+nothing when the read that follows shows the execution still `prepared`; when
+that read fails, the outcome is unknown and the step stays reserved.
 
 ### Running a step again
 

@@ -1304,7 +1304,8 @@ impl ProtocolAgent {
     /// outcome is unknown (lost in transit, timed out, or answered with
     /// anything but a 2xx, a 4xx included) is settled with one read: taken,
     /// its state is returned; an answer whose body says `not_submitted` is
-    /// a refusal; otherwise it fails with [`MaybeSubmitted`].
+    /// a refusal when the read shows the execution still `prepared`;
+    /// otherwise it fails with [`MaybeSubmitted`].
     async fn send_once(
         &self,
         target: &Target,
@@ -1343,7 +1344,9 @@ impl ProtocolAgent {
         };
         match self.taken(target, token, deployment, execution_id).await {
             Ok(Some(state)) => Ok(state),
-            _ if refused => Err(error),
+            // The marker names no execution, so it frees the step only with
+            // a read of this one that agrees: a failed read is unknown.
+            Ok(None) if refused => Err(error),
             Ok(None) => Err(self.maybe_submitted(
                 execution_id,
                 &anyhow!("{error:#}; a read then showed it still `prepared`"),

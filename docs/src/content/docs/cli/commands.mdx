@@ -513,7 +513,8 @@ answer is lost (it fails in transit, times out, is answered with anything but a
 2xx, a 4xx included, with a `code` or without, or is a 2xx whose body breaks off
 or names no state for that execution) is settled with one read: if the API took
 it, the call goes on as submitted; if the answer said
-`"submissionState": "not_submitted"`, it is a refusal;
+`"submissionState": "not_submitted"` and the read shows the execution still
+`prepared`, it is a refusal;
 otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
 the `executionId`, its `deploymentId` and `expiresAt` and, from
 `protocol_execute`, the `signedTransactions` and `idempotencyKey`. A `prepared`

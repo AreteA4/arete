@@ -305,11 +305,12 @@ within one `a4 mcp` session.
      rejection, an error), and one whose first submit the API refused
      saying it took nothing (any status with
      `"submissionState": "not_submitted"` in its body, at the top level or
-     under `error`, when the settle read does not show the execution
-     taken) or never received (the session mint failed), leaves nothing
-     active. No other answer to a submit does: a 4xx without that marker
-     is an unknown outcome (point 4), and the run stays. A refusal of a
-     later resend of an unsettled run leaves it unsettled.
+     under `error`, when the read that follows shows the execution still
+     `prepared`) or never received (the session mint failed), leaves
+     nothing active. No other answer to a submit does: a 4xx without that
+     marker, and an answer with it when the read that follows fails, is an
+     unknown outcome (point 4), and the run stays. A refusal of a later
+     resend of an unsettled run leaves it unsettled.
 2. _Held: finished runs, each until its hold ends._ They are kept apart
    from the active run, one entry per finished execution. Nothing that
    happens to another operation removes or shortens a held run: not a run
@@ -370,11 +371,13 @@ within one `a4 mcp` session.
    and a retry of that POST can meet a conflict),
    or 2xx with a body that cannot be read to its end or names no intent
    state for this execution, may still have been taken, with `wait: true` as with
-   `wait: false`. One read settles it: if the API took the transactions,
-   the call goes on as submitted; if the answer said
-   `"submissionState": "not_submitted"`, it is a refusal; otherwise (the
-   read shows it still `prepared`, fails, is a 404 or answers for another
-   execution) it
+   `wait: false`. One read settles it: if the read shows the API took the
+   transactions, the call goes on as submitted; if the answer said
+   `"submissionState": "not_submitted"` and the read shows the execution
+   still `prepared`, it is a refusal; otherwise (an answer without that
+   marker whose read shows it still `prepared`, or any answer whose read
+   fails, is a 404 or answers for another execution) the outcome is
+   unknown, the step stays reserved, and it
    fails with `{"code": "submit-outcome-unknown", "retryable": false,
    "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, and from
    `protocol_execute` also the `signedTransactions` it signed and the
