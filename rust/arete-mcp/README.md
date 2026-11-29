@@ -954,7 +954,7 @@ RUST_LOG=hs_mcp=debug,arete_sdk=info a4 mcp
 
 | Variable        | Purpose                                                                                      |
 | --------------- | -------------------------------------------------------------------------------------------- |
-| `ARETE_API_KEY` | API key for `connect` and the knowledge tools (required), and for widening `explore_stacks`   |
+| `ARETE_API_KEY` | API key for `connect` and the knowledge tools (required), and for widening `explore_stacks`, used only when no profile is selected |
 | `ARETE_API_URL` | API base for the discovery tools and credentials lookup. Defaults to `https://api.arete.run`  |
 | `ARETE_MCP_RPC_URL` | Solana RPC the protocol tools simulate prepared transactions against (signer balance changes) |
 | `ARETE_MCP_SIGNER_CONFIG` | A TOML file with a `[signer]` table, instead of `~/.arete/mcp.toml`                    |
