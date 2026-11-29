@@ -24,14 +24,14 @@ A client that does not read stdout is held back rather than buffered for.
 At most 32 requests are passed on whose reply is not yet written: the next
 ones wait, neither refused nor run, until a reply is written or a request
 cancelled. While they wait the server still reads stdin, so a cancellation,
-or anything else that is not a request, is acted on at once, and a request
-cancelled while it waits is dropped unanswered; once 64 KiB of requests wait
-it decodes no more, reads 64 KiB further ahead and leaves the rest in the
-pipe. What then waits on stdout is the results of those 32 requests and one
-encoded reply, as a reply is encoded only when it is its turn to be written,
-and the client's own writes block until it reads again. A reply over the
-16 MiB limit on a message is not sent: its request is answered with an
-`Internal error` (`-32603`) instead.
+or any other message of up to 64 KiB that is not a request, is acted on at
+once, and a request cancelled while it waits is dropped unanswered; once
+64 KiB of requests wait it decodes no more, reads 64 KiB further ahead and
+leaves the rest in the pipe. What then waits on stdout is the results of
+those 32 requests and one encoded reply, as a reply is encoded only when it
+is its turn to be written, and the client's own writes block until it reads
+again. A reply over the 16 MiB limit on a message is not sent: its request
+is answered with an `Internal error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
 32 back at once, but its handler is not stopped: it runs to its end and its
@@ -467,8 +467,9 @@ view. Equivalent subscriptions share one reference-counted wire subscription.
 Like the results of the discovery, dev and sandbox tools, what these four
 return is held to 512 KiB: a larger one is refused, with its size and how to
 make it smaller. That is `select`, a filter or a smaller `limit` for
-`query_entities`, a smaller `n` for `get_recent`, and `query_entities` with
-`select` in place of a `get_entity` or `list_entities` that is too large.
+`query_entities`, a smaller `n` for `get_recent`, and `query_entities` in
+place of a `get_entity` (with `select`) or a `list_entities` (with a filter
+and a smaller `limit`) that is too large.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the

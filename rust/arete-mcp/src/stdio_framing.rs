@@ -103,7 +103,8 @@
 //! skipped as they arrive, never buffered, and the frame after it is read as
 //! usual. A header block that cannot be used leaves the end of the message
 //! unknown, and the bytes after it cannot be told from its body: rather than
-//! guess, the transport answers with a `Parse error` and closes the stream.
+//! guess, the transport answers with a `Parse error` and closes the stream,
+//! reporting its end once the requests held back are passed on.
 //! That is a block (or a line of one) longer than [`MAX_HEADER_BYTES`], a
 //! header line that starts with whitespace, a line that is not a header, or
 //! a block without a usable `Content-Length`: missing, repeated, or not a
@@ -160,7 +161,9 @@ const MAX_OUTSTANDING_ID_BYTES: usize = 64 * 1024;
 /// [`MAX_REQUESTS_IN_FLIGHT`], in the bytes they took on the stream between
 /// them; the request that reaches it is still held. Up to it, the input
 /// behind a request held back is decoded, so that what is not a request, a
-/// cancellation above all, is not stuck behind one.
+/// cancellation above all, is not stuck behind one. A message is decoded
+/// there only once it is whole within [`MAX_READ_AHEAD_BYTES`]: a longer
+/// one waits, with what is behind it, until no request is held back.
 const MAX_HELD_BYTES: usize = 64 * 1024;
 
 /// Input `receive` reads on while it waits for a place under
@@ -652,13 +655,14 @@ where
     /// Remember the framing of a request, and forget a cancelled one: it is
     /// never answered. `false` for a message that is not passed on: a
     /// request answered here, which is one over the budget or one whose id
-    /// is already awaiting a reply, or, under a budget, the cancellation of
-    /// a request, which is cancelled here instead. JSON-RPC 2.0 wants
-    /// an id unique among those awaiting a reply, so the repeat is an
-    /// invalid request (code -32600) rather than a busy server's; it takes
-    /// no room in the budget, and the request it repeats keeps its framing.
-    /// A request passed on takes the place `receive` took for it; one
-    /// answered here leaves it for the next.
+    /// is already awaiting a reply; the cancellation of a request still
+    /// held back, which is dropped with it; or, under a budget, the
+    /// cancellation of a request, which is cancelled here instead. JSON-RPC
+    /// 2.0 wants an id unique among those awaiting a reply, so the repeat
+    /// is an invalid request (code -32600) rather than a busy server's; it
+    /// takes no room in the budget, and the request it repeats keeps its
+    /// framing. A request passed on takes the place `receive` took for it;
+    /// one answered here leaves it for the next.
     fn track(&mut self, message: &mut ClientJsonRpcMessage, framing: Framing) -> bool {
         match message {
             JsonRpcMessage::Request(request) => {
@@ -2294,41 +2298,101 @@ mod tests {
         assert_eq!(transport.held.len(), 1);
     }
 
-    #[tokio::test]
-    async fn a_cancellation_behind_requests_held_back_is_passed_on_and_frees_a_place() {
-        let last = MAX_REQUESTS_IN_FLIGHT as i64;
-        let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(2))].concat();
-        let (mut stdin, read) = tokio::io::duplex(input.len());
-        let (_client, server) = tokio::io::duplex(64 * 1024);
-        let (_, write) = tokio::io::split(server);
-        let mut transport = StdioTransport::new(read, write);
-        stdin.write_all(&input).await.unwrap();
-        for id in 1..=last {
-            assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+    /// A transport over `read` and `write`, under `budget` if there is one.
+    fn under<R, W>(read: R, write: W, budget: &Option<Budget>) -> StdioTransport<R, W>
+    where
+        R: AsyncRead + Send + Unpin,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let transport = StdioTransport::new(read, write);
+        match budget {
+            Some(budget) => transport.with_budget(budget.clone()),
+            None => transport,
         }
-        // Two requests wait for a place, and the cancellation behind them
-        // is passed on all the same.
-        let cancelled = tokio::time::timeout(Duration::from_secs(5), transport.receive())
-            .await
-            .expect("a cancellation behind requests held back is passed on")
-            .unwrap();
-        assert!(
-            matches!(cancelled, JsonRpcMessage::Notification(_)),
-            "{cancelled:?}"
-        );
-        // The place it frees goes to the older of the two, and the other
-        // still waits.
-        assert_eq!(request_id(&transport.receive().await.unwrap()), last + 1);
-        let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
-        assert!(waiting.is_err(), "{waiting:?}");
-        assert_eq!(transport.held.len(), 1);
-        assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_behind_requests_held_back_is_acted_on_and_frees_a_place() {
+        let last = MAX_REQUESTS_IN_FLIGHT as i64;
+        // Without a budget, and under one, as the server runs.
+        for budget in [None, Some(Budget::new())] {
+            let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(2))].concat();
+            let (mut stdin, read) = tokio::io::duplex(input.len());
+            let (_client, server) = tokio::io::duplex(64 * 1024);
+            let (_, write) = tokio::io::split(server);
+            let mut transport = under(read, write, &budget);
+            stdin.write_all(&input).await.unwrap();
+            for id in 1..=last {
+                assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+            }
+            // Two requests wait for a place, and the cancellation behind
+            // them is acted on all the same: passed on without a budget,
+            // taken here under one.
+            let mut next = tokio::time::timeout(Duration::from_secs(5), transport.receive())
+                .await
+                .expect("a cancellation behind requests held back is acted on")
+                .unwrap();
+            if budget.is_none() {
+                assert!(matches!(next, JsonRpcMessage::Notification(_)), "{next:?}");
+                next = transport.receive().await.unwrap();
+            }
+            // The place it frees goes to the older of the two, and the
+            // other still waits.
+            assert_eq!(request_id(&next), last + 1);
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
+            assert!(waiting.is_err(), "{waiting:?}");
+            assert_eq!(transport.held.len(), 1);
+            assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
+        }
     }
 
     #[tokio::test]
     async fn a_request_cancelled_while_it_is_held_back_is_never_passed_on_or_answered() {
         let last = MAX_REQUESTS_IN_FLIGHT as i64;
-        let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(last + 1))].concat();
+        for budget in [None, Some(Budget::new())] {
+            let input = [pings(MAX_REQUESTS_IN_FLIGHT + 2), line(&cancel(last + 1))].concat();
+            let (mut stdin, read) = tokio::io::duplex(input.len());
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let (_, write) = tokio::io::split(server);
+            let mut transport = under(read, write, &budget);
+            stdin.write_all(&input).await.unwrap();
+            for id in 1..=last {
+                assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+            }
+            // The cancellation is taken here, with the request it names: no
+            // place was freed, so the other one still waits.
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
+            assert!(waiting.is_err(), "{waiting:?}");
+            assert_eq!(transport.held.len(), 1);
+            assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
+            // The next place goes to it, and nothing answers the cancelled
+            // one, which took no place under the budget either.
+            transport.send(reply(1)).await.unwrap();
+            assert_eq!(request_id(&transport.receive().await.unwrap()), last + 2);
+            assert!(transport.held.is_empty());
+            assert_eq!(transport.held_bytes, 0);
+            assert!(transport.pending.is_none());
+            let replies = read_replies(&mut client, 1).await;
+            assert_eq!(replies[0].1["id"], json!(1));
+            assert_eq!(transport.requests.len(), MAX_REQUESTS_IN_FLIGHT);
+            if let Some(budget) = &budget {
+                assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - MAX_REQUESTS_IN_FLIGHT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_closed_behind_requests_held_back_ends_once_they_are_passed_on() {
+        let last = MAX_REQUESTS_IN_FLIGHT as i64;
+        // A header block that cannot be used, behind two requests that wait
+        // for a place.
+        let input = [
+            pings(MAX_REQUESTS_IN_FLIGHT + 2),
+            b"Content-Length: abc\r\n\r\n".to_vec(),
+        ]
+        .concat();
         let (mut stdin, read) = tokio::io::duplex(input.len());
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let (_, write) = tokio::io::split(server);
@@ -2337,21 +2401,20 @@ mod tests {
         for id in 1..=last {
             assert_eq!(request_id(&transport.receive().await.unwrap()), id);
         }
-        // The cancellation is taken here, with the request it names: no
-        // place was freed, so the other one still waits.
+        // It is answered, and the stream closed, but its end is not
+        // reported while requests still wait.
         let waiting = tokio::time::timeout(Duration::from_millis(50), transport.receive()).await;
         assert!(waiting.is_err(), "{waiting:?}");
-        assert_eq!(transport.held.len(), 1);
-        assert_eq!(transport.held_bytes, line(&ping(last + 2)).len());
-        // The next place goes to it, and nothing answers the cancelled one.
-        transport.send(reply(1)).await.unwrap();
-        assert_eq!(request_id(&transport.receive().await.unwrap()), last + 2);
-        assert!(transport.held.is_empty());
-        assert_eq!(transport.held_bytes, 0);
-        assert!(transport.pending.is_none());
+        assert!(transport.closed);
+        assert_eq!(transport.held.len(), 2);
         let replies = read_replies(&mut client, 1).await;
-        assert_eq!(replies[0].1["id"], json!(1));
-        assert_eq!(transport.requests.len(), MAX_REQUESTS_IN_FLIGHT);
+        assert_eq!(replies[0].1["error"]["code"], json!(PARSE_ERROR));
+        // They are passed on in order as places free, and then it ends.
+        for id in 1..=2 {
+            transport.send(reply(id)).await.unwrap();
+            assert_eq!(request_id(&transport.receive().await.unwrap()), last + id);
+        }
+        assert!(transport.receive().await.is_none());
     }
 
     #[tokio::test]
