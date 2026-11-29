@@ -193,9 +193,11 @@ step a second time while its run is in flight, unsettled or held:
   shows the execution final. A read that fails settles nothing, and a 404
   never frees the step. While the execution cannot be read, `protocol_submit`
   for an execution that session sent sends nothing, so check its
-  transactions' signatures on chain; only if none landed and none can still
-  land, restart `a4 mcp`, and then run the step again or resend the same
-  signed transactions with `protocol_submit`.
+  transactions' signatures on chain. To run the step again: only if none
+  landed and none can still land (`expired` alone does not show that),
+  restart `a4 mcp`, then run it. To send the same signed transactions again
+  instead, if you have them (they cannot land twice): restart `a4 mcp`, then
+  resend them with `protocol_submit`.
 - A finished run is held until its `expiresAt`, for at least 10 minutes and at
   most 1 hour. A matching call gets its answer again with `replayed: true`,
   `finishedAt` and `heldUntil`, and nothing is sent. This covers a run that

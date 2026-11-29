@@ -153,9 +153,10 @@ impl std::fmt::Display for MaybeSubmitted {
                  run would prepare and sign a new execution. If the execution can no longer \
                  be read, the step stays reserved (a 404 never frees it), and protocol_submit \
                  for an execution this session sent reads it first and sends nothing when \
-                 that read fails: check the transactions' signatures on chain; only if none \
-                 landed and none can still land, restart a4 mcp, and then run the step again \
-                 or resend them with protocol_submit."
+                 that read fails: check the transactions' signatures on chain. To run the \
+                 step again, only if none landed and none can still land, restart a4 mcp, \
+                 then run it. To send these same signed transactions again instead (they \
+                 cannot land twice), restart a4 mcp, then resend them with protocol_submit."
             )?;
         }
         Ok(())
@@ -1718,10 +1719,10 @@ impl ProtocolAgent {
                              If that execution can no longer be read, the step stays reserved \
                              (a 404 never frees it), and protocol_submit for an execution this \
                              session sent reads it first and sends nothing when that read \
-                             fails: check its transactions' signatures on chain; only if none \
-                             landed and none can still land (`expired` alone does not show \
-                             that), restart a4 mcp, and then run the step again or resend its \
-                             signed transactions with protocol_submit.",
+                             fails: check its transactions' signatures on chain; to run the \
+                             step again, only if none landed and none can still land \
+                             (`expired` alone does not show that), restart a4 mcp, then run \
+                             it.",
                             call.step, run.args, run.key
                         ),
                         execution_id,
