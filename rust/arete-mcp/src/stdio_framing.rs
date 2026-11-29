@@ -92,6 +92,17 @@
 //! [`MAX_REQUESTS_IN_FLIGHT`] at once, but never the bytes of a result its
 //! handler had already returned.
 //!
+//! A frame that is started is finished, whatever becomes of the `send`
+//! that started it. A `send` dropped part way through its frame hands the
+//! writer, with the frame and the places of the request it answers, to a
+//! task that writes the rest: the client gets the whole reply as it reads,
+//! with no other send and no further input to resume it, and the places
+//! are given back only then. The task has the writer from the send, which
+//! never let go of it, so there is at most one, and no frame starts until
+//! it ends: once the frame is written, the write fails, or the transport
+//! is closed or dropped. A `send` dropped before its frame is started
+//! sends nothing.
+//!
 //! Closing the transport gives up the replies still being written, or
 //! waiting to be: rmcp closes it once it has stopped waiting for them, and
 //! a reply stuck on a stdout the client no longer reads must not hold the
@@ -141,7 +152,7 @@ use rmcp::transport::Transport;
 use rmcp::RoleServer;
 use serde_json::error::Category;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::handler_budget::{Admission, Budget, OVER_BUDGET};
@@ -333,9 +344,11 @@ struct Writer<W> {
     /// `None` once closed.
     stream: Option<W>,
     /// The frame being written and how much of it is, until it is written
-    /// and flushed. A write dropped part way (`receive` is polled inside a
-    /// `select!`) leaves it here, and every write finishes it before
-    /// starting its own frame, so frames never interleave.
+    /// and flushed. A write of `receive`'s dropped part way (it is polled
+    /// inside a `select!`) leaves it here, and every write finishes it
+    /// before starting its own frame, so frames never interleave. A `send`
+    /// dropped part way does not leave its frame to the next write, which
+    /// may never come; see [`Started`].
     in_flight: Option<InFlight>,
     progress: Arc<Progress>,
 }
@@ -378,6 +391,70 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.progress.note();
         self.in_flight = None;
         Ok(())
+    }
+}
+
+/// What a `send` holds for the request it answers until the reply is
+/// written or given up: its places under the budget, which carries the
+/// bytes of its result, and under [`MAX_REQUESTS_IN_FLIGHT`].
+type Places = (Option<Admission>, Option<OwnedSemaphorePermit>);
+
+/// A frame its `send` has started, with all the send holds to write it:
+/// the writer, the request's places, and how it hears of the transport
+/// closing. It is emptied once the frame is written or its write has
+/// failed. Dropped before that, as the `send` was part way through the
+/// frame, it hands them to a task that writes the rest. Nothing else
+/// would: with no other send, and `receive` waiting on input, the rest of
+/// the frame would stay unwritten however much of stdout the client read.
+/// The writer goes from the send to the task without being let go of, so
+/// no second such task can exist beside it, and it ends once the frame is
+/// written, the write fails, or the transport is closed or dropped.
+struct Started<W: AsyncWrite + Send + Unpin + 'static>(
+    Option<(OwnedMutexGuard<Writer<W>>, watch::Receiver<bool>, Places)>,
+);
+
+impl<W: AsyncWrite + Send + Unpin + 'static> Started<W> {
+    /// Write the frame to its end.
+    async fn finish(mut self) -> io::Result<()> {
+        let Some((writer, ..)) = &mut self.0 else {
+            return Ok(());
+        };
+        let written = writer.finish().await;
+        self.0 = None;
+        written
+    }
+}
+
+impl<W: AsyncWrite + Send + Unpin + 'static> Drop for Started<W> {
+    fn drop(&mut self) {
+        let Some((mut writer, mut closing, places)) = self.0.take() else {
+            return;
+        };
+        // Given up with the send: the transport is closing, or there is no
+        // runtime left to finish the frame on.
+        if *closing.borrow() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _places = places;
+            tokio::select! {
+                biased;
+                // A `send` can be dropped by whoever holds it. Nothing
+                // holds this task, so it ends with the transport, closed
+                // or just dropped.
+                () = async {
+                    let _ = closing.wait_for(|closing| *closing).await;
+                } => {}
+                written = writer.finish() => {
+                    if let Err(error) = written {
+                        tracing::error!("error finishing a reply whose send was dropped: {error}");
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -836,22 +913,27 @@ where
         let write = Arc::clone(&self.write);
         let closing = self.closing.subscribe();
         async move {
-            let _places = (admission, place);
+            // Kept until the reply is written or given up: by this future,
+            // then by `Started` once its frame is.
+            let places: Places = (admission, place);
             let Some(framing) = framing else {
                 return Ok(());
             };
+            let closed_first = closed_by(closing.clone());
             tokio::select! {
                 biased;
-                () = closed_by(closing) => Err(closed()),
+                () = closed_first => Err(closed()),
                 written = async {
-                    let mut writer = write.lock().await;
+                    let mut writer = write.lock_owned().await;
                     writer.finish().await?;
                     // Encoded only now that it is its turn, so no more than
                     // one frame ever waits on stdout; what waits behind it
                     // are results.
                     let frame = encode_reply(item, framing)?;
                     writer.start(frame);
-                    writer.finish().await
+                    // From here the frame is finished even if this future
+                    // is dropped.
+                    Started(Some((writer, closing, places))).finish().await
                 } => written,
             }
         }
@@ -3290,6 +3372,106 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::NotConnected, "{error}");
         }
         assert_eq!(budget.free(), MAX_RUNNING_HANDLERS);
+    }
+
+    /// A transport under `budget` that has passed on request 1, whose
+    /// handler has returned a result of 100 bytes; the client, which reads
+    /// nothing yet of a stdout with room for part of the reply only; and
+    /// the stdin the transport reads, open for as long as it is kept.
+    async fn answering(
+        budget: &Budget,
+    ) -> (
+        StdioTransport<tokio::io::DuplexStream, tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let (mut stdin, read) = tokio::io::duplex(1024);
+        let (client, server) = tokio::io::duplex(8);
+        let (_, write) = tokio::io::split(server);
+        let mut transport = StdioTransport::new(read, write).with_budget(budget.clone());
+        stdin.write_all(&line(&ping(1))).await.unwrap();
+        let request = transport.receive().await.unwrap();
+        budget.reserve(&admission_of(&request), 100).await;
+        (transport, client, stdin)
+    }
+
+    /// Wait until every place under `budget` is free, or fail after 5 s.
+    async fn until_free(budget: &Budget) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.free() != MAX_RUNNING_HANDLERS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a place was kept once its frame was done with");
+    }
+
+    #[tokio::test]
+    async fn a_frame_whose_send_is_dropped_part_way_is_finished_with_no_other_send_and_no_more_input(
+    ) {
+        let budget = Budget::new();
+        let (mut transport, mut client, _stdin) = answering(&budget).await;
+        let window = Arc::clone(&transport.window);
+        let sent = transport.send(reply(1));
+        // `receive` waits on a stdin that stays open and brings nothing,
+        // and the send is dropped once part of its frame is written.
+        let mut received = std::pin::pin!(transport.receive());
+        let part_way = tokio::time::timeout(Duration::from_millis(50), async {
+            tokio::join!(sent, &mut received)
+        })
+        .await;
+        assert!(part_way.is_err());
+        // The request keeps its places, and the bytes of its result, while
+        // its frame is unfinished.
+        assert_eq!(window.available_permits(), MAX_REQUESTS_IN_FLIGHT - 1);
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
+        assert_eq!(budget.free_result_bytes(), MAX_RESULT_BYTES - 100);
+
+        // The client reads, and the whole frame arrives: `receive` still
+        // waits, and nothing else is sent.
+        let read = tokio::time::timeout(Duration::from_secs(5), read_replies(&mut client, 1));
+        let replies = tokio::select! {
+            replies = read => replies.expect("the rest of the frame was never written"),
+            message = &mut received => panic!("received {message:?} of no input"),
+        };
+        assert_eq!(replies[0].0, Framing::Ndjson);
+        assert_eq!(replies[0].1["id"], json!(1));
+        assert!(replies[0].1["result"].is_object(), "{}", replies[0].1);
+        // Written, the frame gives the places back.
+        until_free(&budget).await;
+        assert_eq!(window.available_permits(), MAX_REQUESTS_IN_FLIGHT);
+        assert_eq!(budget.free_result_bytes(), MAX_RESULT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_frame_whose_send_was_dropped_part_way_is_given_up_with_the_transport() {
+        // Closed, and dropped unclosed.
+        for close in [true, false] {
+            let budget = Budget::new();
+            let (mut transport, mut client, _stdin) = answering(&budget).await;
+            let part_way =
+                tokio::time::timeout(Duration::from_millis(50), transport.send(reply(1))).await;
+            assert!(part_way.is_err(), "{part_way:?}");
+            assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
+            if close {
+                tokio::time::timeout(Duration::from_secs(5), transport.close())
+                    .await
+                    .expect("close waited on a frame its send had left unfinished")
+                    .unwrap();
+            }
+            drop(transport);
+            // What was finishing the frame ends: the places are given
+            // back, and stdout ends where the frame was left.
+            until_free(&budget).await;
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out))
+                .await
+                .expect("stdout was kept open")
+                .unwrap();
+            let frame = encode(&reply(1), Framing::Ndjson).unwrap();
+            assert!(!out.is_empty() && out.len() < frame.len(), "{out:?}");
+            assert!(frame.starts_with(&out), "{out:?}");
+        }
     }
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"framing-test","version":"0"}}}"#;
