@@ -49,8 +49,12 @@ server that `a4 init` configured. Where each host keeps its configuration
 configuration runs `a4 --profile agent mcp`, which reads only the `agent`
 profile's login and ignores `ARETE_API_KEY`; on a host without the login,
 store the agent's key with `a4 --profile agent auth login --key <a4_ak_...>`.
-A server launched with another profile or API (`--api-url` /
-`ARETE_API_URL`) reads the login for that profile and API instead.
+That is the command for a generated configuration using the default API. The
+server still inherits `ARETE_API_URL` from its host, and a login is saved for
+the API of the terminal it is run in: when the server's API differs, pass it
+explicitly with
+`a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`.
+A server launched with another profile reads that profile's login instead.
 
 ## 3. Choose the sandbox
 
