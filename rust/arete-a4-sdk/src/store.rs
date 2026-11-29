@@ -1137,16 +1137,28 @@ impl SharedStore {
     /// breaks. Returns how many entities the subscription holds, visited or
     /// not; a `limit` of 0 visits nothing and still counts them.
     ///
-    /// No entity is cloned, and the membership is walked once, to its end.
-    /// An unsorted subscription is read in place: `keep` runs on each
-    /// entity in turn until `limit` are kept, and a kept entity is visited
-    /// at once. A sorted subscription is not sorted for this. The walk holds
-    /// references to the kept entities that sort first among those it has
-    /// passed, never more than `limit` of them whatever the size of the
-    /// membership, and visits them in order when it ends. There `keep` runs
-    /// in membership order, on each entity while fewer than `limit` are
-    /// held and after that only on one that sorts before the last of those
-    /// held, so it can be asked about entities that are not visited.
+    /// No entity is cloned, and the membership is walked to its end. An
+    /// unsorted subscription is read in place: `keep` runs on each entity in
+    /// turn until `limit` are kept, and a kept entity is visited at once.
+    ///
+    /// A sorted subscription whose sort values are all of one kind (numbers,
+    /// strings, booleans, or arrays and objects; a missing or `null` value
+    /// goes with any) is not sorted for this. The walk holds references to
+    /// the kept entities that sort first among those it has passed, never
+    /// more than `limit` of them whatever the size of the membership, and
+    /// visits them in order when it ends. There `keep` runs in membership
+    /// order, on each entity while fewer than `limit` are held and after
+    /// that only on one that sorts before the last of those held, so it can
+    /// be asked about entities that are not visited.
+    ///
+    /// Sort values of more than one kind are not in an order a selection can
+    /// follow. At the first entity of a second kind the walk is given up and
+    /// the read is answered from the full sort of the membership, the one
+    /// [`Self::list_for_subscription`] makes: `keep` then runs on the sorted
+    /// entities in turn until `limit` are kept, so it is asked a second time
+    /// about entities it was asked about during the walk. Either way the
+    /// entities visited are the first `limit` of that list that `keep`
+    /// accepts.
     ///
     /// `keep` and `visit` run under the store's read lock, so they must be
     /// quick and must not call back into the store; frames wait to be
@@ -1324,7 +1336,7 @@ fn query_members<'a>(
     state: &'a StoreState,
     subscription_id: &str,
 ) -> Option<(
-    impl Iterator<Item = (&'a str, &'a Value)> + 'a,
+    impl Iterator<Item = (&'a str, &'a Value)> + Clone + 'a,
     Option<&'a SortConfig>,
 )> {
     let query = state.queries.get(subscription_id)?;
@@ -1345,18 +1357,53 @@ fn list_query_raw(state: &StoreState, subscription_id: &str) -> Vec<Value> {
     };
     // A full list needs the whole order. It is sorted through references,
     // so each entity is copied once, into its place.
-    let mut rows: Vec<Member<'_>> = members
+    sorted_members(members, sort)
+        .iter()
+        .map(|member| member.value.clone())
+        .collect()
+}
+
+/// The members of a sorted subscription in its order: the stable sort of the
+/// membership by [`compare_members`].
+fn sorted_members<'a>(
+    members: impl Iterator<Item = (&'a str, &'a Value)>,
+    sort: &SortConfig,
+) -> Vec<Member<'a>> {
+    let mut rows: Vec<Member<'a>> = members
         .map(|(key, value)| Member::new(key, value))
         .collect();
     rows.sort_by(|left, right| compare_members(sort, left, right));
-    rows.iter().map(|member| member.value.clone()).collect()
+    rows
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The most entries a sorted read's selection held at once on this
-    /// thread.
+    /// The most members a sorted read held at once on this thread: those in
+    /// its selection, or all of them when it fell back to the full sort.
     static SELECTION_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Call `visit` with the first `limit` of `rows` that `keep` accepts, in
+/// their order, until it breaks; returns how many rows there are. Past the
+/// last row wanted, the rows are only counted.
+fn visit_first_in_order<'a>(
+    rows: impl Iterator<Item = (&'a str, &'a Value)>,
+    limit: usize,
+    mut keep: impl FnMut(&'a Value) -> bool,
+    mut visit: impl FnMut(&'a str, &'a Value) -> ControlFlow<()>,
+) -> usize {
+    let mut total = 0;
+    let mut wanted = limit;
+    for (key, value) in rows {
+        total += 1;
+        if wanted > 0 && keep(value) {
+            wanted -= 1;
+            if visit(key, value).is_break() {
+                wanted = 0;
+            }
+        }
+    }
+    total
 }
 
 /// Call `visit` with the first `limit` entities of a subscription that
@@ -1373,31 +1420,41 @@ fn visit_first_raw<'a>(
     let Some((members, sort)) = query_members(state, subscription_id) else {
         return 0;
     };
-    let mut total = 0;
     let Some(sort) = sort else {
-        // The membership is the order: read it in place, and past the last
-        // row wanted only count.
-        let mut wanted = limit;
-        for (key, value) in members {
-            total += 1;
-            if wanted > 0 && keep(value) {
-                wanted -= 1;
-                if visit(key, value).is_break() {
-                    wanted = 0;
-                }
-            }
-        }
-        return total;
+        // The membership is the order: read it in place.
+        return visit_first_in_order(members, limit, keep, visit);
     };
+    if limit == 0 {
+        // No row is wanted, so there is nothing to order.
+        return members.count();
+    }
     // The rows wanted are the `limit` kept members the full sort would put
     // first. `first` holds those of the members walked so far, the one the
     // sort would put last of them on top. Once it is full, a member that
     // does not sort before the top cannot be one of the rows wanted, so it
     // is not even offered to `keep`; one that does, and is kept, takes the
-    // top's place. Nothing is ever held past `limit`, and a `limit` of 0
-    // holds nothing.
+    // top's place. Nothing is ever held past `limit`.
     let mut first: BinaryHeap<Ranked<'a>> = BinaryHeap::new();
-    for (position, (key, value)) in members.enumerate() {
+    let mut kind = None;
+    let mut total = 0;
+    for (position, (key, value)) in members.clone().enumerate() {
+        let found = sort_kind(value, &sort.field);
+        if found.is_some_and(|found| *kind.get_or_insert(found) != found) {
+            // A second kind of sort value: the order may not be total from
+            // here on (see `SortKind`), and a heap cannot select by an order
+            // with a cycle in it. Give the selection up and read the first
+            // rows off the full sort, which is the order asked for whatever
+            // the comparator does.
+            let rows = sorted_members(members, sort);
+            #[cfg(test)]
+            SELECTION_HELD.with(|held| held.set(held.get().max(rows.len())));
+            return visit_first_in_order(
+                rows.iter().map(|row| (row.key, row.value)),
+                limit,
+                keep,
+                visit,
+            );
+        }
         total += 1;
         let candidate = Ranked {
             sort,
@@ -1533,6 +1590,49 @@ fn value_at_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
 /// The sort value at `path`, or `None` when it is missing or `null`.
 fn ranked_value<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     value_at_path(value, path).filter(|value| !value.is_null())
+}
+
+/// The kind of a ranked sort value, as [`compare_at_path`] tells kinds
+/// apart. Among values of one kind its rule is a total preorder, because it
+/// compares them through something that is totally ordered:
+///
+/// - two numbers through `as_f64`, which never gives NaN, so numbers that
+///   convert to the same `f64` tie (`0` and `-0.0` among them) and the rest
+///   are in numeric order;
+/// - two strings through their collation keys;
+/// - two booleans as `false < true`;
+/// - any two arrays or objects through the collation keys of their JSON
+///   text.
+///
+/// Ties are then transitive as well, and behind them come the entity key's
+/// collation key and the place in the membership, so [`Ranked`] is a total
+/// order while every sort value is of one kind. A missing or `null` sort
+/// value has no kind: it ranks after every other by a rule of its own.
+///
+/// Between two kinds the rule is the collation of the values' JSON text,
+/// which need not agree with the order inside a kind: `-0.0 < "x"` and
+/// `"x" < 0` by their text, while `-0.0` and `0` tie as numbers. Once the
+/// entity keys put `0` before `-0.0` that is a cycle, and a heap cannot
+/// select by an order with a cycle in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKind {
+    Number,
+    String,
+    Bool,
+    /// An array or an object.
+    Other,
+}
+
+/// The kind of the sort value at `path`, or `None` when it is missing or
+/// `null`.
+fn sort_kind(value: &Value, path: &[String]) -> Option<SortKind> {
+    Some(match value_at_path(value, path)? {
+        Value::Null => return None,
+        Value::Number(_) => SortKind::Number,
+        Value::String(_) => SortKind::String,
+        Value::Bool(_) => SortKind::Bool,
+        Value::Array(_) | Value::Object(_) => SortKind::Other,
+    })
 }
 
 fn prune_unreferenced(state: &mut StoreState, view: &str, candidates: &[String]) {
@@ -2533,7 +2633,8 @@ mod tests {
         }
     }
 
-    /// The most entries a sorted read's selection held since the last call.
+    /// The most members a sorted read held since the last call: its
+    /// selection, or the whole membership when it read the full sort.
     fn selection_held() -> usize {
         SELECTION_HELD.with(|held| held.replace(0))
     }
@@ -2628,6 +2729,173 @@ mod tests {
         let (_, seen) = read(&rising, &rising_id, usize::MAX, |_| true).await;
         assert_eq!(seen.len(), 5000);
         assert_eq!(selection_held(), 5000);
+    }
+
+    /// The owners a bounded read of `limit` rows visits, `keep` deciding.
+    async fn bounded_owners(
+        store: &SharedStore,
+        subscription_id: &str,
+        limit: usize,
+        keep: fn(&Value) -> bool,
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        store
+            .visit_subscription_first(subscription_id, limit, keep, |key, value| {
+                assert_eq!(value["owner"], key);
+                seen.push(key.to_string());
+                ControlFlow::Continue(())
+            })
+            .await;
+        seen
+    }
+
+    /// Every order of `items`.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut all = Vec::new();
+        for at in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(at);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, head.clone());
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    /// Sort values of more than one kind are compared by a rule that can
+    /// cycle, and no heap selects by a cycle. A bounded read of them still
+    /// visits the first rows of `list_for_subscription`, because it reads
+    /// them off the same full sort: in every order of arrival, in both
+    /// directions, for every limit.
+    #[tokio::test]
+    async fn a_bounded_read_of_mixed_sort_values_is_read_off_the_full_sort() {
+        // The cycle of the second set below: `-0.0 < "x" < 0` by their JSON
+        // text, `0` and `-0.0` tie as numbers, and the keys put `0` first.
+        let rank = ["rank".to_string()];
+        let compare = |left: Value, right: Value| {
+            compare_at_path(&json!({"rank": left}), &json!({"rank": right}), &rank)
+        };
+        assert_eq!(compare(json!(-0.0), json!("x")), Ordering::Less);
+        assert_eq!(compare(json!("x"), json!(0)), Ordering::Less);
+        assert_eq!(compare(json!(0), json!(-0.0)), Ordering::Equal);
+
+        for set in [
+            // The values of the review that asked for this test.
+            [
+                ("two", json!(2)),
+                ("ten", json!(10)),
+                ("eleven", json!("11")),
+            ],
+            [
+                ("b-negative-zero", json!(-0.0)),
+                ("c-text", json!("x")),
+                ("a-zero", json!(0)),
+            ],
+        ] {
+            for arrival in permutations(&set) {
+                let rows: Vec<(String, Value)> = arrival
+                    .iter()
+                    .map(|(key, rank)| (key.to_string(), json!({"owner": key, "rank": rank})))
+                    .collect();
+                for order in [SortOrder::Asc, SortOrder::Desc] {
+                    let sort = SortConfig {
+                        field: vec!["rank".to_string()],
+                        order,
+                    };
+                    let (store, subscription_id) = store_with_list(rows.clone(), Some(sort)).await;
+                    let listed = owners(&store, &subscription_id).await;
+                    for limit in 1..=rows.len() {
+                        selection_held();
+                        assert_eq!(
+                            bounded_owners(&store, &subscription_id, limit, |_| true).await,
+                            listed[..limit],
+                            "{arrival:?}, {order:?}, limit {limit}"
+                        );
+                        assert_eq!(selection_held(), rows.len(), "read off the full sort");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A bounded read selects, holding `limit` members, while the sort
+    /// values it passes are of one kind, whichever kind and with missing
+    /// and `null` values among them. One value of another kind and it reads
+    /// the full sort instead, to the same rows as the list.
+    #[tokio::test]
+    async fn a_bounded_read_selects_only_while_its_sort_values_are_of_one_kind() {
+        type Rank = fn(usize) -> Value;
+        let kinds: [(&str, Rank, Value); 4] = [
+            ("numbers", |n| json!((n * 7) % 5), json!("text")),
+            ("strings", |n| json!(format!("s{}", (n * 7) % 5)), json!(1)),
+            ("booleans", |n| json!(n % 2 == 0), json!(1)),
+            (
+                "arrays and objects",
+                |n| {
+                    if n % 2 == 0 {
+                        json!([n % 3])
+                    } else {
+                        json!({"n": n % 3})
+                    }
+                },
+                json!(1),
+            ),
+        ];
+        type Keep = fn(&Value) -> bool;
+        let all: Keep = |_| true;
+        let even: Keep = |row| row["n"].as_u64().unwrap() % 2 == 0;
+
+        for (name, rank, another) in kinds {
+            let one_kind: Vec<(String, Value)> = (0..12usize)
+                .map(|n| {
+                    let key = format!("k{n:02}");
+                    let mut data = json!({"owner": key, "n": n});
+                    match n % 6 {
+                        4 => {}
+                        5 => data["rank"] = Value::Null,
+                        _ => data["rank"] = rank(n),
+                    }
+                    (key, data)
+                })
+                .collect();
+            // The same members and one more, the last to arrive, whose sort
+            // value is of another kind.
+            let mut mixed = one_kind.clone();
+            let data = json!({"owner": "other", "n": 12, "rank": another});
+            mixed.push(("other".to_string(), data));
+
+            for order in [SortOrder::Asc, SortOrder::Desc] {
+                let sort = Some(SortConfig {
+                    field: vec!["rank".to_string()],
+                    order,
+                });
+                for (rows, held_by_a_read_of_two) in [(&one_kind, 2), (&mixed, mixed.len())] {
+                    let (store, subscription_id) =
+                        store_with_list(rows.clone(), sort.clone()).await;
+                    let listed: Vec<Value> = store.list_for_subscription(&subscription_id).await;
+                    for (limit, keep) in [(1, even), (2, all), (2, even), (5, even)] {
+                        let expected: Vec<&str> = listed
+                            .iter()
+                            .filter(|row| keep(row))
+                            .take(limit)
+                            .map(|row| row["owner"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(
+                            bounded_owners(&store, &subscription_id, limit, keep).await,
+                            expected,
+                            "{name}, {order:?}, limit {limit}"
+                        );
+                    }
+                    selection_held();
+                    bounded_owners(&store, &subscription_id, 2, |_| true).await;
+                    assert_eq!(selection_held(), held_by_a_read_of_two, "{name}, {order:?}");
+                }
+            }
+        }
     }
 
     /// `visit_subscription_members` follows the membership as
