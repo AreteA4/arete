@@ -954,7 +954,7 @@ RUST_LOG=hs_mcp=debug,arete_sdk=info a4 mcp
 
 | Variable        | Purpose                                                                                      |
 | --------------- | -------------------------------------------------------------------------------------------- |
-| `ARETE_API_KEY` | Optional API key override, used only when no profile is selected and then read before the `a4` login. A key from either lets `connect` open hosted stacks, serves the knowledge tools and widens `explore_stacks` |
+| `ARETE_API_KEY` | Optional API key override, used only when no profile is selected and then read before the `a4` login. `connect` and the knowledge tools need a key, from this variable or a saved login; `explore_stacks` lists more with one |
 | `ARETE_API_URL` | API base for the discovery tools and credentials lookup. Defaults to `https://api.arete.run`  |
 | `ARETE_MCP_RPC_URL` | Solana RPC the protocol tools simulate prepared transactions against (signer balance changes) |
 | `ARETE_MCP_SIGNER_CONFIG` | A TOML file with a `[signer]` table, instead of `~/.arete/mcp.toml`                    |
