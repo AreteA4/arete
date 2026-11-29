@@ -2462,7 +2462,7 @@ mod tests {
             .map(|id| tokio::spawn(transport.send(reply(id))))
             .collect();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // The first is part written; the two behind it wait as results.
+        // One is part written; the two behind it wait as results.
         assert_eq!(encoded() - before, 1);
         assert!(sends.iter().all(|send| !send.is_finished()));
 
@@ -2471,11 +2471,18 @@ mod tests {
             send.await.unwrap().unwrap();
         }
         assert_eq!(encoded() - before, 3);
-        let ids: Vec<_> = replies
+        // Each is answered once, whole and in its request's framing, in
+        // whichever order the sends reached the writer.
+        let mut ids: Vec<_> = replies
             .iter()
-            .map(|(_, reply)| reply["id"].clone())
+            .map(|(framing, reply)| {
+                assert_eq!(*framing, Framing::Ndjson, "{reply}");
+                assert!(reply["result"].is_object(), "{reply}");
+                reply["id"].as_i64().expect("a numeric id")
+            })
             .collect();
-        assert_eq!(ids, [json!(1), json!(2), json!(3)]);
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3]);
         assert_eq!(transport.window.available_permits(), MAX_REQUESTS_IN_FLIGHT);
     }
 
