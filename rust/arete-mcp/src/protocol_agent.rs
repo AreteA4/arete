@@ -679,6 +679,17 @@ impl ProtocolAgent {
     ) -> Result<Value> {
         let token = target.api.token(deployment, &TRANSACTION_SCOPES).await?;
         let submitted = target.api.submit(&token, execution_id, signed).await?;
+        // An execution prepared outside this session has no entry yet: keep
+        // the target this submit was sent to, so reading it afterwards with
+        // only its id reaches the same deployment. What a prepare here
+        // remembered (its step, instance and wallet too) is left as it is.
+        self.executions
+            .entry(execution_id.to_string())
+            .or_insert_with(|| Remembered {
+                dev_project: target.dev.as_ref().map(|dev| dev.project.root.clone()),
+                deployment: deployment.to_string(),
+                ..Remembered::default()
+            });
         let waited = if wait.unwrap_or(true) {
             target
                 .api

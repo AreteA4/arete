@@ -611,7 +611,8 @@ pub struct ProtocolSubmitArgs {
 pub struct ProtocolIntentArgs {
     /// `executionId` from protocol_prepare.
     pub execution_id: String,
-    /// Deployment id; not needed for an execution this server prepared.
+    /// Deployment id; not needed for an execution this server prepared or
+    /// submitted.
     #[serde(default)]
     pub deployment: Option<String>,
     /// Target the local `a4 dev` session instead of Arete.
@@ -9209,9 +9210,11 @@ mod deadline_tests {
         let note = body["note"].as_str().unwrap();
         assert!(note.contains("protocol_intent"), "{note}");
 
+        // Only the id, as the compact answer says: the submit remembered
+        // the deployment it was sent to.
         let read = json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
             "name": "protocol_intent",
-            "arguments": {"executionId": "e-big", "deployment": "d-1"},
+            "arguments": {"executionId": "e-big"},
         }});
         session.send(&read.to_string()).await;
         let answer = session.reply(19).await;

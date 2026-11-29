@@ -1115,6 +1115,82 @@ async fn submit_reports_a_status_body_that_breaks_off() {
     assert!(!result.to_string().contains("session-token"), "{result}");
 }
 
+/// A submit of an execution prepared outside this session remembers the
+/// target it was sent to, hosted or dev, so `protocol_intent` with only
+/// the id reads it; it never replaces what a prepare here remembered.
+#[tokio::test]
+async fn a_submit_remembers_its_target_for_the_read_that_follows() {
+    let (origin, state) = mock_api();
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+
+    let unknown = agent.intent(&hosted(None), "e-1").await.unwrap_err();
+    assert!(
+        unknown.to_string().contains("Pass `deployment`"),
+        "{unknown:#}"
+    );
+    agent
+        .submit(&hosted(Some("d-1")), "e-1", &signed, Some(false), None)
+        .await
+        .unwrap();
+    let intent = agent.intent(&hosted(None), "e-1").await.unwrap();
+    assert_eq!(intent["state"], "completed", "{intent}");
+    let mints: Vec<Value> = seen(&state)
+        .into_iter()
+        .filter(|seen| seen.path == "/ws/sessions")
+        .map(|seen| seen.body["targetId"].clone())
+        .collect();
+    assert_eq!(mints, [json!("d-1"), json!("d-1")]);
+
+    // A prepare's entry is kept, whatever target a later submit names.
+    let prepared = Remembered {
+        deployment: "d-1".into(),
+        step: Some("tip".into()),
+        ..Remembered::default()
+    };
+    agent.executions.insert("e-2".into(), prepared);
+    agent
+        .submit(&hosted(Some("d-2")), "e-2", &signed, Some(false), None)
+        .await
+        .unwrap();
+    let kept = agent.executions.get("e-2").unwrap().clone();
+    assert_eq!(kept.deployment, "d-1");
+    assert_eq!(kept.step.as_deref(), Some("tip"));
+
+    // A dev target is remembered by its project.
+    let dir = tempfile::tempdir().unwrap();
+    let env = "denv_01hzx3k8m9q2r4s5t6v7w8x9yz";
+    let selection = crate::dev_env::EnvSelection::new(env, "app", &origin);
+    let env_api = crate::dev_env::EnvApi::new(reqwest::Client::new(), &origin, "a4_sk_local");
+    let target = Target {
+        api: ProtocolApi::new(
+            reqwest::Client::new(),
+            &format!("{origin}/api"),
+            &format!("{origin}/ws/sessions"),
+            "a4_sk_local",
+        ),
+        cluster: "dev",
+        rpc_url: None,
+        dev: Some(DevClient::new(
+            DevProject::new(dir.path()),
+            crate::dev::DevSession::offline(&selection),
+            crate::dev_env::EnvRpc::new(env_api.unwrap(), env).unwrap(),
+        )),
+    };
+    agent
+        .submit_and_wait(&target, "d-dev", "e-3", &signed, None, Some(false), None)
+        .await
+        .unwrap();
+    let kept = agent.executions.get("e-3").unwrap().clone();
+    assert_eq!(kept.dev_project.as_deref(), Some(dir.path()));
+    assert_eq!(kept.deployment, "d-dev");
+}
+
 /// `protocol_execute`, called over the stdio transport with a signer, does
 /// not lose a submitted execution to the tool-result cap: a submit answer
 /// that makes the result too large comes back as the compact result that
