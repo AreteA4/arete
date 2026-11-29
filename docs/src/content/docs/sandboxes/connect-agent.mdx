@@ -93,9 +93,22 @@ using, the wallet's balance, the actions you are granted and the programs you
 may use.
 </CopyPrompt>
 
-`sandbox_status` reports which sandbox it used (`selection`). If the
-tools are missing, the server has no agent key: run
-`a4 --profile agent auth status`.
+`sandbox_status` reports which sandbox it used (`selection`). If the tools are
+missing, check two things for the profile and API the host's server uses (the
+commands below are for a generated configuration; add
+`--api-url <the server's API>` when it is not your terminal's):
+
+1. The login. `a4 --profile agent auth status` shows the target API, the
+   profile and whether a key is stored for them.
+2. The account's command groups. With a login, the tools are still hidden when
+   the API reports a command-group list (`commandGroups` on
+   `GET /api/auth/me`) that leaves out `sandboxes`. `a4 --profile agent --help`
+   then does not list `sandbox`, and `a4 --profile agent sandbox list` is
+   refused for want of the `sandboxes` command group; ask the Arete team for
+   access.
+
+The server decides what to list when it starts, so restart the host after
+either changes.
 
 ## MCP tools
 
