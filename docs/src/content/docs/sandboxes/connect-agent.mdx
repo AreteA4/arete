@@ -54,7 +54,9 @@ server still inherits `ARETE_API_URL` from its host, and a login is saved for
 the API of the terminal it is run in: when the server's API differs, pass it
 explicitly with
 `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`.
-A server launched with another profile reads that profile's login instead.
+A server launched with a profile of another name reads that profile's login
+instead, so log in under that name. The `human` profile takes no agent key:
+launch the server with `agent` and log in under it.
 
 ## 3. Choose the sandbox
 

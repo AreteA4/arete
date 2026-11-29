@@ -496,7 +496,7 @@ fn hint_for(
             "This Arete API cannot list the sandboxes granted to this agent. Pass `sandbox` with the sandbox id, or set ARETE_SANDBOX_ID to it."
         }
         "sandbox-agent-key-required" => {
-            "A sandbox token is minted with the agent account's secret API key: log in for the profile and API this MCP server uses (the `--profile` and `--api-url` / ARETE_API_URL it is launched with). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it."
+            "A sandbox token is minted with the agent account's secret API key: log in with it under the same profile and for the same API as this MCP server (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. For a server launched with a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): for a server launched with `human`, or with no profile, select `agent` for both the login and the server's launch (`a4 --profile agent mcp`). A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it."
         }
         "sandbox-session-invalid" | "sandbox-session-revoked" | "sandbox-session-expired" => {
             "The sandbox token no longer works and could not be renewed. Ask the owner whether this agent's access was revoked."
@@ -986,7 +986,7 @@ impl SandboxClient {
         self.api_key.as_deref().ok_or_else(|| {
             SandboxRefusal::local(
                 "sandbox-agent-key-required",
-                "No API key: to use a sandbox, log in for the profile and API in use, those of this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it.",
+                "No API key: to use a sandbox, log in with the agent's key under the same profile and for the same API as this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. Under a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): under `human`, or with no profile selected, select `agent` for both the login and the server's launch or the command. A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it.",
             )
         })
     }
@@ -3020,16 +3020,22 @@ pub(crate) mod tests {
         // Followed literally under the generated `a4 --profile agent mcp`
         // config, "set ARETE_API_KEY" does nothing: the hint leads with the
         // login and qualifies the environment key. The login that counts
-        // is the one for the profile and API the server uses, so the hint
-        // says that, and gives the `agent` command only as the example for
-        // a generated config using the default API. A generated config
-        // selects `agent` but still inherits `ARETE_API_URL` from its host,
-        // and a login is saved for the API of the terminal it is run in:
-        // the hint says to pass the server's API when the two differ, and
-        // never equates a generated config with the default API.
+        // is the one under the profile and for the API the server uses, so
+        // the hint says that, and gives the `agent` command only as the
+        // example for a generated config using the default API. A generated
+        // config selects `agent` but still inherits `ARETE_API_URL` from
+        // its host, and a login is saved for the API of the terminal it is
+        // run in: the hint says to pass the server's API when the two
+        // differ, and never equates a generated config with the default
+        // API. `a4 auth login` refuses an agent key under `human`, so for
+        // that profile the hint moves the login and the launch to `agent`.
         let hint = shown["hint"].as_str().unwrap();
         assert!(
-            hint.contains("log in for the profile and API this MCP server uses"),
+            hint.contains("log in with it under the same profile and for the same API as this MCP server (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("For a server launched with a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): for a server launched with `human`, or with no profile, select `agent` for both the login and the server's launch (`a4 --profile agent mcp`)."),
             "{hint}"
         );
         assert!(
@@ -3061,7 +3067,11 @@ pub(crate) mod tests {
         // names the profile and API in use by either.
         let error = shown["error"].as_str().unwrap();
         assert!(
-            error.contains("log in for the profile and API in use, those of this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL)"),
+            error.contains("log in with the agent's key under the same profile and for the same API as this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Under a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): under `human`, or with no profile selected, select `agent` for both the login and the server's launch or the command."),
             "{error}"
         );
         assert!(!error.contains("this MCP server uses"), "{error}");

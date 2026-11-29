@@ -19,6 +19,7 @@
 //! idempotency key, as `sandbox_action` does. `rules validate` reads a
 //! local file and sends nothing.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -423,7 +424,7 @@ pub fn read_refused(refusal: SandboxRefusal, json: bool) -> anyhow::Error {
 
 /// One line for a terminal, with the hint in CLI terms.
 pub fn cli_message(refusal: &SandboxRefusal) -> String {
-    refusal.message_with_hint(cli_hint(refusal))
+    refusal.message_with_hint(cli_hint(refusal).as_deref())
 }
 
 /// For a key a sandbox grant binds, refused a direct read with `refusal`
@@ -483,9 +484,9 @@ fn resolved_client(
 }
 
 /// The hint for `refusal` in CLI terms, where the MCP hint names MCP tools.
-pub fn cli_hint(refusal: &SandboxRefusal) -> Option<&'static str> {
+pub fn cli_hint(refusal: &SandboxRefusal) -> Option<Cow<'static, str>> {
     let read = refusal.kind == arete_mcp::sandbox::CallKind::Read;
-    Some(match refusal.code().as_str() {
+    Some(Cow::Borrowed(match refusal.code().as_str() {
         "sandbox-program-not-allowlisted" if read => {
             "The sandbox can read only the programs in its rules: `a4 sandbox reads` lists them. Only the owner can add one, in the dashboard."
         }
@@ -512,10 +513,36 @@ pub fn cli_hint(refusal: &SandboxRefusal) -> Option<&'static str> {
             "The sandbox's owner has not granted this agent access to this sandbox (or must grant it again). `a4 sandbox list` shows the ones it may use and `a4 sandbox use` picks one; or ask the owner to grant access in the dashboard."
         }
         "sandbox-agent-key-required" => {
-            "A sandbox needs the agent account's secret API key, for the profile and API this command uses. Log in as the agent: `a4 --profile agent auth login --key <a4_ak_...>`, adding `--api-url <url>` when the API is not the default. ARETE_API_KEY counts only when no profile is selected, and is then read before any login, so set it to the agent's key or unset it."
+            // main() has put the profile this command selected in the
+            // environment, where the key lookup read it.
+            let profile = crate::api_client::ApiClient::selected_profile()
+                .ok()
+                .flatten();
+            return Some(Cow::Owned(agent_key_hint(profile.as_deref())));
         }
         _ => return None,
-    })
+    }))
+}
+
+/// How to give the refused command an agent key, for the profile it
+/// selected. A command reads only that profile's login, so the login goes
+/// there. `human` takes no agent key, and with no profile a second saved
+/// login for the same API makes the choice ambiguous, so those two are told
+/// to select `agent` for the login and the command alike.
+fn agent_key_hint(profile: Option<&str>) -> String {
+    use arete_mcp::credentials::HUMAN_PROFILE;
+    const SELECT_AGENT: &str = "Select `agent` for both the login and the command: `a4 --profile agent auth login --key <a4_ak_...>`, then run this command again with `--profile agent`, both with the same `--api-url` / ARETE_API_URL.";
+    match profile {
+        Some(HUMAN_PROFILE) => format!(
+            "A sandbox needs the agent account's secret API key, and this command ran under the `human` profile, which takes no agent key. {SELECT_AGENT} ARETE_API_KEY is not read while a profile is selected."
+        ),
+        Some(profile) => format!(
+            "A sandbox needs the agent account's secret API key, and this command reads only the `{profile}` profile's login for its API. Log in under that profile: `a4 --profile {profile} auth login --key <a4_ak_...>`, with the same `--api-url` / ARETE_API_URL as this command. ARETE_API_KEY is not read while a profile is selected."
+        ),
+        None => format!(
+            "A sandbox needs the agent account's secret API key, and this command selected no profile. {SELECT_AGENT} Or set ARETE_API_KEY to the agent's key: with no profile selected it is read before any login."
+        ),
+    }
 }
 
 /// `hint` with the MCP tool names it mentions replaced by the `a4 sandbox`
@@ -609,7 +636,7 @@ fn refused(refusal: SandboxRefusal, json: bool) -> anyhow::Error {
 fn shown_refusal(refusal: &SandboxRefusal) -> Value {
     let mut shown = refusal.to_json();
     let hint = cli_hint(refusal)
-        .map(str::to_string)
+        .map(Cow::into_owned)
         .or_else(|| shown["hint"].as_str().map(cli_terms));
     if let Some(hint) = hint {
         shown["hint"] = json!(hint);
@@ -2993,16 +3020,49 @@ mod tests {
             kind: arete_mcp::sandbox::CallKind::Read,
         });
         let hint = shown["hint"].as_str().unwrap();
-        assert!(
-            hint.contains("`a4 --profile agent auth login --key <a4_ak_...>`, adding `--api-url <url>` when the API is not the default"),
-            "{hint}"
-        );
-        assert!(
-            hint.contains("ARETE_API_KEY counts only when no profile is selected, and is then read before any login"),
-            "{hint}"
-        );
+        assert!(hint.contains("auth login --key <a4_ak_...>"), "{hint}");
         assert!(!hint.contains("MCP"), "{hint}");
-        assert!(!hint.contains("set ARETE_API_KEY"), "{hint}");
+    }
+
+    /// Running the refused command again reads only the profile it selects,
+    /// so the login the hint prints goes to that profile, not always to
+    /// `agent`. `human` refuses an agent key at login, so there (and with no
+    /// profile) the hint moves both the login and the command to `agent`.
+    #[test]
+    fn the_agent_key_hint_logs_in_under_the_profile_the_command_reads() {
+        for profile in ["agent", "work"] {
+            let hint = agent_key_hint(Some(profile));
+            assert!(
+                hint.contains(&format!(
+                    "this command reads only the `{profile}` profile's login for its API. Log in under that profile: `a4 --profile {profile} auth login --key <a4_ak_...>`, with the same `--api-url` / ARETE_API_URL as this command."
+                )),
+                "{hint}"
+            );
+            assert!(
+                hint.contains("ARETE_API_KEY is not read while a profile is selected."),
+                "{hint}"
+            );
+            assert!(!hint.contains("set ARETE_API_KEY"), "{hint}");
+        }
+        assert!(!agent_key_hint(Some("work")).contains("--profile agent"));
+
+        const SELECT_AGENT: &str = "Select `agent` for both the login and the command: `a4 --profile agent auth login --key <a4_ak_...>`, then run this command again with `--profile agent`, both with the same `--api-url` / ARETE_API_URL.";
+        let human = agent_key_hint(Some("human"));
+        assert!(
+            human.contains("this command ran under the `human` profile, which takes no agent key."),
+            "{human}"
+        );
+        assert!(human.contains(SELECT_AGENT), "{human}");
+        assert!(!human.contains("--profile human"), "{human}");
+        assert!(!human.contains("set ARETE_API_KEY"), "{human}");
+
+        let none = agent_key_hint(None);
+        assert!(none.contains("this command selected no profile."), "{none}");
+        assert!(none.contains(SELECT_AGENT), "{none}");
+        assert!(
+            none.contains("Or set ARETE_API_KEY to the agent's key: with no profile selected it is read before any login."),
+            "{none}"
+        );
     }
 
     #[test]
