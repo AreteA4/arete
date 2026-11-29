@@ -186,9 +186,11 @@ enum Commands {
     /// list (no key, a lookup that fails or times out after 3 seconds, or
     /// an answer without one) the first condition decides on its own.
     ///
-    /// Listing is not access. A call needs the key, which mints the
-    /// sandbox token, and the API mints one only while the sandbox's owner
-    /// grants the account access. The group check only hides tools (a
+    /// Listing is not access. A call that uses the API needs the key
+    /// (`sandbox_derive` with `kind: "pda"` is computed locally and needs
+    /// none), and a call that mints a sandbox token also needs the owner's
+    /// grant: the API mints one only while the sandbox's owner grants the
+    /// account access. The group check only hides tools (a
     /// hidden tool cannot be called either) and never grants anything: the
     /// API refuses what the account may not do. With a sandbox id
     /// alone the tools are listed but every call that needs the API is
@@ -2727,11 +2729,14 @@ mod tests {
             // an empty list hides, a missing list does not.
             "listed only if it names `sandboxes` (an empty list hides them)",
             "with no list (no key, a lookup that fails or times out after 3 seconds, or an answer without one) the first condition decides on its own",
-            // Listing is not access: a call needs the key and the owner's
-            // grant (the API's check). The group check removes the route,
-            // so a hidden tool cannot be called, and grants nothing.
+            // Listing is not access: a call that uses the API needs the
+            // key, and one that mints a sandbox token the owner's grant
+            // too (the API's check); a PDA is derived without either. The
+            // group check removes the route, so a hidden tool cannot be
+            // called, and grants nothing.
             "Listing is not access",
-            "the API mints one only while the sandbox's owner grants the account access",
+            "A call that uses the API needs the key (`sandbox_derive` with `kind: \"pda\"` is computed locally and needs none)",
+            "a call that mints a sandbox token also needs the owner's grant: the API mints one only while the sandbox's owner grants the account access",
             "The group check only hides tools (a hidden tool cannot be called either) and never grants anything",
             "a sandbox id alone the tools are listed but every call that needs the API is refused (`sandbox-agent-key-required`)",
             "docs.arete.run/sandboxes/connect-agent",
