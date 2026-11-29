@@ -345,7 +345,12 @@ within one `a4 mcp` session.
    an execution's state, and the state each of them ends with is
    reconciled the same way (the polls inside a settle wait are not). It
    touches only the active run that signed that execution for that
-   deployment. A final state ends the run: it becomes held, or is cleared,
+   deployment, and only on an answer whose `executionId` is exactly the
+   execution that was asked for. An answer that names another execution,
+   or a state and no execution, is evidence about nothing: as a submit's
+   answer it is an unknown outcome, as a poll it is read again, and
+   `protocol_intent` fails saying which execution the answer named. A
+   final state ends the run: it becomes held, or is cleared,
    by the rule above, and the step call is free. Nothing else ends a run:
    a read that fails says nothing about what the API took, and a `404`
    never frees a run, whoever answers it and whenever. So after
@@ -355,7 +360,7 @@ within one `a4 mcp` session.
 4. _Unknown submit outcomes._ A submit that fails in transit, times out,
    or is answered 5xx, 408 or 429 whatever its body (a `code` included),
    or 2xx with a body that cannot be read to its end or names no intent
-   state, may still have been taken, with `wait: true` as with
+   state for this execution, may still have been taken, with `wait: true` as with
    `wait: false`. One read settles it: if the API took the transactions,
    the call goes on as submitted; if a 5xx, 408 or 429 said
    `"submissionState": "not_submitted"`, it is a refusal; otherwise it
@@ -402,7 +407,8 @@ within one `a4 mcp` session.
   not read, and a gateway can answer one too. To get out, resend the same
   signed transactions with `protocol_submit` if you have them, check their
   signatures on chain, and restart `a4 mcp` to run the step again in that
-  session. Reads are matched by deployment id and execution id. A 4xx to a
+  session. Reads are matched by deployment id and execution id, the
+  answer's own `executionId` included. A 4xx to a
   first submit clears the run at once.
 - An unsettled run stays until a read shows its execution final: one
   entry per step call left `settled: false` and never read again. Only a

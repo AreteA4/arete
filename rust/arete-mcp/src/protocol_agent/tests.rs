@@ -383,24 +383,37 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
             }),
         );
     }
+    // The execution a submit or a read asks for. The mock's answers name
+    // it, as the API's do: its own, and an override that names a state
+    // and leaves `executionId` out (`null` keeps an answer without one).
+    let asked = path_only
+        .strip_prefix("/api/execution-intents/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("e-1");
+    let named = |(status, mut body): (u16, Value)| {
+        if body.get("state").is_some() && body.get("executionId").is_none() {
+            body["executionId"] = json!(asked);
+        }
+        (status, body)
+    };
     if path_only.ends_with("/submit") {
         if let Some(answer) = guard.submit_answer.clone() {
-            return answer;
+            return named(answer);
         }
         // Taken: the intent reads as its default from here on.
         guard.intent_answer = None;
         return (
             200,
-            json!({ "executionId": "e-1", "state": "submitting", "transactions": [] }),
+            json!({ "executionId": asked, "state": "submitting", "transactions": [] }),
         );
     }
     if path_only.starts_with("/api/execution-intents/") {
         if let Some(answer) = guard.intent_answer.clone() {
-            return answer;
+            return named(answer);
         }
         return (
             200,
-            json!({ "executionId": "e-1", "state": "completed", "instanceId": "i-new",
+            json!({ "executionId": asked, "state": "completed", "instanceId": "i-new",
                 "transactions": [{ "index": 0, "signature": "sig", "state": "confirmed" }] }),
         );
     }
@@ -1188,11 +1201,12 @@ fn sent(state: &Shared, method: &str, suffix: &str) -> Vec<Seen> {
         .collect()
 }
 
-/// The `e-1` intent after the API took its transactions.
+/// The intent of the execution asked for, after the API took its
+/// transactions.
 fn taken(state: &str) -> (u16, Value) {
     (
         200,
-        json!({ "executionId": "e-1", "state": state, "instanceId": "i-1",
+        json!({ "state": state, "instanceId": "i-1",
             "transactions": [{ "index": 0, "signature": "sig", "state": "confirmed" }] }),
     )
 }
@@ -2728,6 +2742,109 @@ async fn a_404_never_frees_a_step() {
         assert_eq!(done["executionId"], "e-1", "{case}: {done}");
         assert_eq!(done["state"], "completed", "{case}: {done}");
         assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+    }
+}
+
+/// An answer is evidence about a run only when it names that run's
+/// execution. Another execution's state where every transaction failed
+/// (a stale or misrouted answer), or the same with no `executionId`,
+/// never frees the run: not as an explicit read, not as a poll of the
+/// settle wait, not as the submit's answer and not as the settle read. A
+/// retry with the run's key prepares nothing again. The same state under
+/// the run's own id frees it.
+#[tokio::test]
+async fn another_executions_answer_never_frees_a_run() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let all_failed = |id: Option<&str>| {
+        (
+            200,
+            json!({ "executionId": id, "state": "chain_failed",
+                "transactions": [{ "index": 0, "signature": null, "state": "failed" }] }),
+        )
+    };
+    let reserved = |agent: &ProtocolAgent, case: &str| {
+        assert_eq!(agent.active.len(), 1, "{case}");
+        assert!(agent.held.is_empty(), "{case}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+    };
+
+    for other in [Some("e-2"), None] {
+        let case = format!("answers naming {other:?}");
+        let why = match other {
+            Some(_) => "it names execution e-2",
+            None => "it names no execution",
+        };
+
+        // An explicit read, then the retry's own read before it resends.
+        restart(&state);
+        let agent = signing_agent(dir.path(), &origin);
+        let pending = agent
+            .execute(&target, &tip_call(&args), Some(false), None)
+            .await
+            .unwrap();
+        assert_eq!(pending["state"], "submitting", "{case}: {pending}");
+        let keyed = StepCall {
+            idempotency_key: pending["idempotencyKey"].as_str(),
+            ..tip_call(&args)
+        };
+        state.lock().unwrap().intent_answer = Some(all_failed(other));
+        let error = agent.intent(&target, "e-1").await.unwrap_err();
+        assert!(error.to_string().contains(why), "{case}: {error}");
+        reserved(&agent, &case);
+        let error = exec(&agent, &keyed, None).await.unwrap_err();
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unknown.execution_id, "e-1", "{case}");
+        reserved(&agent, &case);
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
+
+        // The same state under its own id is evidence: the run is freed.
+        state.lock().unwrap().intent_answer = Some(all_failed(Some("e-1")));
+        agent.intent(&target, "e-1").await.unwrap();
+        assert!(agent.active.is_empty(), "{case}");
+        assert!(agent.held.is_empty(), "{case}");
+
+        // Every poll of the settle wait.
+        restart(&state);
+        let agent = signing_agent(dir.path(), &origin);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.submit_answer = Some(taken("submitting"));
+            guard.intent_answer = Some(all_failed(other));
+        }
+        let waited = exec(&agent, &keyed, Some(Duration::from_millis(1200)))
+            .await
+            .unwrap();
+        assert_eq!(waited["settled"], false, "{case}: {waited}");
+        assert_eq!(waited["state"], "submitting", "{case}: {waited}");
+        let poll_error = waited["pollError"].as_str().unwrap_or_default();
+        assert!(poll_error.contains(why), "{case}: {waited}");
+        reserved(&agent, &case);
+
+        // The submit's answer and the settle read after it.
+        restart(&state);
+        let agent = signing_agent(dir.path(), &origin);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.submit_answer = Some(all_failed(other));
+            guard.intent_answer = Some(all_failed(other));
+        }
+        let error = exec(&agent, &keyed, None).await.unwrap_err();
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unknown.execution_id, "e-1", "{case}");
+        assert!(unknown.signed.is_some(), "{case}");
+        assert!(error.to_string().contains(why), "{case}: {error}");
+        reserved(&agent, &case);
+        let error = exec(&agent, &keyed, None).await.unwrap_err();
+        assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{case}");
+        reserved(&agent, &case);
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
     }
 }
 

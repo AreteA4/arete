@@ -44,6 +44,20 @@ fn intent_state(body: &Value) -> Option<&str> {
         .as_str()
         .filter(|state| INTENT_STATES.contains(state))
 }
+
+/// Why an answer is no evidence about `execution_id`: it says something
+/// about that execution only when its `executionId` is that id, exactly
+/// (every intent state the API and the dev runtime answer names its own).
+fn other_execution(body: &Value, execution_id: &str) -> Option<String> {
+    match body["executionId"].as_str() {
+        Some(named) if named == execution_id => None,
+        Some(named) => Some(format!(
+            "it names execution {}",
+            crate::registry::truncate_for_error(named)
+        )),
+        None => Some("it names no execution".to_string()),
+    }
+}
 /// The access rejection codes a session mint or a prepare may answer with.
 const ACCESS_CODES: [&str; 3] = [
     "step_requires_secret_key",
@@ -374,7 +388,8 @@ impl ProtocolApi {
     /// have answered, so the caller settles it with one read. Only a body
     /// that says `submissionState: "not_submitted"` marks it as refused. A
     /// 2xx whose body names no intent state (a proxy's page, a truncated
-    /// answer) is [`SubmitUnknown`] too: it does not show the API took them.
+    /// answer), or names one for another execution or for none, is
+    /// [`SubmitUnknown`] too: it does not show the API took them.
     pub async fn submit(
         &self,
         token: &str,
@@ -401,10 +416,13 @@ impl ProtocolApi {
             }
             bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
         }
-        // Only an intent state other than `prepared` shows the API took
-        // the transactions: `prepared`, a string that is no intent state
-        // (a JSON error page) or no state at all shows nothing.
-        if !intent_state(&submitted).is_some_and(|state| state != "prepared") {
+        // Only an intent state other than `prepared`, for this execution,
+        // shows the API took the transactions: `prepared`, a string that
+        // is no intent state (a JSON error page), no state at all or
+        // another execution's state shows nothing.
+        if !intent_state(&submitted).is_some_and(|state| state != "prepared")
+            || other_execution(&submitted, execution_id).is_some()
+        {
             return Err(anyhow!(SubmitUnknown {
                 status,
                 body: bounded_body(&submitted),
@@ -414,7 +432,11 @@ impl ProtocolApi {
         Ok(submitted)
     }
 
-    /// The execution intent's current state.
+    /// The execution intent's current state. An answer that names an
+    /// intent state is one about `execution_id` only when its
+    /// `executionId` is that id, exactly; a state for another execution,
+    /// or for none, is an error, so that nothing is reconciled or reported
+    /// from it.
     pub async fn intent(&self, token: &str, execution_id: &str) -> Result<Value> {
         let (status, body) = self
             .api_json(
@@ -426,6 +448,15 @@ impl ProtocolApi {
             .await?;
         if !status.is_success() {
             bail!("Reading execution {execution_id} failed ({status}): {body}");
+        }
+        if intent_state(&body).is_some() {
+            if let Some(why) = other_execution(&body, execution_id) {
+                bail!(
+                    "Reading execution {execution_id} returned a state that is not this \
+                     execution's ({why}): {}",
+                    bounded_body(&body)
+                );
+            }
         }
         Ok(body)
     }
@@ -497,15 +528,26 @@ impl ProtocolApi {
                 self.api_json(reqwest::Method::GET, &path, token, None),
             );
             match read.await {
-                Ok((status, body)) if status.is_success() && body["state"].is_string() => {
+                Ok((status, body))
+                    if status.is_success()
+                        && body["state"].is_string()
+                        && other_execution(&body, execution_id).is_none() =>
+                {
                     state = body;
                     poll_error = None;
                 }
                 Ok((status, body)) if status.is_success() => {
-                    poll_error = Some(format!(
-                        "Reading execution {execution_id} returned no state ({status}): {}",
-                        bounded_body(&body)
-                    ));
+                    poll_error = Some(match other_execution(&body, execution_id) {
+                        Some(why) if body["state"].is_string() => format!(
+                            "Reading execution {execution_id} returned a state that is not \
+                             this execution's ({why}) ({status}): {}",
+                            bounded_body(&body)
+                        ),
+                        _ => format!(
+                            "Reading execution {execution_id} returned no state ({status}): {}",
+                            bounded_body(&body)
+                        ),
+                    });
                 }
                 Ok((status, body)) => {
                     let error = format!(

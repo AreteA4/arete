@@ -2251,6 +2251,13 @@ mod tests {
                 } else {
                     (404, json!({}))
                 };
+                // An intent state names its execution, as the runtime's do.
+                let mut response = response;
+                if response.get("state").is_some() {
+                    if let Some(rest) = path.strip_prefix("/api/execution-intents/") {
+                        response["executionId"] = json!(rest.split('/').next());
+                    }
+                }
                 let text = response.to_string();
                 // A `cut` step's submit promises more body than it sends.
                 let cut = path.ends_with("/e-cut/submit") || path.ends_with("/e-cutlost/submit");
