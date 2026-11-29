@@ -1263,8 +1263,8 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
 /// whether a gateway answered it or the API did, with a `code` or without.
 /// One read settles it: taken, the execution is reported submitted;
 /// otherwise the error keeps the execution id, says how the read failed to
-/// settle it, and gives the safe ways on, never a plain refusal. Only a
-/// body that says `submissionState: "not_submitted"` is a refusal.
+/// settle it, and gives the safe ways on, never a plain refusal. A body
+/// that says `submissionState: "not_submitted"` is no exception.
 #[tokio::test]
 async fn a_gateway_answer_to_a_submit_is_an_unknown_outcome() {
     let (origin, state) = mock_api();
@@ -1378,33 +1378,32 @@ async fn a_gateway_answer_to_a_submit_is_an_unknown_outcome() {
     assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
     assert!(error.to_string().contains("returned no state"), "{error}");
 
-    // The API says it did not submit them: a refusal, after the read.
-    for spelling in ["submissionState", "submission_state"] {
-        restart(&state);
-        {
-            let mut guard = state.lock().unwrap();
-            guard.submit_answer = Some((
-                503,
-                json!({ "error": "submits are paused", "code": "protocol-submit-paused",
-                    spelling: "not_submitted" }),
-            ));
-            guard.intent_answer = Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
-        }
-        let (agent, signed) =
-            prepare_signed(ProtocolAgent::new(None).with_api(&origin, "a4_sk_test")).await;
-        let error = agent
-            .submit(&TargetArgs::default(), "e-1", &[signed], None, None)
-            .await
-            .unwrap_err();
-        assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
-        assert!(
-            error
-                .to_string()
-                .starts_with("The submit was refused with 503 Service Unavailable, not submitted"),
-            "{error}"
-        );
-        assert_eq!(sent(&state, "GET", "/execution-intents/e-1").len(), 1);
+    // An answer that says it did not submit them is no exception: it
+    // speaks for the request it answers, not for the execution.
+    restart(&state);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.submit_answer = Some((
+            503,
+            json!({ "error": "submits are paused", "code": "protocol-submit-paused",
+                "submissionState": "not_submitted" }),
+        ));
+        guard.intent_answer = Some((200, json!({ "executionId": "e-1", "state": "prepared" })));
     }
+    let (agent, signed) =
+        prepare_signed(ProtocolAgent::new(None).with_api(&origin, "a4_sk_test")).await;
+    let error = agent
+        .submit(&TargetArgs::default(), "e-1", &[signed], None, None)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("The submit was answered 503 Service Unavailable "),
+        "{error}"
+    );
+    assert_eq!(sent(&state, "GET", "/execution-intents/e-1").len(), 1);
 
     // protocol_execute: a coded 500 after the API took the transactions
     // completes the step; a coded unknown outcome is remembered, and
@@ -1996,8 +1995,9 @@ async fn nothing_another_operation_does_ends_a_held_run() {
     state.lock().unwrap().mints_left = None;
     retry("a failed session mint").await;
 
-    // Signs, and the API refuses the submit with a 4xx that says it took
-    // nothing.
+    // Signs, and the submit is answered with a 4xx that says it took
+    // nothing: an unknown outcome, so this run stays unsettled until a read
+    // shows its execution final.
     {
         let mut guard = state.lock().unwrap();
         guard.submit_answer = Some((
@@ -2009,11 +2009,22 @@ async fn nothing_another_operation_does_ends_a_held_run() {
     }
     let args_b = other("3");
     let error = exec(&agent, &tip_call(&args_b), None).await.unwrap_err();
-    assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
-    assert!(error.downcast_ref::<StepBusy>().is_none(), "{error}");
+    let unsettled = error
+        .downcast_ref::<MaybeSubmitted>()
+        .unwrap_or_else(|| panic!("{error}"))
+        .execution_id
+        .clone();
     assert_eq!(sent(&state, "POST", "/submit").len(), 2);
     state.lock().unwrap().submit_answer = None;
-    retry("a refused submit").await;
+    retry("an unknown submit").await;
+    state.lock().unwrap().intent_answer =
+        Some((200, json!({ "state": "expired", "transactions": [] })));
+    agent
+        .intent(&hosted(Some("d-1")), &unsettled)
+        .await
+        .unwrap();
+    state.lock().unwrap().intent_answer = None;
+    retry("an unknown submit read as expired").await;
 
     // Signs, is taken, and ends `expired`.
     {
@@ -3316,45 +3327,20 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
     let fresh = run_other().await.unwrap();
     assert!(fresh.get("replayed").is_none(), "{fresh}");
     assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
-
-    // A submit the API refused, saying so, took nothing: the step is free
-    // at once.
-    restart(&state);
-    agent.held.clear();
-    {
-        let mut guard = state.lock().unwrap();
-        guard.submit_answer = Some((
-            400,
-            json!({ "error": "bad signature", "code": "intent-invalid",
-                "submissionState": "not_submitted" }),
-        ));
-        guard.intent_answer = Some((200, json!({ "state": "prepared" })));
-    }
-    let error = run().await.unwrap_err();
-    assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
-    assert!(agent.active.is_empty());
-    state.lock().unwrap().submit_answer = None;
-    let fresh = run().await.unwrap();
-    assert!(fresh.get("note").is_none(), "{fresh}");
-    assert!(fresh.get("replayed").is_none(), "{fresh}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
 }
 
-/// A 4xx answer to a submit is no refusal by itself: the first POST can
-/// reach the API and still surface a gateway's 404, or a conflict from a
-/// retry of that POST. It goes through the one settle read. When that
+/// No answer to a submit is a refusal: the first POST can reach the API
+/// and still surface a gateway's 404, a conflict from a retry of that
+/// POST, or a body that says `submissionState: "not_submitted"` to a
+/// retried copy of it. Each goes through the one settle read. When that
 /// read cannot establish the outcome (unreadable, a 404, still
 /// `prepared`, another execution's answer) the call fails as an unknown
-/// submit with the signed transactions and the 4xx's status and body, the
-/// step stays reserved, and a retry with the same key prepares nothing.
-/// When the read shows the execution taken, the call carries on. Only a
-/// 4xx that says `submissionState: "not_submitted"`, at the top level or
-/// under `error`, and whose read shows the execution still `prepared`, is
-/// a refusal that frees the step: the marker names no execution, so when
-/// the read after it fails the outcome is unknown like any other.
-/// `protocol_submit` classifies a 4xx the same way.
+/// submit with the signed transactions and the answer's status and body,
+/// the step stays reserved, and a retry with the same key prepares
+/// nothing. When the read shows the execution taken, the call carries on.
+/// `protocol_submit` classifies an answer the same way.
 #[tokio::test]
-async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
+async fn no_answer_to_a_submit_is_a_refusal() {
     let (origin, state) = mock_api();
     let dir = tempfile::tempdir().unwrap();
     let target = hosted(Some("d-1"));
@@ -3364,39 +3350,51 @@ async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
         ..tip_call(&args)
     };
     let gateway_404 = (404, json!({ "message": "Not Found" }));
+    let marked = [
+        (
+            400,
+            json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
+        ),
+        (
+            400,
+            json!({ "error": { "code": "intent-invalid", "submissionState": "not_submitted" } }),
+        ),
+    ];
     let unreadable = [
         (502, json!("<html>bad gateway</html>")),
         (404, json!({ "message": "Not Found" })),
         (200, json!({ "state": "prepared" })),
         (200, json!({ "executionId": "e-2", "state": "completed" })),
     ];
-    for read in unreadable {
-        let case = format!("settle read {read:?}");
-        restart(&state);
-        let agent = signing_agent(dir.path(), &origin);
-        {
-            let mut guard = state.lock().unwrap();
-            guard.submit_answer = Some(gateway_404.clone());
-            guard.intent_answer = Some(read);
-        }
-        let error = exec(&agent, &keyed, None).await.unwrap_err();
-        let unknown = error
-            .downcast_ref::<MaybeSubmitted>()
-            .unwrap_or_else(|| panic!("{case}: {error:#}"));
-        assert_eq!(unknown.execution_id, "e-1", "{case}");
-        assert_eq!(unknown.signed.as_ref().map(Vec::len), Some(1), "{case}");
-        assert!(
-            error.to_string().starts_with(
-                "The submit was answered 404 Not Found ({\"message\":\"Not Found\"}); "
-            ),
-            "{case}: {error}"
+    for answer in [gateway_404.clone()].into_iter().chain(marked.clone()) {
+        let answered = format!(
+            "The submit was answered {} ({}); ",
+            reqwest::StatusCode::from_u16(answer.0).unwrap(),
+            answer.1
         );
-        assert_eq!(agent.active.len(), 1, "{case}");
-        // The same key again: nothing is prepared a second time.
-        let error = exec(&agent, &keyed, None).await.unwrap_err();
-        assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{case}");
-        assert_eq!(agent.active.len(), 1, "{case}");
-        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+        for read in unreadable.clone() {
+            let case = format!("{answer:?}, settle read {read:?}");
+            restart(&state);
+            let agent = signing_agent(dir.path(), &origin);
+            {
+                let mut guard = state.lock().unwrap();
+                guard.submit_answer = Some(answer.clone());
+                guard.intent_answer = Some(read);
+            }
+            let error = exec(&agent, &keyed, None).await.unwrap_err();
+            let unknown = error
+                .downcast_ref::<MaybeSubmitted>()
+                .unwrap_or_else(|| panic!("{case}: {error:#}"));
+            assert_eq!(unknown.execution_id, "e-1", "{case}");
+            assert_eq!(unknown.signed.as_ref().map(Vec::len), Some(1), "{case}");
+            assert!(error.to_string().starts_with(&answered), "{case}: {error}");
+            assert_eq!(agent.active.len(), 1, "{case}");
+            // The same key again: nothing is prepared a second time.
+            let error = exec(&agent, &keyed, None).await.unwrap_err();
+            assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{case}");
+            assert_eq!(agent.active.len(), 1, "{case}");
+            assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+        }
     }
 
     // A conflict whose settle read shows the execution taken carries on.
@@ -3410,66 +3408,45 @@ async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
 
-    // The marker with which an answer says nothing was taken (the
-    // transaction relay's own; the protocol API's client types do not have
-    // it), followed by a read that shows the execution still `prepared`:
-    // refused, the step free.
-    for refusal in [
-        json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
-        json!({ "error": { "code": "intent-invalid", "submissionState": "not_submitted" } }),
-    ] {
+    // An intermediary sent the POST twice. The copy was answered
+    // `not_submitted`, and the read still shows `prepared` because the
+    // original has not advanced the intent yet. The marker speaks for that
+    // one request, so the run stays; once the original is taken, a retry
+    // with the same key answers for that execution and prepares and sends
+    // nothing.
+    for (answer, advanced) in marked.into_iter().zip(["submitting", "completed"]) {
+        let case = format!("{answer:?}, then {advanced}");
         restart(&state);
         let agent = signing_agent(dir.path(), &origin);
         {
             let mut guard = state.lock().unwrap();
-            guard.submit_answer = Some((400, refusal.clone()));
+            guard.submit_answer = Some(answer);
             guard.intent_answer = Some((200, json!({ "state": "prepared" })));
         }
         let error = exec(&agent, &keyed, None).await.unwrap_err();
-        assert!(error.downcast_ref::<MaybeSubmitted>().is_none(), "{error}");
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unknown.execution_id, "e-1", "{case}");
+        assert_eq!(unknown.signed.as_ref().map(Vec::len), Some(1), "{case}");
         assert!(
             error
                 .to_string()
-                .starts_with("The submit was refused with 400 Bad Request"),
-            "{refusal}: {error}"
+                .contains("; a read then showed it still `prepared`. Execution e-1 "),
+            "{case}: {error}"
         );
-        assert!(agent.active.is_empty(), "{refusal}");
-        state.lock().unwrap().submit_answer = None;
-        exec(&agent, &keyed, None).await.unwrap();
-        assert_eq!(sent(&state, "POST", "/prepare").len(), 2, "{refusal}");
+        assert_eq!(agent.active.len(), 1, "{case}");
+        // Only now does the original POST advance the intent.
+        state.lock().unwrap().intent_answer = Some(taken(advanced));
+        let answer = exec(&agent, &keyed, Some(Duration::from_millis(600)))
+            .await
+            .unwrap();
+        assert_eq!(answer["executionId"], "e-1", "{case}: {answer}");
+        assert_eq!(answer["state"], advanced, "{case}: {answer}");
+        assert!(answer["note"].is_string(), "{case}: {answer}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{case}");
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
     }
-
-    // The same marker when the read after it fails: nothing tied to this
-    // execution says it was not taken, so the step stays reserved and a
-    // retry with the same key prepares nothing.
-    restart(&state);
-    let agent = signing_agent(dir.path(), &origin);
-    {
-        let mut guard = state.lock().unwrap();
-        guard.submit_answer = Some((
-            400,
-            json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
-        ));
-        guard.intent_answer = Some((502, json!("<html>bad gateway</html>")));
-    }
-    let error = exec(&agent, &keyed, None).await.unwrap_err();
-    let unknown = error
-        .downcast_ref::<MaybeSubmitted>()
-        .unwrap_or_else(|| panic!("{error:#}"));
-    assert_eq!(unknown.execution_id, "e-1");
-    assert_eq!(unknown.signed.as_ref().map(Vec::len), Some(1));
-    assert!(
-        error
-            .to_string()
-            .starts_with("The submit was refused with 400 Bad Request"),
-        "{error}"
-    );
-    assert_eq!(agent.active.len(), 1);
-    let error = exec(&agent, &keyed, None).await.unwrap_err();
-    assert!(error.downcast_ref::<MaybeSubmitted>().is_some(), "{error}");
-    assert_eq!(agent.active.len(), 1);
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
-    assert_eq!(sent(&state, "POST", "/submit").len(), 1);
 
     // protocol_submit, for an execution this server did not prepare.
     restart(&state);

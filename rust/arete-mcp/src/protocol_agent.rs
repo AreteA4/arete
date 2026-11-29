@@ -306,7 +306,7 @@ impl Reservation {
         });
     }
 
-    /// The API refused the transactions, or they were never sent.
+    /// Its signed transactions were never sent in a POST.
     fn unsigned(&self) {
         self.update(|run| run.signed = None);
     }
@@ -1306,9 +1306,8 @@ impl ProtocolAgent {
     /// sent again only when a read shows the API never took it (still
     /// `prepared`), so the same signed bytes go again. A submit whose
     /// outcome is unknown (lost in transit, timed out, or answered with
-    /// anything but a 2xx, a 4xx included) is settled with one read: taken,
-    /// its state is returned; an answer whose body says `not_submitted` is
-    /// a refusal when the read shows the execution still `prepared`;
+    /// anything but a 2xx, a 4xx and a body that says `not_submitted`
+    /// included) is settled with one read: taken, its state is returned;
     /// otherwise it fails with [`MaybeSubmitted`].
     async fn send_once(
         &self,
@@ -1341,16 +1340,18 @@ impl ProtocolAgent {
             Ok(submitted) => return Ok(submitted),
             Err(error) => error,
         };
-        let refused = match error.downcast_ref::<SubmitUnknown>() {
-            Some(answered) => answered.not_submitted,
-            None if error.downcast_ref::<reqwest::Error>().is_some() => false,
-            None => return Err(error),
-        };
+        // Only an error raised before the POST left (an execution id that
+        // is no path segment) is known to have sent nothing. Any answer to
+        // the POST speaks for that one request, and an intermediary may
+        // have sent it twice: a 4xx, or a body that says `not_submitted`,
+        // to one copy does not show that the other was not taken.
+        if error.downcast_ref::<SubmitUnknown>().is_none()
+            && error.downcast_ref::<reqwest::Error>().is_none()
+        {
+            return Err(error);
+        }
         match self.taken(target, token, deployment, execution_id).await {
             Ok(Some(state)) => Ok(state),
-            // The marker names no execution, so it frees the step only with
-            // a read of this one that agrees: a failed read is unknown.
-            Ok(None) if refused => Err(error),
             Ok(None) => Err(self.maybe_submitted(
                 execution_id,
                 &anyhow!("{error:#}; a read then showed it still `prepared`"),
@@ -1799,7 +1800,8 @@ impl ProtocolAgent {
         }
         let signed = signer.sign_all(&prepared)?;
         // Signed: from here on it may be sent, so the run stays, unsettled,
-        // unless its execution ends or the API refuses it.
+        // until an answer shows its execution final, unless it is never
+        // sent.
         reservation.signed(&signed, prepared_indices(&prepared));
         let remembered = self
             .executions
@@ -1821,7 +1823,8 @@ impl ProtocolAgent {
             Err(mut error) => {
                 match error.downcast_mut::<MaybeSubmitted>() {
                     Some(unknown) => unknown.signed = Some(signed),
-                    // Refused, or never sent: nothing was taken.
+                    // Never sent in a POST (the session mint failed, or the
+                    // execution id is no path segment): nothing was taken.
                     None => reservation.unsigned(),
                 }
                 return Err(error);

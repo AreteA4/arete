@@ -3623,13 +3623,14 @@ impl AreteMcp {
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
                           the submit. A submit whose answer was lost (in transit, anything \
-                          but a 2xx, a 4xx included, unless it says `submissionState: \
-                          \"not_submitted\"` and a read then shows the execution still \
-                          `prepared`, or a 2xx whose body breaks off or names no \
+                          but a 2xx, a 4xx included, or a 2xx whose body breaks off or names no \
                           state for this execution) and that one read cannot show taken \
                           fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
-                          and `expiresAt`. A read showing it `prepared` does not rule out that it \
+                          and `expiresAt`. An answer that says `submissionState: \
+                          \"not_submitted\"` is no exception: it speaks for one request, and a \
+                          retried copy of the POST can be answered that way while the original \
+                          is taken. A read showing it `prepared` does not rule out that it \
                           was taken: never prepare and sign the step again; resending these \
                           same signed transactions here is always safe (the chain takes a \
                           signed transaction once). Prepare the step again only after checking \
@@ -3761,7 +3762,11 @@ impl AreteMcp {
                           protocol_submit), a matching call answers for that execution \
                           (`note` says so) and any other is refused with `step-unsettled`, \
                           until that answer, protocol_intent or protocol_submit shows the \
-                          execution final. A 404 never frees the step, and protocol_submit \
+                          execution final. Once the signed transactions were sent in a POST, \
+                          nothing else frees the step: no 404, and no answer to that POST, \
+                          one that says `submissionState: \"not_submitted\"` included (it \
+                          speaks for one request, and a retried copy of the POST can be \
+                          answered that way while the original is taken). protocol_submit \
                           for an execution this session sent reads it first and sends \
                           nothing when that read fails. So when the execution can no longer \
                           be read, check its transactions' signatures on chain. To run the \

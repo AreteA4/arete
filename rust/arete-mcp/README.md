@@ -308,19 +308,15 @@ within one `a4 mcp` session.
      refused with `{"code": "step-unsettled", "retryable": false,
      "executionId": ...}`.
    - A call that ends before it signs (a policy refusal, a guard
-     rejection, an error), and one whose first submit the API refused
-     saying it took nothing (any status with
-     `"submissionState": "not_submitted"` in its body, at the top level or
-     under `error`, when the read that follows shows the execution still
-     `prepared`) or never received (the session mint failed), leaves
-     nothing active. No other answer to a submit does: a 4xx without that
-     marker, and an answer with it when the read that follows fails, is an
-     unknown outcome (point 4), and the run stays. A refusal of a later
-     resend of an unsettled run leaves it unsettled.
+     rejection, an error), and one whose signed transactions were never
+     sent in a POST (the session mint failed), leaves nothing active. Once
+     they were sent in a POST, only an answer that shows the execution
+     final frees the step: no other answer to that POST does, whatever
+     its status and body (point 4), and the run stays.
 2. _Held: finished runs, each until its hold ends._ They are kept apart
    from the active run, one entry per finished execution. Nothing that
    happens to another operation removes or shortens a held run: not a run
-   with other `args` that signs, is refused, fails at the session mint,
+   with other `args` that signs, ends as an unknown submit, fails at the session mint,
    expires, is rejected, fails on chain or completes.
    - A run is held when its execution ended `completed`. It is also held
      when it ended `chain_failed`, `expired` or `rejected` and any of its
@@ -378,12 +374,9 @@ within one `a4 mcp` session.
    or 2xx with a body that cannot be read to its end or names no intent
    state for this execution, may still have been taken, with `wait: true` as with
    `wait: false`. One read settles it: if the read shows the API took the
-   transactions, the call goes on as submitted; if the answer said
-   `"submissionState": "not_submitted"` and the read shows the execution
-   still `prepared`, it is a refusal; otherwise (an answer without that
-   marker whose read shows it still `prepared`, or any answer whose read
-   fails, is a 404 or answers for another execution) the outcome is
-   unknown, the step stays reserved, and it
+   transactions, the call goes on as submitted; otherwise (the read shows
+   it still `prepared`, fails, is a 404 or answers for another execution)
+   the outcome is unknown, the step stays reserved, and it
    fails with `{"code": "submit-outcome-unknown", "retryable": false,
    "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, and from
    `protocol_execute` also the `signedTransactions` it signed and the
@@ -393,7 +386,10 @@ within one `a4 mcp` session.
    safe (the chain takes a signed transaction once). Running the step
    again needs a new `idempotencyKey`, and only after checking that the
    earlier execution's transactions did not land: `expired` alone does not
-   show that. The error's message names the execution and its deployment
+   show that. An answer that says `"submissionState": "not_submitted"` is
+   no exception: it speaks for one request, and a retried copy of the POST
+   can be answered that way while the original is taken. The error's
+   message names the execution and its deployment
    too. `protocol_submit` called again for
    an execution this server sent reads it first: taken, the call waits on
    it and sends nothing; unreadable, nothing is sent; only while it is
@@ -433,13 +429,13 @@ within one `a4 mcp` session.
   cannot land twice): restart `a4 mcp`, then resend them with
   `protocol_submit`. Reads are matched by deployment id and execution id, the
   answer's own `executionId` included.
-- A submit the API refused with a 4xx that does not say
-  `"submissionState": "not_submitted"` is an unknown outcome like any
-  other: the run stays unsettled, and the error carries the status and a
-  short body of the answer, so a refusal the API did not mark (a bad
-  signature, say) keeps the step reserved until a read shows the
-  execution final, and then holds it unless every transaction is reported
-  failed. Pass a new `idempotencyKey` once you know nothing landed.
+- A submit the API refused is an unknown outcome like any other, whatever
+  its answer says (`"submissionState": "not_submitted"` included): the run
+  stays unsettled, and the error carries the status and a short body of
+  the answer, so a real refusal (a bad signature, say) keeps the step
+  reserved until a read shows the execution final, and then holds it
+  unless every transaction is reported failed. Pass a new
+  `idempotencyKey` once you know nothing landed.
 - An unsettled run stays until a read shows its execution final: one
   entry per step call left `settled: false` and never read again. Only a
   restart drops it otherwise.

@@ -387,8 +387,9 @@ impl ProtocolApi {
     /// body, a 4xx and a `code` included: a gateway, a retry of the POST
     /// that met the first one, or an API that failed after taking the
     /// transactions, may have answered, so the caller settles it with one
-    /// read. Only a body that says `submissionState: "not_submitted"`, at
-    /// its top level or under `error`, marks it as refused. A
+    /// read. A body that says `submissionState: "not_submitted"` is no
+    /// exception: it speaks for the request it answers, and a retried copy
+    /// of the POST can be answered that way while the original is taken. A
     /// 2xx whose body names no intent state (a proxy's page, a truncated
     /// answer), or names one for another execution or for none, is
     /// [`SubmitUnknown`] too: it does not show the API took them.
@@ -407,15 +408,9 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            let not_submitted = [&submitted, &submitted["error"]].iter().any(|body| {
-                ["submissionState", "submission_state"]
-                    .iter()
-                    .any(|field| body[*field] == "not_submitted")
-            });
             return Err(anyhow!(SubmitUnknown {
                 status,
                 body: bounded_body(&submitted),
-                not_submitted,
             }));
         }
         // Only an intent state other than `prepared`, for this execution,
@@ -428,7 +423,6 @@ impl ProtocolApi {
             return Err(anyhow!(SubmitUnknown {
                 status,
                 body: bounded_body(&submitted),
-                not_submitted: false,
             }));
         }
         Ok(submitted)
@@ -639,27 +633,16 @@ fn bounded_body(body: &Value) -> String {
 /// A submit answered with anything but a 2xx, or with a 2xx that names no
 /// intent state for its execution: a gateway, or an API that failed after
 /// taking the transactions, may have answered, so the transactions may
-/// have been taken unless the body says otherwise.
+/// have been taken whatever the body says.
 #[derive(Debug)]
 pub struct SubmitUnknown {
     pub status: reqwest::StatusCode,
     pub body: String,
-    /// The body says `submissionState: "not_submitted"`: the API refused
-    /// the transactions without taking them.
-    pub not_submitted: bool,
 }
 
 impl std::fmt::Display for SubmitUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.not_submitted {
-            write!(
-                f,
-                "The submit was refused with {}, not submitted ({})",
-                self.status, self.body
-            )
-        } else {
-            write!(f, "The submit was answered {} ({})", self.status, self.body)
-        }
+        write!(f, "The submit was answered {} ({})", self.status, self.body)
     }
 }
 

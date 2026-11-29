@@ -999,10 +999,11 @@ pub struct Prepared {
     pub response: Value,
 }
 
-/// The context of a [`DevClient::submit_prepared`] error raised before the
-/// local runtime took the signed transactions (it refused them, or could not
-/// be reached), or after a gateway answered the submit and a read did not
-/// show them taken: the same prepared step, with the same signed bytes, may
+/// The context of a [`DevClient::submit_prepared`] error raised while the
+/// local runtime is not known to have taken the signed transactions: they
+/// were never sent, or the submit failed in transit or was answered with
+/// anything but a 2xx that names the execution taken, and a read did not
+/// show them taken. The same prepared step, with the same signed bytes, may
 /// be submitted again, but running the step again prepares a new execution.
 /// Any other error came after the runtime took them; do not resubmit.
 #[derive(Debug, Clone)]
@@ -1622,26 +1623,21 @@ impl DevClient {
                 Err(error) => {
                     // Classified as the hosted path does: a request that
                     // failed in transit, or whose answer could not be read
-                    // to its end, may have been taken too.
-                    let refused = match error.downcast_ref::<crate::protocol_api::SubmitUnknown>() {
-                        Some(answered) => answered.not_submitted,
-                        None if error.downcast_ref::<reqwest::Error>().is_some() => false,
-                        None => {
-                            return Err(error.context(NotSubmitted {
-                                step: step.to_string(),
-                            }))
-                        }
-                    };
-                    let read = api.taken_state(&prepared.token, execution_id).await;
-                    let why = match read {
+                    // to its end, may have been taken too, and so may one
+                    // answered `not_submitted`, which speaks for one copy
+                    // of the POST. Only an error raised before the POST
+                    // left sent nothing.
+                    if error
+                        .downcast_ref::<crate::protocol_api::SubmitUnknown>()
+                        .is_none()
+                        && error.downcast_ref::<reqwest::Error>().is_none()
+                    {
+                        return Err(error.context(NotSubmitted {
+                            step: step.to_string(),
+                        }));
+                    }
+                    let why = match api.taken_state(&prepared.token, execution_id).await {
                         Ok(Some(state)) => break 'submitted state,
-                        // The marker names no execution, so it is a plain
-                        // refusal only with a read of this one that agrees.
-                        Ok(None) if refused => {
-                            return Err(error.context(NotSubmitted {
-                                step: step.to_string(),
-                            }))
-                        }
                         Ok(None) => "a read then showed it still `prepared`".to_string(),
                         Err(read) => format!("then {read:#}"),
                     };
@@ -2191,7 +2187,7 @@ mod tests {
                             .to_string();
                         let execution = [
                             "pending", "gateway", "lost", "busy", "internal", "refused", "page",
-                            "cutlost", "cut", "gone", "conflict", "badsig", "marked",
+                            "cutlost", "cut", "gone", "conflict", "marked",
                         ]
                         .iter()
                         .find(|step| path.contains(&format!("/steps/{step}/")))
@@ -2247,14 +2243,6 @@ mod tests {
                     (409, json!({ "code": "intent-already-submitted" }))
                 } else if path == "/api/execution-intents/e-conflict" {
                     (200, json!({ "state": "completed", "transactions": [] }))
-                } else if path.ends_with("/e-badsig/submit") {
-                    (
-                        400,
-                        json!({ "error": { "code": "intent-invalid",
-                            "submissionState": "not_submitted" } }),
-                    )
-                } else if path == "/api/execution-intents/e-badsig" {
-                    (200, json!({ "state": "prepared", "transactions": [] }))
                 } else if path.ends_with("/e-marked/submit") {
                     // Marked as not submitted; the status read gets the
                     // mock's 404.
@@ -2393,8 +2381,8 @@ mod tests {
     /// why the read did not settle it and to check the outcome of the
     /// execution's transactions before running the step again, since a
     /// `prepared` read does not rule out that it
-    /// was taken. Only a body that says `not_submitted`, followed by a read
-    /// that shows the execution still `prepared`, is a plain refusal.
+    /// was taken. A body that says `not_submitted` is no exception: it
+    /// speaks for one request, not for the execution.
     #[tokio::test]
     async fn a_gateway_answer_to_a_submit_is_settled_with_one_read() {
         let (origin, _) = mock_runtime();
@@ -2465,21 +2453,38 @@ mod tests {
         );
         assert!(message.ends_with(&guidance("e-busy")), "{message}");
 
-        // The runtime says it did not submit them: a plain failed submit.
+        // An answer that says the runtime did not submit them speaks for
+        // one request, and a retried copy of the POST can be answered that
+        // way while the original is taken: an unknown outcome like any
+        // other, when the read still shows `prepared` and when it fails.
         let refused = run("refused").await.unwrap_err();
         assert!(
             refused.downcast_ref::<NotSubmitted>().is_some(),
             "{refused:#}"
         );
         let message = format!("{refused:#}");
-        assert!(message.contains("not submitted"), "{message}");
-        assert!(!message.contains("may have been taken"), "{message}");
+        assert!(message.contains("answered 503 "), "{message}");
+        assert!(
+            message.contains("; a read then showed it still `prepared`; "),
+            "{message}"
+        );
+        assert!(message.ends_with(&guidance("e-refused")), "{message}");
+        let marked = run("marked").await.unwrap_err();
+        assert!(
+            marked.downcast_ref::<NotSubmitted>().is_some(),
+            "{marked:#}"
+        );
+        let message = format!("{marked:#}");
+        assert!(message.contains("answered 400 "), "{message}");
+        assert!(
+            message.contains("; then Reading execution e-marked failed (404 "),
+            "{message}"
+        );
+        assert!(message.ends_with(&guidance("e-marked")), "{message}");
 
-        // A 4xx is no refusal by itself: a gateway's 404 whose settle read
-        // fails too is an unknown outcome, a conflict whose read shows the
-        // execution taken carries on, and only one that says
-        // `not_submitted` (here under `error`) and whose read shows the
-        // execution still `prepared` is a plain failed submit.
+        // A 4xx is no refusal either: a gateway's 404 whose settle read
+        // fails too is an unknown outcome, and a conflict whose read shows
+        // the execution taken carries on.
         let gone = run("gone").await.unwrap_err();
         let message = format!("{gone:#}");
         assert!(message.contains("answered 404 Not Found"), "{message}");
@@ -2487,24 +2492,6 @@ mod tests {
         let done = run("conflict").await.unwrap();
         assert_eq!(done["state"], "completed", "{done}");
         assert_eq!(done["executionId"], "e-conflict", "{done}");
-        let refused = run("badsig").await.unwrap_err();
-        let message = format!("{refused:#}");
-        assert!(message.contains("refused with 400 "), "{message}");
-        assert!(!message.contains("may have been taken"), "{message}");
-        // The same marker when the read after it fails: the marker names no
-        // execution, so the outcome is unknown.
-        let marked = run("marked").await.unwrap_err();
-        assert!(
-            marked.downcast_ref::<NotSubmitted>().is_some(),
-            "{marked:#}"
-        );
-        let message = format!("{marked:#}");
-        assert!(message.contains("refused with 400 "), "{message}");
-        assert!(
-            message.contains("; then Reading execution e-marked failed (404 "),
-            "{message}"
-        );
-        assert!(message.ends_with(&guidance("e-marked")), "{message}");
     }
 
     #[tokio::test]

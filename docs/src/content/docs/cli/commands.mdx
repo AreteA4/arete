@@ -512,12 +512,13 @@ it only under that key. A `protocol_submit` or `protocol_execute` submit whose
 answer is lost (it fails in transit, times out, is answered with anything but a
 2xx, a 4xx included, with a `code` or without, or is a 2xx whose body breaks off
 or names no state for that execution) is settled with one read: if the API took
-it, the call goes on as submitted; if the answer said
-`"submissionState": "not_submitted"` and the read shows the execution still
-`prepared`, it is a refusal;
+it, the call goes on as submitted;
 otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
 the `executionId`, its `deploymentId` and `expiresAt` and, from
-`protocol_execute`, the `signedTransactions` and `idempotencyKey`. A `prepared`
+`protocol_execute`, the `signedTransactions` and `idempotencyKey`. An answer
+that says `"submissionState": "not_submitted"` is no exception: it speaks for
+one request, and a retried copy of the POST can be answered that way while the
+original is taken. A `prepared`
 read does not rule out that it was taken: resending the same signed transactions
 with `protocol_submit` is always safe, since they cannot land twice, but never
 prepare and sign the step again without checking that the earlier execution's
