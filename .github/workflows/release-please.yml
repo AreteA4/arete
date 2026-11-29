@@ -754,6 +754,13 @@ jobs:
           toolchain: ${{ inputs.rust_toolchain }}
           targets: ${{ matrix.target }}
 
+      # deny.toml accepts RUSTSEC-2026-0620 for a stable compiler only. This
+      # checks the compiler and flags this job builds with, before any cargo
+      # call.
+      - name: Check the compiler for the curve25519-dalek exception
+        run: bash scripts/check-curve25519-compiler.sh
+        shell: bash
+
       - name: Install cargo-zigbuild
         if: matrix.cross
         run: |

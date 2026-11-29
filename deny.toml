@@ -46,12 +46,16 @@ ignore = [
     #   - rust-toolchain.toml pins a numbered stable release;
     #   - nothing sets the `curve25519_dalek_backend` cfg.
     # scripts/check-curve25519-exception.sh fails the advisories workflow when
-    # one of these stops holding or the date below has passed. Look at the
-    # advisory again then; do not just move the date.
+    # one of these stops holding, when a workflow or script names a nightly
+    # toolchain, or when the date below has passed. The release builds run
+    # scripts/check-curve25519-compiler.sh on the compiler they really use.
+    # Look at the advisory again then; do not just move the date.
     # 4.1.3 comes in through ed25519-dalek 2.2.0 and solana-pubkey 2.4.0, and
     # the fix (5.1.0) is outside both of their 4.x requirements. Remove this
-    # entry and the script once no lockfile resolves a version below 5.1.0;
-    # moving ed25519-dalek alone does not get there.
+    # entry and the two scripts once no lockfile resolves a version below
+    # 5.1.0; moving ed25519-dalek alone does not get there.
+    # The exception holds through the date below (UTC) and the workflow fails
+    # from the day after.
     # RUSTSEC-2026-0620 review-by: 2027-02-28
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via ed25519-dalek 2.2.0 and solana-pubkey 2.4.0) builds the affected AVX-512 backend only on nightly, and the toolchain is pinned to stable; the fix, 5.1.0, is outside both dependents' 4.x requirements. Bounded by scripts/check-curve25519-exception.sh" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via ed25519-dalek 2.2.0 and solana-pubkey 2.4.0) builds the affected AVX-512 backend only on nightly, and the toolchain is pinned to stable; the fix, 5.1.0, is outside both dependents' 4.x requirements. Bounded by scripts/check-curve25519-exception.sh and scripts/check-curve25519-compiler.sh" },
 ]
