@@ -57,11 +57,14 @@
 //! its place, and any other message that long is not sent. The newline
 //! that ends a line counts toward the limit, as it does where the line is
 //! read, so the JSON of a line may be one byte shorter than a framed
-//! body. With stdout
-//! stalled, requests stop being passed on, stdin stops being read once
-//! [`MAX_HELD_BYTES`] of requests are held back and
+//! body. With stdout stalled, requests stop being passed on, stdin stops
+//! being read once [`MAX_HELD_BYTES`] of requests are held back and
 //! [`MAX_READ_AHEAD_BYTES`] more of it are buffered, and the client's
-//! writes block until it reads again.
+//! writes block until it reads again. No more than that much is read of
+//! a message while every place is taken either, before any request is
+//! held back: it may be a request, and one of any length would else be
+//! read whole with no place to go to. It is read on once a place is
+//! free.
 //!
 //! Given a [`Budget`] ([`StdioTransport::with_budget`]), the transport also
 //! takes a place under it for each request it passes on, and answers a
@@ -166,14 +169,20 @@ const MAX_OUTSTANDING_ID_BYTES: usize = 64 * 1024;
 /// behind a request held back is decoded, so that what is not a request, a
 /// cancellation above all, is not stuck behind one. A message is decoded
 /// there only once it is whole within [`MAX_READ_AHEAD_BYTES`]: a longer
-/// one waits, with what is behind it, until no request is held back.
+/// one waits, with what is behind it, until no request is held back and a
+/// place is free.
 const MAX_HELD_BYTES: usize = 64 * 1024;
 
 /// Input `receive` reads on while it waits for a place under
 /// [`MAX_REQUESTS_IN_FLIGHT`] or to write a reply of its own, so that it
 /// still sees the input end. With the requests held back at
 /// [`MAX_HELD_BYTES`], or a reply of its own unwritten, none of it is
-/// decoded.
+/// decoded. It is also all that is read of a message while every place is
+/// taken, whether or not a request is held back yet: the message may be a
+/// request, which would else be read whole, whatever its length, and held
+/// back past [`MAX_HELD_BYTES`]. A message longer than this is read on
+/// once a place is free, and passed on under that place if it is a
+/// request.
 const MAX_READ_AHEAD_BYTES: usize = 64 * 1024;
 
 /// How long `receive` waits on a stdout that takes no bytes once stdin has
@@ -554,7 +563,8 @@ where
         self.place.is_some()
     }
 
-    /// Wait for a place for the oldest request held back, reading ahead
+    /// Wait for a place, for the oldest request held back or for the
+    /// message being read with every place taken, reading ahead
     /// meanwhile so that the end of the input is still seen: once it is,
     /// the wait is given up when stdout has stalled (see `stalled`), as
     /// then no reply is written that would free a place. With `or_input`,
@@ -949,9 +959,16 @@ where
                 }
                 Decoded::Incomplete(cursor) => {
                     self.cursor = cursor;
-                    if !self.held.is_empty() {
-                        // More input, or a place for the oldest request
-                        // held back, whichever comes first.
+                    // With requests held back, or with every place taken,
+                    // when the message being read may be a request with no
+                    // place to go to, no more than the read-ahead is read:
+                    // more input, or a place, whichever comes first. A
+                    // message longer than the read-ahead is so read on
+                    // only once a place is free. Only `receive` takes
+                    // places, so one free here is still free when the
+                    // message is whole.
+                    let full = self.place.is_none() && self.window.available_permits() == 0;
+                    if !self.held.is_empty() || (full && !self.eof) {
                         if !self.wait_for_place(true).await {
                             return None;
                         }
@@ -2907,6 +2924,54 @@ mod tests {
         );
         assert!(!writer.is_finished());
         assert!(!transport.eof);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_request_past_the_places_in_flight_is_read_within_the_read_ahead_until_a_place_frees(
+    ) {
+        // Every place taken, then a request several times the read-ahead,
+        // with none held back before it.
+        let last = MAX_REQUESTS_IN_FLIGHT as i64;
+        let long = sized_line(last + 1, 4 * MAX_READ_AHEAD_BYTES);
+        let input = [pings(MAX_REQUESTS_IN_FLIGHT), long.clone()].concat();
+        let (mut stdin, read) = tokio::io::duplex(1024);
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let (_, write) = tokio::io::split(server);
+        let mut transport = StdioTransport::new(read, write);
+        let writer = tokio::spawn(async move {
+            stdin.write_all(&input).await.unwrap();
+            stdin
+        });
+        for id in 1..=last {
+            assert_eq!(request_id(&transport.receive().await.unwrap()), id);
+        }
+        // The clock is paused: the wait ends once nothing more can be read.
+        let waiting = tokio::time::timeout(Duration::from_millis(200), transport.receive()).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+        // It is read up to the read-ahead, give or take one read, not
+        // whole to be held back: the rest is left in the pipe.
+        assert!(transport.held.is_empty());
+        assert!(
+            transport.buf.len() >= MAX_READ_AHEAD_BYTES,
+            "{}",
+            transport.buf.len()
+        );
+        assert!(
+            transport.buf.len() < MAX_READ_AHEAD_BYTES + 16 * 1024,
+            "{}",
+            transport.buf.len()
+        );
+        assert!(!writer.is_finished());
+
+        // A reply written frees a place: the request is read on, and
+        // passed on whole under that place.
+        transport.send(reply(1)).await.unwrap();
+        let passed_on = transport.receive().await.unwrap();
+        assert_eq!(request_id(&passed_on), last + 1);
+        assert_eq!(serde_json::to_vec(&passed_on).unwrap().len(), long.len() - 1);
+        assert!(transport.buf.is_empty());
+        assert_eq!(transport.window.available_permits(), 0);
+        writer.await.unwrap();
     }
 
     #[tokio::test]
