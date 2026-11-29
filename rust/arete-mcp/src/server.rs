@@ -4838,25 +4838,30 @@ impl std::io::Write for RowBudget {
 
 #[cfg(test)]
 thread_local! {
-    /// Entities `take_rows` was handed on this thread.
+    /// Entities `take_rows` asked its `keep` about on this thread.
     static ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Up to `limit` rows of a subscription, in its order, and how many
-/// entities it holds. `row` decides for each entity, read where the store
-/// keeps it, whether it is kept and what of it (`None` skips it).
+/// entities it holds. The rows are the first `limit` entities `keep`
+/// accepts, each as `project` shapes it.
 ///
-/// Only rows that are kept are copied, and only while they fit the tool
-/// result cap: the read stops at `limit` rows, or is refused (with `narrow`)
-/// at the row that takes them past the cap. `row` runs under the store's
-/// read lock. The count is of the whole subscription, so the keys past the
-/// last row are still walked, without their entities being read.
+/// The store reads the entities where it keeps them and hands over only the
+/// rows to return, in order. Each is projected and then copied only while
+/// the rows fit the tool result cap: the read is refused (with `narrow`) at
+/// the row that takes them past it. On an unsorted subscription `keep` runs
+/// up to the last row returned. On a sorted one the store walks the
+/// membership once, holding no more than `limit` entities, and `keep` runs
+/// on each entity that could still be among the rows. Both closures run
+/// under the store's read lock. The count is of the whole subscription, so
+/// the membership is walked to its end either way.
 async fn take_rows(
     store: &arete_sdk::SharedStore,
     subscription_id: &str,
     limit: usize,
     narrow: &str,
-    mut row: impl for<'a> FnMut(&'a Value) -> Option<std::borrow::Cow<'a, Value>>,
+    mut keep: impl FnMut(&Value) -> bool,
+    mut project: impl for<'a> FnMut(&'a Value) -> std::borrow::Cow<'a, Value>,
 ) -> Result<(Vec<Value>, usize), McpError> {
     use std::ops::ControlFlow::{Break, Continue};
 
@@ -4864,26 +4869,24 @@ async fn take_rows(
     let mut budget = RowBudget::default();
     let mut over = false;
     let total = store
-        .visit_subscription(subscription_id, |_, value| {
-            #[cfg(test)]
-            ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
-            if rows.len() >= limit {
-                return Break(());
-            }
-            let Some(kept) = row(value) else {
-                return Continue(());
-            };
-            if !budget.fits(&*kept) {
-                over = true;
-                return Break(());
-            }
-            rows.push(kept.into_owned());
-            if rows.len() >= limit {
-                Break(())
-            } else {
+        .visit_subscription_first(
+            subscription_id,
+            limit,
+            |value| {
+                #[cfg(test)]
+                ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+                keep(value)
+            },
+            |_, value| {
+                let row = project(value);
+                if !budget.fits(&*row) {
+                    over = true;
+                    return Break(());
+                }
+                rows.push(row.into_owned());
                 Continue(())
-            }
-        })
+            },
+        )
         .await;
     if over {
         return Err(over_budget(narrow));
@@ -4915,17 +4918,18 @@ async fn query_entities_result(
         .min(QUERY_LIMIT_MAX);
 
     // A `limit` of 0 has always returned the first match, and still does.
-    let (matched, total_scanned) =
-        take_rows(store, subscription_id, limit.max(1), NARROW, |value| {
-            if !compiled.is_empty() && !compiled.matches(value) {
-                return None;
-            }
-            Some(match &select_paths {
-                Some(paths) => std::borrow::Cow::Owned(filter::select_fields(value, paths)),
-                None => std::borrow::Cow::Borrowed(value),
-            })
-        })
-        .await?;
+    let (matched, total_scanned) = take_rows(
+        store,
+        subscription_id,
+        limit.max(1),
+        NARROW,
+        |value| compiled.is_empty() || compiled.matches(value),
+        |value| match &select_paths {
+            Some(paths) => std::borrow::Cow::Owned(filter::select_fields(value, paths)),
+            None => std::borrow::Cow::Borrowed(value),
+        },
+    )
+    .await?;
 
     let payload = serde_json::json!({
         "view": view,
@@ -5032,9 +5036,14 @@ async fn get_recent_result(
                           `query_entities` and `select`.";
 
     let n = n.unwrap_or(GET_RECENT_DEFAULT).min(QUERY_LIMIT_MAX);
-    let (recent, total) = take_rows(store, subscription_id, n, NARROW, |value| {
-        Some(std::borrow::Cow::Borrowed(value))
-    })
+    let (recent, total) = take_rows(
+        store,
+        subscription_id,
+        n,
+        NARROW,
+        |_| true,
+        |value| std::borrow::Cow::Borrowed(value),
+    )
     .await?;
     let payload = serde_json::json!({
         "view": view,
@@ -8641,24 +8650,41 @@ mod stream_read_tests {
         serde_json::from_str(&text(result)).unwrap()
     }
 
-    /// How many entities the row reads were handed since the last call.
+    /// How many entities the row reads asked their filter about since the
+    /// last call.
     fn rows_visited() -> usize {
         ROWS_VISITED.with(|visited| visited.replace(0))
     }
 
-    /// A read that wants a few rows of a large membership is handed only the
-    /// entities up to its last row, in the subscription's order, whether the
-    /// store keeps that order or sorts for it; the counts are still of the
-    /// whole membership.
+    /// A read that wants a few rows of a large membership returns the first
+    /// of them in the subscription's order, and filters no entity that
+    /// cannot be one of them; the counts are still of the whole membership.
+    ///
+    /// `rows_visited` is how many entities the filter was asked about. This
+    /// test sees the store from outside, so it cannot tell how much a sorted
+    /// read holds while it walks: the SDK's
+    /// `a_sorted_read_holds_no_more_than_its_limit` shows that to be `limit`
+    /// entities of 5,000. What the counts here show is that such a read is
+    /// one walk of the membership that filters as it goes. A read that
+    /// sorted the membership first would ask about 13 entities whatever
+    /// order they arrived in.
     #[tokio::test]
     async fn a_small_read_of_a_large_membership_stops_at_its_last_row() {
         let unsorted = store_with(padded(5000, 200), None).await;
+        // Sorted by `id` descending, but stored as it arrived, ascending:
+        // each entity sorts before all those that came before it.
         let sorted = store_with(padded(5000, 200), by_id_descending()).await;
+        // The same entities, arriving in the order of the sort.
+        let mut newest_first = padded(5000, 200);
+        newest_first.reverse();
+        let in_order = store_with(newest_first, by_id_descending()).await;
         rows_visited();
 
         let args = query(json!({"where": ["id>=10"], "select": "id,name", "limit": 3}));
         let found = body(query_entities_result(&unsorted, SUB, VIEW, true, &args).await);
-        assert_eq!(rows_visited(), 13, "ten skipped, three kept");
+        // An unsorted read stops filtering at its last row: ten entities
+        // skipped, three kept, 4,987 only counted.
+        assert_eq!(rows_visited(), 13);
         assert_eq!(
             found["entities"],
             json!([
@@ -8672,17 +8698,34 @@ mod stream_read_tests {
         assert_eq!(found["limit_applied"], 3);
 
         let args = query(json!({"where": ["id<4990"], "select": "id", "limit": 3}));
-        let found = body(query_entities_result(&sorted, SUB, VIEW, true, &args).await);
+        let first_three = json!([{"id": 4989}, {"id": 4988}, {"id": 4987}]);
+        let found = body(query_entities_result(&in_order, SUB, VIEW, true, &args).await);
+        // The ten entities that sort first fail the filter and the next
+        // three are kept. The 4,987 after them sort after the last row
+        // kept, so the store never offers them to the filter.
         assert_eq!(rows_visited(), 13);
-        assert_eq!(
-            found["entities"],
-            json!([{"id": 4989}, {"id": 4988}, {"id": 4987}])
-        );
+        assert_eq!(found["entities"], first_three);
         assert_eq!(found["total_scanned"], 5000);
 
-        for (store, first) in [(&unsorted, 0), (&sorted, 4999)] {
+        let found = body(query_entities_result(&sorted, SUB, VIEW, true, &args).await);
+        // The worst order for a sorted read: each entity sorts before the
+        // rows kept when the walk reaches it, so the filter is asked about
+        // every one of the 5,000, once. The rows are the same three.
+        assert_eq!(rows_visited(), 5000);
+        assert_eq!(found["entities"], first_three);
+        assert_eq!(found["total_scanned"], 5000);
+        assert_eq!(found["returned"], 3);
+
+        // `get_recent` keeps every entity it is asked about: two when the
+        // store has them in order, each of them when every one displaces a
+        // row kept before it.
+        for (store, first, asked) in [
+            (&unsorted, 0, 2),
+            (&in_order, 4999, 2),
+            (&sorted, 4999, 5000),
+        ] {
             let recent = body(get_recent_result(store, SUB, VIEW, true, Some(2)).await);
-            assert_eq!(rows_visited(), 2);
+            assert_eq!(rows_visited(), asked);
             assert_eq!(recent["entities"][0]["id"], first);
             assert_eq!(recent["returned"], 2);
             assert_eq!(recent["total_cached"], 5000);
