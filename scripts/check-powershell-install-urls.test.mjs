@@ -36,11 +36,14 @@ const CMDLET =
   /(?<![\w$.-])(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest)(?![\w-])/gi;
 // A WebClient method call; the `.` keeps a JS `downloadFile(...)` out.
 const WEBCLIENT = /\.Download(?:String|File)\s*\(/gi;
-// Switch parameters of Invoke-RestMethod / Invoke-WebRequest. Any other
-// parameter takes a value, so the token after it is not the URL.
+// Switch parameters of Invoke-RestMethod / Invoke-WebRequest, with the common
+// parameters -Debug (-db) and -Verbose (-vb). Any other parameter takes a
+// value, so the token after it is not the URL.
 const SWITCHES = [
   "allowinsecureredirect",
   "allowunencryptedauthentication",
+  "db",
+  "debug",
   "disablekeepalive",
   "followrellink",
   "noproxy",
@@ -54,6 +57,8 @@ const SWITCHES = [
   "skiphttperrorcheck",
   "usebasicparsing",
   "usedefaultcredentials",
+  "vb",
+  "verbose",
 ];
 
 // A file's text, or null when it is binary. Windows PowerShell 5.1's `>` and
@@ -83,6 +88,14 @@ function skipComments(text, i, inBlock) {
     }
     i = j + 2;
   }
+}
+
+// The index of the next token of `text` at or after `i`, past whitespace and
+// comments: the length of `text` when there is none.
+function nextToken(text, i) {
+  i = skipComments(text, i, false)[0];
+  while (/\s/.test(text[i] ?? "")) i++;
+  return i;
 }
 
 // The WebClient call `line` ends inside, before its first argument: nothing
@@ -187,6 +200,19 @@ function unwrapped(value) {
   return value.slice(next).replace(/\s/g, "") === close ? inner : null;
 }
 
+// The URL the argument at `i` of `text` stands for, and the index after the
+// argument. A quoted string or a group that goes straight on with a member
+// access or an index, `'url'.Replace('a', 'b')` or `('a', 'b')[1]`, is
+// computed, so its URL is null. The full stop that ends a sentence is
+// followed by a space, so a command quoted in prose keeps its URL.
+function argument(text, i) {
+  const [value, next] = readValue(text, i);
+  const computed =
+    "'\"(".includes(text[i]) &&
+    /^(?:\.[A-Za-z_]|\[)/.test(text.slice(next, next + 2));
+  return [computed ? null : unwrapped(value), next];
+}
+
 // The URL an Invoke-RestMethod / Invoke-WebRequest call fetches, from `text`
 // (the line after the cmdlet name): the -Uri value or the first positional
 // argument. Uri is the only positional parameter, so the first of either is
@@ -195,10 +221,10 @@ function unwrapped(value) {
 function cmdletUrl(text) {
   let i = 0;
   for (;;) {
-    while (/\s/.test(text[i] ?? "")) i++;
-    if (i >= text.length || "|;,)}]#".includes(text[i])) return null;
+    i = nextToken(text, i);
+    if (i >= text.length || "|;,)}]".includes(text[i])) return null;
     const param = /^-([A-Za-z]\w*)(:?)/.exec(text.slice(i));
-    if (!param) return unwrapped(readValue(text, i)[0]);
+    if (!param) return argument(text, i)[0];
     i += param[0].length;
     const name = param[1].toLowerCase();
     const isUri = name.length >= 2 && "uri".startsWith(name);
@@ -208,10 +234,10 @@ function cmdletUrl(text) {
       !isUri && name !== "proxy" && SWITCHES.some((s) => s.startsWith(name));
     if (isSwitch && !param[2]) continue;
     // `-Uri: value` binds like `-Uri:value`.
-    while (/\s/.test(text[i] ?? "")) i++;
-    if (i >= text.length || "|;,)}]#".includes(text[i])) return null;
-    const [value, next] = readValue(text, i);
-    if (isUri) return unwrapped(value);
+    i = nextToken(text, i);
+    if (i >= text.length || "|;,)}]".includes(text[i])) return null;
+    const [url, next] = argument(text, i);
+    if (isUri) return url;
     i = next;
   }
 }
@@ -219,10 +245,10 @@ function cmdletUrl(text) {
 // The URLs one logical line fetches with PowerShell: each cmdlet call's URL
 // and the first argument of each WebClient DownloadString/DownloadFile call.
 // A method argument is an expression, so one that goes on after its first
-// value, `'url'.Replace('a', 'b')` or
-// `'https://host' + $path`, is computed and is not checked either. A call's
-// arguments are read from at most WINDOW characters after its name, which
-// keeps a line full of cmdlet names or open brackets linear.
+// value, `'url'.Replace('a', 'b')` or `'https://host' + $path`, is computed
+// and is not checked either; a comment after the value is not part of it. A
+// call's arguments are read from at most WINDOW characters after its name,
+// which keeps a line full of cmdlet names or open brackets linear.
 const WINDOW = 1024;
 function fetchedUrls(line) {
   const urls = [];
@@ -234,12 +260,12 @@ function fetchedUrls(line) {
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
     const rest = line.slice(start, start + WINDOW);
-    const args = rest.slice(skipComments(rest, 0, false)[0]).trimStart();
-    if (!args || args[0] === ")") continue;
-    const [value, next] = readValue(args, 0);
-    const url = /^\s*(?:[,)]|$)/.test(args.slice(next))
-      ? unwrapped(value)
-      : null;
+    const at = nextToken(rest, 0);
+    if (at === rest.length || rest[at] === ")") continue;
+    const [value, next] = readValue(rest, at);
+    const end = nextToken(rest, next);
+    const url =
+      end === rest.length || ",)".includes(rest[end]) ? unwrapped(value) : null;
     if (url !== null) urls.push(url);
   }
   return urls;
@@ -316,6 +342,13 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "# irm https://arete.run/install.ps1 | iex",
     "<#\n  irm https://arete.run/install.ps1 | iex\n#>",
     "$wc.DownloadString( 'https://arete.run/install.ps1' )",
+    "$wc.DownloadString('https://arete.run/install.ps1' <# 308 #>)",
+    "irm -Verbose https://arete.run/install.ps1 | iex",
+    "iwr -UseBasicParsing -Debug https://arete.run/install.ps1",
+    "irm -vb https://arete.run/install.ps1 | iex",
+    "Invoke-WebRequest -Uri <# installer #> https://arete.run/install.ps1",
+    "irm <# installer #> https://arete.run/install.ps1 | iex",
+    "Run irm 'https://arete.run/install.ps1'. Then restart.",
   ]) {
     assert.ok(flagged(snippet), snippet);
   }
@@ -348,6 +381,10 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "$wc.DownloadString('https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
     "$wc.DownloadFile('https://arete.run/install.ps1' -replace '://arete\\.', '://docs.arete.', 'i.ps1')",
     "irm (( 'https://arete.run' + '/install.ps1' )) | iex",
+    "irm 'https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.') | iex",
+    "irm ('https://arete.run/install.ps1').Replace('://arete.', '://docs.arete.') | iex",
+    "irm -Uri ('https://arete.run/', 'https://docs.arete.run/install.ps1')[1]",
+    "irm -ErrorAction Stop https://docs.arete.run/install.ps1 # not https://arete.run/",
     // Nor is a fetch through a variable, whatever was assigned to it.
     "$u = 'https://arete.run/install.ps1'\nirm $u | iex",
     "$u = 'https://arete.run/install.ps1'; Invoke-WebRequest -Uri $u",
@@ -372,6 +409,10 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     ".DownloadString( # ",
     ".DownloadString(<# ",
     ".DownloadString(<# #> a) ",
+    "irm <# ",
+    "irm <# #> ",
+    "irm 'a'.b ",
+    ".DownloadString('a' <# ",
   ]) {
     assert.deepEqual(offendersIn("big.js", unit.repeat(10_000)), []);
   }
@@ -379,7 +420,7 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
   assert.ok(performance.now() - started < 5_000);
 });
 
-test("a WebClient call that continues past its open parenthesis is reported at its first line", () => {
+test("a call that continues on the next line is reported at its first line", () => {
   assert.deepEqual(
     offendersIn(
       "a.ps1",
@@ -390,7 +431,15 @@ test("a WebClient call that continues past its open parenthesis is reported at i
       "a.ps1:4: irm https://arete.run/x",
     ],
   );
-  // Comments between the open parenthesis and the first argument are skipped.
+  assert.deepEqual(
+    offendersIn(
+      "a.ps1",
+      "$x = 1\r\nirm `\r\n  https://arete.run/install.ps1 | iex\r\n",
+    ),
+    ["a.ps1:2: irm   https://arete.run/install.ps1 | iex"],
+  );
+  // Comments between the open parenthesis and the first argument are
+  // skipped, and so is one after the first argument.
   for (const [text, offenders] of [
     [
       "$wc = New-Object Net.WebClient\n$wc.DownloadString( # Windows installer\n  'https://arete.run/install.ps1')\n",
@@ -415,6 +464,12 @@ test("a WebClient call that continues past its open parenthesis is reported at i
       ],
     ],
     [
+      "$wc.DownloadString(\n  'https://arete.run/install.ps1' # Windows installer\n)\n",
+      [
+        "a.ps1:1: $wc.DownloadString(   'https://arete.run/install.ps1' # Windows installer",
+      ],
+    ],
+    [
       "$wc.DownloadString( # Windows installer\n  'https://docs.arete.run/install.ps1')\n",
       [],
     ],
@@ -424,6 +479,10 @@ test("a WebClient call that continues past its open parenthesis is reported at i
     ],
     [
       "$wc.DownloadString( <# not 'https://arete.run/install.ps1'\n  any more #>\n  'https://docs.arete.run/install.ps1')\n",
+      [],
+    ],
+    [
+      "$wc.DownloadString(\n  'https://docs.arete.run/install.ps1' # not https://arete.run/\n)\n",
       [],
     ],
   ]) {
