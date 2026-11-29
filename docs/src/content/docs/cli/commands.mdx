@@ -3014,7 +3014,7 @@ a4 stack stop my-stack --branch feature-x
 
 Arete collects anonymous usage data to improve the CLI. No personal information or project details are sent.
 
-Every event carries `run_target`: `hosted`, `local` or `custom`, from the configured API URL (`--api-url` or `ARETE_API_URL`, else the default). `command_executed` also carries `subcommand`, the names of the subcommands that ran below the top-level command (`rules.validate` for `a4 sandbox rules validate`). A tool that drives the CLI can name itself in `ARETE_TELEMETRY_CLIENT`; events then carry `client`, which is that name when it is one the CLI knows (`platform-sdk-install`, `sandbox-sdk-install`) and `unknown` for anything else, so the value itself is never sent. No URL, host or argument value is sent. `a4 telemetry status` shows the run target and the client tag.
+Every event carries `run_target`: `hosted`, `local` or `custom`, from the configured API URL (`--api-url` or `ARETE_API_URL`, else the default). `command_executed` also carries `subcommand`, the names of the subcommands that ran below the top-level command (`rules.validate` for `a4 sandbox rules validate`); a command with no subcommand below it, such as `a4 doctor`, carries none. A tool that drives the CLI can name itself in `ARETE_TELEMETRY_CLIENT`; events then carry `client`, which is that name when it is one the CLI knows (`platform-sdk-install`, `sandbox-sdk-install`) and `unknown` for anything else, so the value itself is never sent. With the variable unset or empty, no `client` is sent. No URL, host or argument value is sent. `a4 telemetry status` shows the run target and the client tag.
 
 ### a4 telemetry status
 
@@ -3061,7 +3061,7 @@ a4 telemetry disable
 | `CI`                                  | When set: never prompt, no PATH edits, no update notice, no telemetry banner                                                                                                                                                                                              |
 | `DO_NOT_TRACK=1`                      | Disable telemetry (standard)                                                                                                                                                                                                                                              |
 | `ARETE_TELEMETRY_DISABLED=1`          | Disable telemetry (Arete-specific)                                                                                                                                                                                                                                        |
-| `ARETE_TELEMETRY_CLIENT`              | Name of the tool that drives the CLI. Telemetry carries it as `client` when it is one the CLI knows (`platform-sdk-install`, `sandbox-sdk-install`), and as `unknown` otherwise                                                                                           |
+| `ARETE_TELEMETRY_CLIENT`              | Name of the tool that drives the CLI. Telemetry carries it as `client` when it is one the CLI knows (`platform-sdk-install`, `sandbox-sdk-install`), and as `unknown` otherwise. Unset or empty, no `client` is sent                                                      |
 
 ---
 

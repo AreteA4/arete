@@ -719,6 +719,12 @@ struct Capture<'a> {
 }
 
 fn capture(spec: Capture<'_>) {
+    capture_with(spec, || None);
+}
+
+/// `capture`, with the subcommand path worked out by `subcommand` only once
+/// the event is known to be sent: after the collection and opt-out checks.
+fn capture_with(spec: Capture<'_>, subcommand: impl FnOnce() -> Option<String>) {
     if !should_collect() {
         return;
     }
@@ -748,6 +754,11 @@ fn capture(spec: Capture<'_>) {
         ));
     }
     if spec.event != "first_run" {
+        let subcommand = subcommand();
+        let spec = Capture {
+            subcommand: subcommand.as_deref(),
+            ..spec
+        };
         spawn_send(build_event(&identity.anonymous_id, spec, client));
     }
 }
@@ -858,7 +869,8 @@ fn sanitize_mcp_scope(value: &str) -> Option<String> {
 // Event Recording
 // ============================================================================
 
-/// Record a command execution event.
+/// Record a command execution event. `subcommand` gives the subcommand path
+/// below `command`; it is called only if the event is sent.
 ///
 /// This is fire-and-forget: spawns a thread to send the event and returns immediately.
 /// Errors are silently ignored to ensure telemetry never affects CLI performance.
@@ -867,7 +879,7 @@ pub fn record_command(
     success: bool,
     error_code: Option<&str>,
     duration: Duration,
-    subcommand: Option<&str>,
+    subcommand: impl FnOnce() -> Option<String>,
     extra: Option<HashMap<String, String>>,
 ) {
     let template = extra
@@ -876,19 +888,22 @@ pub fn record_command(
         .map(String::as_str);
     // Keep the owned template alive for the capture borrow.
     let owned = template.map(str::to_string);
-    capture(Capture {
-        event: "command_executed",
-        command,
-        success,
-        error_code,
-        duration,
-        template: owned.as_deref(),
-        reason: None,
-        stack_scope: None,
-        deployment_status: None,
-        mcp_scope: None,
+    capture_with(
+        Capture {
+            event: "command_executed",
+            command,
+            success,
+            error_code,
+            duration,
+            template: owned.as_deref(),
+            reason: None,
+            stack_scope: None,
+            deployment_status: None,
+            mcp_scope: None,
+            subcommand: None,
+        },
         subcommand,
-    });
+    );
 }
 
 pub fn record_first_run() {
@@ -1559,5 +1574,19 @@ mod tests {
         let other = json(build_event("id", spec("first_run", None), None));
         assert!(other.get("subcommand").is_none());
         assert!(targets.contains(&other["run_target"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn the_subcommand_is_not_worked_out_when_nothing_is_sent() {
+        // Nothing is collected under test, as with an opt-out or in CI.
+        assert!(!should_collect());
+        record_command(
+            "sandbox",
+            true,
+            None,
+            Duration::ZERO,
+            || panic!("worked out for an event that is not sent"),
+            None,
+        );
     }
 }

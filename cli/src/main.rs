@@ -1202,18 +1202,14 @@ fn main() {
         .as_ref()
         .err()
         .and_then(telemetry::extract_error_code);
-    let elapsed = start.elapsed();
-    // The arguments are parsed a second time for the subcommand path, so only
-    // when the event will be sent.
-    let subcommand = telemetry::should_collect()
-        .then(typed_subcommand_path)
-        .flatten();
+    // The subcommand path costs a second parse of the arguments: it is
+    // worked out only if the event is sent.
     telemetry::record_command(
         cmd_name,
         result.is_ok(),
         error_code.as_deref(),
-        elapsed,
-        subcommand.as_deref(),
+        start.elapsed(),
+        typed_subcommand_path,
         None,
     );
     if let Err(error) = result.as_ref() {
