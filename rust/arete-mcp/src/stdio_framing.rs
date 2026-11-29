@@ -51,10 +51,13 @@
 //! only when it is its turn to be written, so one reply's frame exists at
 //! a time (beside at most one error reply of the transport's own), and
 //! what waits behind it are the results of at most
-//! [`MAX_REQUESTS_IN_FLIGHT`] requests. A reply whose JSON is longer than
+//! [`MAX_REQUESTS_IN_FLIGHT`] requests. A reply that would be longer than
 //! [`MAX_MESSAGE_BYTES`], the limit on an incoming message, is not encoded
 //! past that: an `Internal error` (code -32603) with its id is written in
-//! its place, and any other message that long is not sent. With stdout
+//! its place, and any other message that long is not sent. The newline
+//! that ends a line counts toward the limit, as it does where the line is
+//! read, so the JSON of a line may be one byte shorter than a framed
+//! body. With stdout
 //! stalled, requests stop being passed on, stdin stops being read once
 //! [`MAX_HELD_BYTES`] of requests are held back and
 //! [`MAX_READ_AHEAD_BYTES`] more of it are buffered, and the client's
@@ -1247,9 +1250,9 @@ thread_local! {
     static ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `message` as a frame. One whose JSON is longer than
-/// [`MAX_MESSAGE_BYTES`] is not sent: for a reply, the frame of an
-/// `Internal error` with its id stands in, so its request is still
+/// `message` as a frame. One longer than [`MAX_MESSAGE_BYTES`] as its
+/// reader counts it (see `encode`) is not sent: for a reply, the frame of
+/// an `Internal error` with its id stands in, so its request is still
 /// answered; any other message is an error.
 fn encode_reply(message: ServerJsonRpcMessage, framing: Framing) -> io::Result<Vec<u8>> {
     #[cfg(test)]
@@ -1275,12 +1278,23 @@ fn encode_reply(message: ServerJsonRpcMessage, framing: Framing) -> io::Result<V
     }
 }
 
-/// `message` as a frame: an error of the `Io` category for one whose JSON
-/// is longer than [`MAX_MESSAGE_BYTES`], which is not encoded past that.
+/// `message` as a frame: an error of the `Io` category for one longer than
+/// [`MAX_MESSAGE_BYTES`], which is not encoded past that. The limit is on
+/// what the reader of the frame counts: a framed body, or a line with its
+/// newline, so the JSON of a line may be one byte shorter. `rmcp`'s reader
+/// drops a line that is over the limit only by its newline, as `decode`
+/// does here.
 fn encode(message: &ServerJsonRpcMessage, framing: Framing) -> serde_json::Result<Vec<u8>> {
-    let mut body = Limited(Vec::new());
+    let limit = match framing {
+        Framing::Ndjson => MAX_MESSAGE_BYTES - 1,
+        Framing::ContentLength => MAX_MESSAGE_BYTES,
+    };
+    let mut body = Limited {
+        bytes: Vec::new(),
+        limit,
+    };
     serde_json::to_writer(&mut body, message)?;
-    let mut body = body.0;
+    let mut body = body.bytes;
     Ok(match framing {
         Framing::Ndjson => {
             body.push(b'\n');
@@ -1294,18 +1308,21 @@ fn encode(message: &ServerJsonRpcMessage, framing: Framing) -> serde_json::Resul
     })
 }
 
-/// A buffer that takes [`MAX_MESSAGE_BYTES`] and no more.
-struct Limited(Vec<u8>);
+/// A buffer that takes `limit` bytes and no more.
+struct Limited {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 
 impl io::Write for Limited {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len() + bytes.len() > MAX_MESSAGE_BYTES {
+        if self.bytes.len() + bytes.len() > self.limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a message longer than the limit",
             ));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -2523,9 +2540,81 @@ mod tests {
         }
     }
 
+    /// A reply to the request `id` whose JSON is `len` bytes.
+    fn reply_of(id: i64, len: usize) -> ServerJsonRpcMessage {
+        let reply = |pad: usize| {
+            let text = rmcp::model::ContentBlock::text("x".repeat(pad));
+            let result = rmcp::model::CallToolResult::success(vec![text]);
+            ServerJsonRpcMessage::response(
+                ServerResult::CallToolResult(result),
+                RequestId::Number(id),
+            )
+        };
+        let envelope = serde_json::to_vec(&reply(0)).unwrap().len();
+        reply(len - envelope)
+    }
+
+    #[test]
+    fn the_largest_reply_sent_is_one_its_reader_takes_and_one_byte_more_is_answered_with_the_error()
+    {
+        // A line counts with its newline, so its JSON is a byte shorter
+        // than a framed body.
+        for (framing, largest) in [
+            (Framing::Ndjson, MAX_MESSAGE_BYTES - 1),
+            (Framing::ContentLength, MAX_MESSAGE_BYTES),
+        ] {
+            // Sent whole, and read by a reader with the same limit.
+            let frame = encode_reply(reply_of(1, largest), framing).unwrap();
+            let Decoded::Message {
+                body,
+                end,
+                framing: read_as,
+            } = decode(&frame, Cursor::START)
+            else {
+                panic!("{framing:?}: the largest reply sent is over the limit where it is read");
+            };
+            assert_eq!((read_as, body.len(), end), (framing, largest, frame.len()));
+            if framing == Framing::Ndjson {
+                assert_eq!(frame.len(), MAX_MESSAGE_BYTES);
+            }
+
+            // One byte more, and the error stands in.
+            let frame = encode_reply(reply_of(1, largest + 1), framing).unwrap();
+            let replies = messages_in(&frame);
+            assert_eq!(replies.len(), 1, "{framing:?}");
+            assert_eq!(replies[0].0, framing);
+            assert_eq!(replies[0].1["id"], json!(1), "{framing:?}");
+            assert_eq!(replies[0].1["error"]["code"], json!(-32603), "{framing:?}");
+            assert_eq!(
+                replies[0].1["error"]["data"],
+                json!(REPLY_TOO_LONG),
+                "{framing:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rmcps_reader_counts_the_newline_of_a_line_toward_the_limit_too() {
+        // What the limit on the JSON of a line goes by: a client reading
+        // with `rmcp` drops a line that is over the limit by its newline
+        // alone, and takes one at the limit with it.
+        let input = [
+            sized_line(1, MAX_MESSAGE_BYTES + 1),
+            sized_line(2, MAX_MESSAGE_BYTES),
+        ]
+        .concat();
+        let mut reader = rmcp::transport::async_rw::AsyncRwTransport::<RoleServer, _, _>::new(
+            input.as_slice(),
+            Vec::new(),
+        );
+        assert_eq!(request_id(&reader.receive().await.unwrap()), 2);
+        assert!(reader.receive().await.is_none());
+    }
+
     #[test]
     fn a_message_longer_than_the_limit_is_not_encoded_past_it() {
-        // At the limit to the byte, and one byte over.
+        // A line at the limit to the byte, newline included, and one byte
+        // over.
         let notification = |pad: usize| {
             ServerJsonRpcMessage::notification(
                 rmcp::model::ServerNotification::ResourceUpdatedNotification(
@@ -2535,9 +2624,9 @@ mod tests {
                 ),
             )
         };
-        let envelope = encode(&notification(0), Framing::Ndjson).unwrap().len() - 1;
+        let envelope = encode(&notification(0), Framing::Ndjson).unwrap().len();
         let fits = encode(&notification(MAX_MESSAGE_BYTES - envelope), Framing::Ndjson).unwrap();
-        assert_eq!(fits.len(), MAX_MESSAGE_BYTES + 1);
+        assert_eq!(fits.len(), MAX_MESSAGE_BYTES);
         let error = encode(
             &notification(MAX_MESSAGE_BYTES - envelope + 1),
             Framing::Ndjson,
@@ -2552,11 +2641,14 @@ mod tests {
         assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::InvalidData);
         // The buffer a message is encoded into takes the limit and refuses
         // the write that would pass it, so nothing over it is ever held.
-        let mut limited = Limited(Vec::new());
+        let mut limited = Limited {
+            bytes: Vec::new(),
+            limit: MAX_MESSAGE_BYTES,
+        };
         io::Write::write_all(&mut limited, &vec![b'x'; MAX_MESSAGE_BYTES]).unwrap();
         let over = io::Write::write(&mut limited, b"x").unwrap_err();
         assert_eq!(over.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(limited.0.len(), MAX_MESSAGE_BYTES);
+        assert_eq!(limited.bytes.len(), MAX_MESSAGE_BYTES);
     }
 
     /// A transport over `input`, whose end it sees, writing to a stdout
