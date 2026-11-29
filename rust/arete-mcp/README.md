@@ -226,12 +226,13 @@ No tool call waits on the network forever. Two bounds apply:
   with `sandbox_action` rather than run it under a new key. Once
   `protocol_submit` or `protocol_execute` has submitted, the settle wait
   (`timeoutSeconds`) gives each status read only the time left; a read
-  that fails, times out or is refused (its status and a short body) ends
-  the wait with `executionId`, `settled: false`, the failure in
+  that fails, times out, is refused (its status and a short body) or whose
+  body breaks off or stalls after the headers (its status) ends the wait
+  with `executionId`, `settled: false`, the last state read, the failure in
   `pollError` and a `next` that says to read it with `protocol_intent` and
-  not resubmit, while a 5xx, 408 or 429, or a 2xx that names no state (a
-  proxy's page), is read again until the wait ends, keeping the last state
-  and noting it in `pollError`. A submit request that fails in transit
+  not resubmit, while a 5xx, 408 or 429, or a complete 2xx that names no
+  state (a proxy's page), is read again until the wait ends, keeping the
+  last state and noting it in `pollError`. A submit request that fails in transit
   answers with that request's error, and the submit may still have been
   taken. `dev_step` reports a failed status read after
   its submit with the execution id and "do not resubmit"; a submit request

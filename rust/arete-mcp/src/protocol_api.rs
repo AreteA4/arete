@@ -381,13 +381,34 @@ impl ProtocolApi {
         Ok(body)
     }
 
+    /// One status read for [`Self::wait_intent`]. Unlike [`Self::api_json`],
+    /// an answer whose body cannot be read to its end (cut off, or past the
+    /// client timeout) is an error that names its status, not an empty body.
+    async fn poll_json(&self, path: &str, token: &str) -> Result<(reqwest::StatusCode, Value)> {
+        let url = format!("{}{path}", self.api_base);
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("The protocol API is unreachable at {url}"))?;
+        let status = response.status();
+        let text = response.text().await.with_context(|| {
+            format!("The protocol API's answer ({status}) from {url} could not be read to its end")
+        })?;
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, value))
+    }
+
     /// Poll the intent from `state` until it settles or `timeout` passes;
     /// each read gets only the time left. The transactions are already
-    /// submitted, so a read that fails, times out or is refused ends the
-    /// wait with the last state read and the failure in `poll_error`
-    /// instead of an error that would lose the execution id. A 5xx, 408 or
-    /// 429, or a 2xx that names no state (a proxy's page), is read again
-    /// until the wait ends, keeping the last state.
+    /// submitted, so a read that fails, times out, is refused or whose body
+    /// cannot be read to its end ends the wait with the last state read and
+    /// the failure in `poll_error` instead of an error that would lose the
+    /// execution id. A 5xx, 408 or 429, or a complete 2xx that names no
+    /// state (a proxy's page), is read again until the wait ends, keeping
+    /// the last state.
     pub async fn wait_intent(
         &self,
         token: &str,
@@ -420,11 +441,7 @@ impl ProtocolApi {
             if left.is_zero() {
                 continue;
             }
-            let read = crate::deadline::within(
-                left,
-                &url,
-                self.api_json(reqwest::Method::GET, &path, token, None),
-            );
+            let read = crate::deadline::within(left, &url, self.poll_json(&path, token));
             match read.await {
                 Ok((status, body)) if status.is_success() && body["state"].is_string() => {
                     state = body;

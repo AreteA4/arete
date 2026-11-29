@@ -49,6 +49,9 @@ struct MockState {
     handover: bool,
     /// A request (method, path) the mock reads and never answers.
     stall: Option<(&'static str, &'static str)>,
+    /// A request (method, path) the mock answers with 200 headers and a
+    /// body that breaks off before its announced length.
+    truncate: Option<(&'static str, &'static str)>,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -417,6 +420,14 @@ fn mock_api() -> (String, Shared) {
                 if guard.stall == Some((method.as_str(), path.as_str())) {
                     guard.seen.push(Seen { method, path, body });
                     held.push(stream);
+                    continue;
+                }
+                if guard.truncate == Some((method.as_str(), path.as_str())) {
+                    guard.seen.push(Seen { method, path, body });
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{\"executionId\": \"e-1\", \"sta",
+                    );
                     continue;
                 }
             }
@@ -1049,6 +1060,51 @@ async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
         "{poll_error}"
     );
     assert!(!result.to_string().contains("a4_sk_test"), "{result}");
+    assert!(!result.to_string().contains("session-token"), "{result}");
+}
+
+/// A status read that answers 200 and then breaks off is not a missing
+/// state to read again: it ends the wait with the execution id, the last
+/// state and the read failure, with its status, in `pollError`.
+#[tokio::test]
+async fn submit_reports_a_status_body_that_breaks_off() {
+    let (origin, state) = mock_api();
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = b64(&legacy_transaction(&[[9; 32]], &[true], &[], &[PROGRAM]));
+    state.lock().unwrap().truncate = Some(("GET", "/api/execution-intents/e-1"));
+    let started = std::time::Instant::now();
+    let result = crate::deadline::watchdog(
+        Duration::from_secs(10),
+        agent.submit(
+            &hosted(Some("d-1")),
+            "e-1",
+            &[signed],
+            None,
+            Some(Duration::from_secs(4)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "read again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["executionId"], "e-1", "{result}");
+    assert_eq!(result["settled"], false, "{result}");
+    assert_eq!(result["state"], "submitting", "{result}");
+    assert_eq!(
+        result["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    let poll_error = result["pollError"].as_str().unwrap();
+    assert!(
+        poll_error.starts_with(&format!(
+            "The protocol API's answer (200 OK) from {origin}/api/execution-intents/e-1 \
+             could not be read to its end"
+        )),
+        "{poll_error}"
+    );
     assert!(!result.to_string().contains("session-token"), "{result}");
 }
 
