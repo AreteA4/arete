@@ -1,5 +1,6 @@
 //! A cap on the request handlers running at once, cancelled requests'
-//! included, and on the replies not yet written or discarded.
+//! included, on the replies not yet written or discarded, and on the bytes
+//! of the results those replies carry.
 //!
 //! rmcp runs each request's handler in a task of its own. A
 //! `notifications/cancelled` only cancels the request's token, which the
@@ -34,6 +35,35 @@
 //! result before handing it over, so what waits is a small error, never
 //! the result of the call.
 //!
+//! The places bound how many results wait, not how long they are, and a
+//! result waits as its handler returned it: the transport encodes a reply
+//! only when it is its turn to be written. The results handlers have
+//! returned are therefore held to [`MAX_RESULT_BYTES`] between them, each
+//! from when its handler returns it until its reply is written or dropped.
+//! [`HandlerBudget`] measures a result as its handler returns it, as the
+//! JSON it is sent as, counted without being encoded. One longer than a
+//! message may be could never be sent: it is dropped there, and its
+//! request answered with the `Internal error` (code -32603) the transport
+//! would have written in its place. For any other, the handler takes the
+//! result's bytes from the budget before it hands the result over, and
+//! waits while there is no room: its request so keeps its place among the
+//! requests the transport has in flight, and no other is passed on in its
+//! stead. What waits for room is so at most one result for each of those
+//! requests, none longer than a message; a handler whose request is
+//! cancelled meanwhile drops its result and waits no longer. The bytes
+//! ride on the request's [`Admission`], so they are given back with the
+//! place, once the reply is written or dropped, and not when a
+//! cancellation frees the request's place in flight: a request cancelled
+//! after its handler returned its result gives that place to the next
+//! request while the result is still on its way to be dropped, and the
+//! bytes are what still counts it. (A request that reached its handler
+//! without a place has no reply the transport follows: its bytes are
+//! given back as its handler ends.) Only the results of handlers are
+//! counted: what the server sends of its own accord (notifications, and
+//! requests to the client) and the replies no handler returned (the
+//! transport's own errors, rmcp's answer to a `ping` before the session
+//! starts) are outside this budget.
+//!
 //! A handler that panics is answered with an `Internal error` (code
 //! -32603), so its request is answered and its place given back as for any
 //! other reply; rmcp would otherwise drop the request without a reply and
@@ -51,14 +81,18 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
+use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures_util::FutureExt;
 use rmcp::model::{ErrorCode, ErrorData, ProtocolVersion};
 use rmcp::service::{MaybeSendFuture, NotificationContext, RequestContext, ServiceRole};
 use rmcp::{RoleServer, Service};
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::stdio_framing::{MAX_MESSAGE_BYTES, REPLY_TOO_LONG};
 
 /// Cap on requests whose handler is running or whose reply is not yet
 /// written, cancelled requests' included until their handler finishes and
@@ -66,6 +100,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// in flight, which counts only requests not cancelled: what fills this
 /// one is cancelled requests whose handler runs on.
 pub const MAX_RUNNING_HANDLERS: usize = 1024;
+
+/// Cap on the results handlers have returned whose reply is not yet written
+/// or dropped, in the bytes of their JSON between them: twice the limit on
+/// a message. A result may be as long as a message, so with less than that
+/// limit the largest one that can be sent would wait for room for good.
+/// The same again keeps one such result, while it waits to be written,
+/// from holding back the others: it is what the results of all the
+/// requests the transport has in flight come to at the 512 KiB the tools
+/// that cap their results hold them to. It counts JSON, which the text of
+/// a result takes about as much memory as.
+pub(crate) const MAX_RESULT_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
 
 /// The code of the error answering a request over the cap: the one the
 /// stdio transport answers a request over its own budget with.
@@ -78,29 +123,58 @@ pub const OVER_BUDGET: &str = "too many requests are still being handled, cancel
 /// reported to the client. What the panic said is logged, not sent.
 const HANDLER_PANICKED: &str = "the request's handler panicked";
 
-/// The places under [`MAX_RUNNING_HANDLERS`], shared by the transport and
-/// [`HandlerBudget`].
+/// The places under [`MAX_RUNNING_HANDLERS`] and the bytes under
+/// [`MAX_RESULT_BYTES`], shared by the transport and [`HandlerBudget`].
 #[derive(Clone)]
-pub struct Budget(Arc<Semaphore>);
+pub struct Budget {
+    places: Arc<Semaphore>,
+    result_bytes: Arc<Semaphore>,
+}
 
 impl Budget {
     pub fn new() -> Self {
-        Self(Arc::new(Semaphore::new(MAX_RUNNING_HANDLERS)))
+        Self {
+            places: Arc::new(Semaphore::new(MAX_RUNNING_HANDLERS)),
+            result_bytes: Arc::new(Semaphore::new(MAX_RESULT_BYTES)),
+        }
     }
 
     /// A place, if one is free.
     pub fn admit(&self) -> Option<Admission> {
-        let permit = Arc::clone(&self.0).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.places).try_acquire_owned().ok()?;
         Some(Admission(Arc::new(Place {
             _permit: permit,
             cancel: Mutex::new(Cancel::Open(None)),
+            result_bytes: OnceLock::new(),
         })))
+    }
+
+    /// Take `bytes` under [`MAX_RESULT_BYTES`] for the result of the request
+    /// that holds `admission`, once there is room for them: they are kept
+    /// with its place, and given back with it. `bytes` is at most
+    /// [`MAX_MESSAGE_BYTES`], so there is room once enough results are
+    /// written. Cancel safe: a call dropped while it waits has taken
+    /// nothing.
+    pub(crate) async fn reserve(&self, admission: &Admission, bytes: u32) {
+        let room = Arc::clone(&self.result_bytes).acquire_many_owned(bytes);
+        // The bytes are never closed.
+        if let Ok(room) = room.await {
+            let _ = admission.0.result_bytes.set(room);
+        }
     }
 
     /// How many places are free.
     #[cfg(test)]
     pub(crate) fn free(&self) -> usize {
-        self.0.available_permits()
+        self.places.available_permits()
+    }
+
+    /// How many bytes under [`MAX_RESULT_BYTES`] are free. None while a
+    /// result waits for room: what is free is then kept for the first in
+    /// line.
+    #[cfg(test)]
+    pub(crate) fn free_result_bytes(&self) -> usize {
+        self.result_bytes.available_permits()
     }
 }
 
@@ -111,14 +185,18 @@ impl Default for Budget {
 }
 
 /// A request's place under the [`Budget`], given back once every clone of
-/// it is dropped, and the way the transport cancels the request's handler
-/// when it keeps the cancellation from rmcp; see the module docs.
+/// it is dropped, with the bytes taken for its result; and the way the
+/// transport cancels the request's handler when it keeps the cancellation
+/// from rmcp; see the module docs.
 #[derive(Clone)]
 pub struct Admission(Arc<Place>);
 
 struct Place {
     _permit: OwnedSemaphorePermit,
     cancel: Mutex<Cancel>,
+    /// The bytes taken for the request's result, once its handler has
+    /// returned one; see [`Budget::reserve`].
+    result_bytes: OnceLock<OwnedSemaphorePermit>,
 }
 
 /// Whether the request is cancelled, and what to run when it is.
@@ -156,8 +234,9 @@ impl Admission {
 }
 
 /// `S`, with each request's handler holding its [`Admission`] until it
-/// finishes, and a panic in a handler answered with an error; see the
-/// module docs.
+/// finishes, a panic in a handler answered with an error, and the result
+/// of each handed over only under [`MAX_RESULT_BYTES`]; see the module
+/// docs.
 pub struct HandlerBudget<S> {
     inner: S,
     budget: Budget,
@@ -191,7 +270,7 @@ impl<S: Service<RoleServer>> Service<RoleServer> for HandlerBudget<S> {
             admission.on_cancel(move || token.cancel());
         }
         async move {
-            let Some(_admission) = admission else {
+            let Some(admission) = admission else {
                 tracing::warn!(
                     running = MAX_RUNNING_HANDLERS,
                     "answering a request over the cap on running handlers with an error"
@@ -227,7 +306,29 @@ impl<S: Service<RoleServer>> Service<RoleServer> for HandlerBudget<S> {
                 drop(result);
                 return Err(ErrorData::internal_error("Request cancelled", None));
             }
-            result
+            // A result that could never be sent is not kept until the
+            // transport finds that out: the error it would write in its
+            // place stands in here.
+            let Some(bytes) = result_bytes(&result) else {
+                tracing::error!(
+                    max_bytes = MAX_MESSAGE_BYTES,
+                    "answering a request whose result is longer than a message may be with an error"
+                );
+                return Err(ErrorData::internal_error(
+                    "Internal error",
+                    Some(REPLY_TOO_LONG.into()),
+                ));
+            };
+            // The result is handed over only once there is room for it, and
+            // the room is kept with the place. A request cancelled while
+            // its handler waits here has its result dropped, as above.
+            tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    Err(ErrorData::internal_error("Request cancelled", None))
+                }
+                () = self.budget.reserve(&admission, bytes) => result,
+            }
         }
     }
 
@@ -257,28 +358,66 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("a panic without a message")
 }
 
+/// How long `result` is as JSON, the form it is sent in, or `None` if that
+/// is longer than [`MAX_MESSAGE_BYTES`]: counted as it is serialized, with
+/// nothing kept, and no further than the limit.
+fn result_bytes(result: &Result<impl Serialize, ErrorData>) -> Option<u32> {
+    let mut counted = Counted(0);
+    match result {
+        Ok(result) => serde_json::to_writer(&mut counted, result),
+        Err(error) => serde_json::to_writer(&mut counted, error),
+    }
+    .ok()?;
+    u32::try_from(counted.0).ok()
+}
+
+/// Counts the bytes written to it, and takes no more than
+/// [`MAX_MESSAGE_BYTES`].
+struct Counted(usize);
+
+impl io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > MAX_MESSAGE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use rmcp::model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities,
-        ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, RequestId,
+        ServerCapabilities, ServerConfig,
     };
-    use rmcp::ServerHandler;
+    use rmcp::{ServerHandler, ServiceExt};
     use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::{mpsc, watch};
 
     use super::*;
-    use crate::stdio_framing::{MAX_MESSAGE_BYTES, MAX_REQUESTS_IN_FLIGHT, REPLY_TOO_LONG};
+    use crate::stdio_framing::{
+        StdioTransport, MAX_MESSAGE_BYTES, MAX_REQUESTS_IN_FLIGHT, REPLY_TOO_LONG,
+    };
+
+    /// The text `slow_large` answers with: far more than a capped tool
+    /// returns, and well within the limit on a message.
+    const LARGE: usize = 2 << 20;
 
     /// A server whose `slow` tool runs until `release` turns true, counted
     /// in `running` while it does, and whose other tools answer at once,
-    /// but for those of [`Tools`]. `slow_big`, `slow_near` and `slow_over`
-    /// run as `slow` does, then answer with 64 KiB of text, with text just
-    /// within the limit on a message, and with text over it.
+    /// but for those of [`Tools`]. `slow_big`, `slow_large`, `slow_near` and
+    /// `slow_over` run as `slow` does, then answer with 64 KiB of text,
+    /// with [`LARGE`] of it, with text just within the limit on a message,
+    /// and with text over it.
     struct Slow {
         running: Arc<AtomicUsize>,
         release: watch::Receiver<bool>,
@@ -358,6 +497,7 @@ mod tests {
             let (gate, text) = match &*request.name {
                 "slow" => (slow, 0),
                 "slow_big" => (slow, 64 * 1024),
+                "slow_large" => (slow, LARGE),
                 "slow_near" => (slow, MAX_MESSAGE_BYTES - 1024),
                 "slow_over" => (slow, MAX_MESSAGE_BYTES),
                 "hold" => {
@@ -1008,5 +1148,232 @@ mod tests {
             .unwrap();
         until_free(&budget).await;
         drop(lines);
+    }
+
+    /// What each handler handed over as it finished, by request: how long
+    /// its result is as JSON, or the error in its place.
+    type Finished = Arc<Mutex<Vec<(RequestId, Result<usize, ErrorData>)>>>;
+
+    /// `S`, noting in `finished` each request whose handler has finished.
+    struct Watched<S> {
+        inner: S,
+        finished: Finished,
+    }
+
+    impl<S: Service<RoleServer>> Service<RoleServer> for Watched<S> {
+        fn handle_request(
+            &self,
+            request: <RoleServer as ServiceRole>::PeerReq,
+            context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<<RoleServer as ServiceRole>::Resp, ErrorData>>
+               + MaybeSendFuture
+               + '_ {
+            let id = context.id.clone();
+            async move {
+                let result = self.inner.handle_request(request, context).await;
+                let handed_over = match &result {
+                    Ok(result) => Ok(serde_json::to_vec(result).unwrap().len()),
+                    Err(error) => Err(error.clone()),
+                };
+                self.finished.lock().unwrap().push((id, handed_over));
+                result
+            }
+        }
+
+        fn handle_notification(
+            &self,
+            notification: <RoleServer as ServiceRole>::PeerNot,
+            context: NotificationContext<RoleServer>,
+        ) -> impl Future<Output = Result<(), ErrorData>> + MaybeSendFuture + '_ {
+            self.inner.handle_notification(notification, context)
+        }
+
+        fn get_info(&self) -> <RoleServer as ServiceRole>::Info {
+            self.inner.get_info()
+        }
+    }
+
+    /// A session of `server` under `budget` as [`crate::serve_under`] runs
+    /// it, past its handshake, whose output the client reads only as the
+    /// test does: its input, the lines of its output, and what each handler
+    /// since the handshake handed over.
+    struct WatchedSession {
+        served: tokio::task::JoinHandle<()>,
+        input: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        finished: Finished,
+    }
+
+    /// A [`WatchedSession`] over pipes with room for `room` bytes.
+    async fn watched(server: Slow, budget: &Budget, room: usize) -> WatchedSession {
+        let finished = Finished::default();
+        let (client, server_end) = tokio::io::duplex(room);
+        let (read, write) = tokio::io::split(server_end);
+        let transport = StdioTransport::new(read, write).with_budget(budget.clone());
+        let service = Watched {
+            inner: HandlerBudget::new(server, budget.clone()),
+            finished: Arc::clone(&finished),
+        };
+        let served = tokio::spawn(async move {
+            let running = service.serve(transport).await.unwrap();
+            running.waiting().await.unwrap();
+        });
+        let (client_read, mut input) = tokio::io::split(client);
+        let mut lines = BufReader::new(client_read).lines();
+        input.write_all(initialize().as_bytes()).await.unwrap();
+        let initialized: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(initialized["id"], json!(0), "{initialized}");
+        finished.lock().unwrap().clear();
+        WatchedSession {
+            served,
+            input,
+            lines,
+            finished,
+        }
+    }
+
+    /// Wait until `ready` holds, or fail after 30 s for want of `what`.
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "still waiting for {what} after 30 s");
+    }
+
+    #[tokio::test]
+    async fn results_returned_into_a_stalled_stdout_are_held_to_the_result_budget() {
+        let budget = Budget::new();
+        let running = Arc::new(AtomicUsize::new(0));
+        let (release, released) = watch::channel(false);
+        let server = Slow::new(&running, released);
+        let started = Arc::clone(&server.tools.started);
+        // A pipe far smaller than any of the results, so the first reply
+        // to be written stalls on a client that does not read.
+        let mut session = watched(server, &budget, 64 * 1024).await;
+
+        // One call more than there are places in flight, each to a tool
+        // that waits and then answers with a result no cap holds: more
+        // between them than the budget has room for.
+        let calls = MAX_REQUESTS_IN_FLIGHT + 1;
+        let input: String = (1..=calls).map(|id| call(id, "slow_large")).collect();
+        session.input.write_all(input.as_bytes()).await.unwrap();
+        until_running(&running, |running| running >= MAX_REQUESTS_IN_FLIGHT).await;
+
+        // The tools all return at once, into a stdout that takes none of
+        // it. Only as many handlers finish as have room for their result.
+        release.send(true).unwrap();
+        let finished = || session.finished.lock().unwrap().clone();
+        until("a handler to finish", || !finished().is_empty()).await;
+        let size = *finished()[0].1.as_ref().expect("a result");
+        let fit = MAX_RESULT_BYTES / size;
+        assert!(size > LARGE && fit < MAX_REQUESTS_IN_FLIGHT, "{size}");
+        until("the results there is room for", || finished().len() >= fit).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let handed_over = finished();
+        assert_eq!(handed_over.len(), fit, "{handed_over:?}");
+        for (id, result) in &handed_over {
+            let places = 1..=MAX_REQUESTS_IN_FLIGHT as i64;
+            assert!(
+                matches!(id, RequestId::Number(id) if places.contains(id)),
+                "{id}"
+            );
+            assert!(matches!(result, Ok(bytes) if *bytes == size), "{result:?}");
+        }
+        // What they left of the budget is less than one more takes.
+        let free = budget.free_result_bytes();
+        assert!(free <= MAX_RESULT_BYTES - fit * size, "{free}");
+        assert!(free < size, "{free}");
+        // The others wait with their results, each under its place in
+        // flight: no request is passed on in their stead.
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_REQUESTS_IN_FLIGHT);
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - MAX_REQUESTS_IN_FLIGHT);
+
+        // One that waits is cancelled. Its handler waits no longer and
+        // drops its result, and the place the cancellation frees goes to
+        // the call that was held back, which then waits for room in turn.
+        let waiting = (1..=MAX_REQUESTS_IN_FLIGHT)
+            .find(|id| {
+                let id = RequestId::Number(*id as i64);
+                handed_over.iter().all(|(done, _)| *done != id)
+            })
+            .unwrap();
+        session
+            .input
+            .write_all(cancel(waiting).as_bytes())
+            .await
+            .unwrap();
+        until("the cancelled handler to finish", || finished().len() > fit).await;
+        let (id, dropped) = finished().remove(fit);
+        assert_eq!(id, RequestId::Number(waiting as i64));
+        let error = dropped.expect_err("a cancelled call handed its result over");
+        assert_eq!(error.message, "Request cancelled");
+        until("the call held back to start", || {
+            started.load(Ordering::SeqCst) == calls
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(finished().len(), fit + 1);
+        assert!(budget.free_result_bytes() < size);
+
+        // Read, every other call is answered whole: each reply written
+        // gives its bytes back, and the next handler finishes.
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < calls - 1 {
+            let line = session.lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            let id = reply["id"].as_u64().unwrap();
+            assert_ne!(id, waiting as u64, "the cancelled call was answered");
+            let text = reply["result"]["content"][0]["text"].as_str().map(str::len);
+            assert_eq!(text, Some(LARGE), "reply {id}");
+            assert!(answered.insert(id), "reply {id} twice");
+        }
+        assert_eq!(finished().len(), calls);
+        until_free(&budget).await;
+        assert_eq!(budget.free_result_bytes(), MAX_RESULT_BYTES);
+        session.input.shutdown().await.unwrap();
+        session.served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_result_longer_than_a_message_is_answered_with_the_error_as_it_is_returned_and_takes_no_room(
+    ) {
+        let budget = Budget::new();
+        let running = Arc::new(AtomicUsize::new(0));
+        // Released from the start: the tool answers at once.
+        let (_release, released) = watch::channel(true);
+        // A pipe smaller than the error, so that its reply waits on a
+        // client that does not read yet.
+        let mut session = watched(Slow::new(&running, released), &budget, 64).await;
+        session
+            .input
+            .write_all(call(1, "slow_over").as_bytes())
+            .await
+            .unwrap();
+        let finished = || session.finished.lock().unwrap().clone();
+        until("the handler to finish", || !finished().is_empty()).await;
+
+        // What the handler handed over is the error already, not the
+        // result for the transport to refuse, and it took no bytes.
+        let (id, handed_over) = finished().remove(0);
+        assert_eq!(id, RequestId::Number(1));
+        let error = handed_over.expect_err("the result was handed over whole");
+        assert_eq!(error.code.0, -32603, "{error:?}");
+        assert_eq!(error.data, Some(json!(REPLY_TOO_LONG)), "{error:?}");
+        assert_eq!(budget.free_result_bytes(), MAX_RESULT_BYTES);
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
+
+        let reply: Value =
+            serde_json::from_str(&session.lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], json!(1), "{reply}");
+        assert_eq!(reply["error"]["code"], json!(-32603), "{reply}");
+        assert_eq!(reply["error"]["data"], json!(REPLY_TOO_LONG), "{reply}");
+        until_free(&budget).await;
+        session.input.shutdown().await.unwrap();
+        session.served.await.unwrap();
     }
 }

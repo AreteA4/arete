@@ -51,7 +51,9 @@
 //! only when it is its turn to be written, so one reply's frame exists at
 //! a time (beside at most one error reply of the transport's own), and
 //! what waits behind it are the results of at most
-//! [`MAX_REQUESTS_IN_FLIGHT`] requests. A reply that would be longer than
+//! [`MAX_REQUESTS_IN_FLIGHT`] requests, held under a [`Budget`] to
+//! [`MAX_RESULT_BYTES`] between those their handlers have returned (see
+//! below). A reply that would be longer than
 //! [`MAX_MESSAGE_BYTES`], the limit on an incoming message, is not encoded
 //! past that: an `Internal error` (code -32603) with its id is written in
 //! its place, and any other message that long is not sent. The newline
@@ -82,7 +84,13 @@
 //! place too, and its id counts as awaiting a reply until then, toward
 //! [`MAX_OUTSTANDING_ID_BYTES`] as well: a request repeating it is answered
 //! with a `Duplicate request id` error, as the reply to come could not be
-//! told from the repeat's.
+//! told from the repeat's. The place carries the bytes the handler took
+//! for the result it returned, under the budget's [`MAX_RESULT_BYTES`] for
+//! all such results, so they are kept for as long as the place is: until
+//! the reply is written or, for a cancelled request, has come back and is
+//! dropped. A cancellation so gives back the request's place among the
+//! [`MAX_REQUESTS_IN_FLIGHT`] at once, but never the bytes of a result its
+//! handler had already returned.
 //!
 //! Closing the transport gives up the replies still being written, or
 //! waiting to be: rmcp closes it once it has stopped waiting for them, and
@@ -115,6 +123,8 @@
 //! header line that starts with whitespace, a line that is not a header, or
 //! a block without a usable `Content-Length`: missing, repeated, or not a
 //! byte count, which is ASCII digits with at most spaces or tabs around them.
+//!
+//! [`MAX_RESULT_BYTES`]: crate::handler_budget::MAX_RESULT_BYTES
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -154,7 +164,9 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 /// results, and as many handlers at most build one at a time. Far more
 /// than a client runs at once in practice. A request cancelled under a
 /// [`Budget`] gives its place here back at once, as no reply will be
-/// written for it; its handler runs on under the budget's own, larger cap.
+/// written for it; its handler runs on under the budget's own, larger cap,
+/// and a result it has already returned stays counted under the budget's
+/// bytes until it comes back to be dropped.
 pub(crate) const MAX_REQUESTS_IN_FLIGHT: usize = 32;
 
 /// Cap on the string ids of the requests awaiting a reply, in bytes between
@@ -1360,7 +1372,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
     use super::*;
-    use crate::handler_budget::MAX_RUNNING_HANDLERS;
+    use crate::handler_budget::{MAX_RESULT_BYTES, MAX_RUNNING_HANDLERS};
 
     const PARSE_ERROR: i64 = -32700;
     const INVALID_REQUEST: i64 = -32600;
@@ -3213,6 +3225,42 @@ mod tests {
         );
         transport.send(dropped).await.unwrap();
         assert_eq!(transport.id_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_cancelled_once_its_result_is_returned_keeps_the_results_bytes_until_its_reply_is_dropped(
+    ) {
+        let budget = Budget::new();
+        let (mut stdin, read) = tokio::io::duplex(1024);
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let (_, write) = tokio::io::split(server);
+        let mut transport = StdioTransport::new(read, write).with_budget(budget.clone());
+        stdin.write_all(&line(&ping(1))).await.unwrap();
+        let request = transport.receive().await.unwrap();
+        // Its handler returns a large result: the bytes are taken, and the
+        // handler is done, with the result on its way to the transport.
+        let large = 4 << 20;
+        budget.reserve(&admission_of(&request), large).await;
+        drop(request);
+        let left = MAX_RESULT_BYTES - large as usize;
+        assert_eq!(budget.free_result_bytes(), left);
+
+        // The cancellation gets here first. The request's place in flight
+        // goes to the next request, and the bytes stay taken: the result
+        // is still held, where no place counts it any more.
+        let input = [line(&cancel(1)), line(&ping(2))].concat();
+        stdin.write_all(&input).await.unwrap();
+        assert_eq!(request_id(&transport.receive().await.unwrap()), 2);
+        assert_eq!(
+            transport.window.available_permits(),
+            MAX_REQUESTS_IN_FLIGHT - 1
+        );
+        assert_eq!(budget.free_result_bytes(), left);
+
+        // They are given back once the reply has come back and is dropped.
+        transport.send(reply(1)).await.unwrap();
+        assert_eq!(budget.free_result_bytes(), MAX_RESULT_BYTES);
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
     }
 
     #[tokio::test]
