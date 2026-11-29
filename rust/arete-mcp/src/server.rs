@@ -5635,6 +5635,64 @@ fn sandbox_result(
     }
 }
 
+/// How a result over the 512 KiB tool-result cap is made smaller, for a
+/// tool that does not hold its own result to the cap: what `held_to_cap`
+/// refuses one with.
+fn narrow_for(tool: &str) -> &'static str {
+    match tool {
+        "describe_sdk" => "Pass `alias`, and narrow it with `view`, `read` or `program`.",
+        "list_subscriptions" => {
+            "Filter by `connection_id`, or `unsubscribe` what is no longer needed."
+        }
+        "list_connections" => "`disconnect` the connections that are no longer needed.",
+        // What is left repeats the call's arguments (`connect`, `subscribe`,
+        // an argument of the wrong type) or is short.
+        _ => {
+            "This tool has no narrower form: a result that repeats the call's arguments is \
+              shorter with shorter arguments."
+        }
+    }
+}
+
+/// What `tool` returned, if it fits the 512 KiB tool-result cap: the one
+/// place every tool's result passes, so the cap holds for the tools that
+/// do not check it themselves, and for what rmcp answers in a tool's
+/// stead (an argument that does not deserialize is repeated in its
+/// error). A result within the cap is returned as it is. The tools that
+/// check their own result refuse it before this does, with advice of
+/// their own, and count as this does, so none of theirs is refused here.
+fn held_to_cap(
+    tool: &str,
+    result: Result<CallToolResponse, McpError>,
+) -> Result<CallToolResponse, McpError> {
+    if let Ok(CallToolResponse::Complete(complete)) = &result {
+        let bytes = tool_result_bytes(complete);
+        if bytes > MAX_RESPONSE_BYTES {
+            return Err(oversized_result(bytes, narrow_for(tool)));
+        }
+    }
+    result
+}
+
+/// What the cap counts of a tool result: the bytes of its text, as the
+/// tools that check their own result count them, and of anything else it
+/// carries as JSON.
+fn tool_result_bytes(result: &CallToolResult) -> usize {
+    let mut other = Capped::default();
+    let mut text = 0;
+    for block in &result.content {
+        match block.as_text() {
+            Some(block) => text += block.text.len(),
+            // `Capped` takes every write.
+            None => drop(serde_json::to_writer(&mut other, block)),
+        }
+    }
+    if let Some(structured) = &result.structured_content {
+        drop(serde_json::to_writer(&mut other, structured));
+    }
+    text + other.bytes
+}
+
 // The router on `self`, not a fresh `Self::tool_router()`: the instance's
 // router has the tools this server does not offer removed.
 #[tool_handler(router = self.tool_router)]
@@ -5648,10 +5706,256 @@ impl ServerHandler for AreteMcp {
             .with_protocol_version(ProtocolVersion::V_2024_11_05)
     }
 
+    // Not the call `tool_handler` would write: every tool's result is held
+    // to the tool-result cap here, on its way out of the router.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool = request.name.clone();
+        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        held_to_cap(&tool, self.tool_router.call(context).await)
+    }
+
     // rmcp now negotiates up to the version the client asks for. Keep
     // answering every handshake with 2024-11-05, as before.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
         std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2024_11_05))
+    }
+}
+
+#[cfg(test)]
+mod tool_result_cap_tests {
+    use super::*;
+    use rmcp::handler::server::router::tool::ToolRoute;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// The replies to `calls` (a tool and its arguments each), in their
+    /// order, from a session of `server` served as `a4 mcp` serves it.
+    async fn replies(server: AreteMcp, calls: &[(String, Value)]) -> Vec<Value> {
+        let line = |message: Value| format!("{message}\n");
+        let (client, server_end) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(server_end);
+        tokio::spawn(crate::serve_streams(server, read, write));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut input = line(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "tool-result-cap", "version": "0" },
+            },
+        }));
+        input += &line(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        for (index, (tool, arguments)) in calls.iter().enumerate() {
+            input += &line(json!({
+                "jsonrpc": "2.0",
+                "id": index + 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments },
+            }));
+        }
+        // Written apart from the reading: the server stops reading while
+        // its replies are not read.
+        let written = tokio::spawn(async move {
+            client_write.write_all(input.as_bytes()).await.unwrap();
+            client_write
+        });
+        let mut lines = BufReader::new(client_read).lines();
+        let mut replies = vec![Value::Null; calls.len()];
+        let mut left = calls.len();
+        while left > 0 {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line());
+            let reply = next
+                .await
+                .expect("no reply within 60 s")
+                .unwrap()
+                .expect("the server closed stdout");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            if let Some(index) = reply["id"].as_u64().and_then(|id| id.checked_sub(1)) {
+                replies[index as usize] = reply;
+                left -= 1;
+            }
+        }
+        drop(written.await.unwrap());
+        replies
+    }
+
+    /// The text of a reply that is a tool result of one text block.
+    fn text(reply: &Value) -> &str {
+        assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+        let content = reply["result"]["content"].as_array().expect("a result");
+        assert_eq!(content.len(), 1, "{reply}");
+        content[0]["text"].as_str().expect("a text block")
+    }
+
+    /// That `reply` is the cap's refusal of a result of `bytes`, with
+    /// `tool`'s advice.
+    fn assert_refused(reply: &Value, tool: &str, bytes: usize) {
+        assert_eq!(reply["error"]["code"], json!(-32603), "{tool}: {reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            json!(format!(
+                "shaped response is {bytes} bytes, over the {MAX_RESPONSE_BYTES} byte limit for \
+                 a single tool result. {}",
+                narrow_for(tool)
+            )),
+            "{tool}"
+        );
+    }
+
+    /// A server that lists every tool there is, each answering with
+    /// `bytes` of text in place of what it does.
+    fn every_tool_answering(bytes: usize) -> AreteMcp {
+        let mut server = AreteMcp {
+            tool_router: AreteMcp::tool_router(),
+            ..AreteMcp::new()
+        };
+        for tool in server.tool_router.list_all() {
+            server
+                .tool_router
+                .add_route(ToolRoute::new_dyn(tool, move |_| {
+                    Box::pin(async move {
+                        let text = ContentBlock::text("x".repeat(bytes));
+                        Ok(CallToolResult::success(vec![text]).into())
+                    })
+                }));
+        }
+        server
+    }
+
+    // The cap is on the way out of the router, not in each tool, so no tool
+    // can be listed without it: whatever a tool returns, one byte over the
+    // cap is refused and the cap itself is returned whole. This fails for
+    // every tool if `call_tool` is left to `tool_handler` again.
+    #[tokio::test]
+    async fn every_tool_the_router_lists_is_held_to_the_cap_whatever_it_returns() {
+        let names = every_tool_answering(0).tool_names();
+        for own in ["describe_sdk", "list_subscriptions", "list_connections"] {
+            assert!(names.iter().any(|name| name == own), "{own} is not listed");
+            assert_ne!(narrow_for(own), narrow_for("ping"), "{own}");
+        }
+        let calls: Vec<(String, Value)> =
+            names.iter().map(|name| (name.clone(), json!({}))).collect();
+
+        let over = replies(every_tool_answering(MAX_RESPONSE_BYTES + 1), &calls).await;
+        for (name, reply) in names.iter().zip(&over) {
+            assert_refused(reply, name, MAX_RESPONSE_BYTES + 1);
+        }
+
+        let whole = "x".repeat(MAX_RESPONSE_BYTES);
+        let within = replies(every_tool_answering(MAX_RESPONSE_BYTES), &calls).await;
+        for (name, reply) in names.iter().zip(&within) {
+            assert!(text(reply) == whole, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_cap_counts_text_as_the_tools_do_and_anything_else_as_json() {
+        let result = |blocks: Vec<ContentBlock>| Ok(CallToolResult::success(blocks).into());
+        // Text that JSON would make longer is counted as text: two blocks
+        // of quotes that come to the cap between them pass.
+        let half = "\"".repeat(MAX_RESPONSE_BYTES / 2);
+        let fits = vec![ContentBlock::text(&half), ContentBlock::text(&half)];
+        let Ok(CallToolResponse::Complete(returned)) = held_to_cap("ping", result(fits.clone()))
+        else {
+            panic!("a result within the cap was refused");
+        };
+        assert_eq!(returned, CallToolResult::success(fits));
+        let over = vec![ContentBlock::text(&half), ContentBlock::text(half + "x")];
+        let error = held_to_cap("ping", result(over)).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("is {} bytes", MAX_RESPONSE_BYTES + 1)),
+            "{}",
+            error.message
+        );
+
+        // A tool's error result is held to the cap like any other.
+        let failed =
+            CallToolResult::error(vec![ContentBlock::text("x".repeat(MAX_RESPONSE_BYTES + 1))]);
+        assert!(held_to_cap("ping", Ok(failed.into())).is_err());
+
+        // What is not text counts as the JSON it is sent as.
+        let mut structured = CallToolResult::success(vec![ContentBlock::text("x")]);
+        structured.structured_content = Some(json!("x".repeat(MAX_RESPONSE_BYTES)));
+        assert_eq!(tool_result_bytes(&structured), 1 + MAX_RESPONSE_BYTES + 2);
+        assert!(held_to_cap("ping", Ok(structured.into())).is_err());
+
+        // An error is passed on as it is: `HandlerBudget` holds those.
+        let error = McpError::invalid_params("x".repeat(MAX_RESPONSE_BYTES + 1), None);
+        assert_eq!(held_to_cap("ping", Err(error.clone())).unwrap_err(), error);
+    }
+
+    struct Reference(String);
+
+    impl SdkReferenceSource for Reference {
+        fn describe(&self, _: &DescribeRequest) -> anyhow::Result<String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn describe_sdk_is_refused_over_the_cap_and_unchanged_within_it() {
+        let describe = |bytes: usize| async move {
+            let reference = "r".repeat(bytes);
+            let server =
+                AreteMcp::new().with_sdk_references(Arc::new(Reference(reference.clone())));
+            let calls = [("describe_sdk".to_string(), json!({ "alias": "ore" }))];
+            (reference, replies(server, &calls).await.remove(0))
+        };
+        let (reference, reply) = describe(MAX_RESPONSE_BYTES).await;
+        assert!(text(&reply) == reference);
+        let (_, reply) = describe(MAX_RESPONSE_BYTES + 1).await;
+        assert_refused(&reply, "describe_sdk", MAX_RESPONSE_BYTES + 1);
+        assert!(narrow_for("describe_sdk").contains("`view`, `read` or `program`"));
+    }
+
+    // A connection or a subscription is made only against a live
+    // WebSocket, so the listings are driven with nothing listed, and their
+    // refusals with the listing replaced by one over the cap.
+    #[tokio::test]
+    async fn the_listings_are_refused_over_the_cap_with_their_own_advice_and_unchanged_within_it() {
+        let calls = [
+            ("list_connections".to_string(), json!({})),
+            ("list_subscriptions".to_string(), json!({})),
+        ];
+        for reply in replies(AreteMcp::new(), &calls).await {
+            assert_eq!(text(&reply), "[]");
+        }
+
+        let over = replies(every_tool_answering(MAX_RESPONSE_BYTES + 1), &calls).await;
+        let refusal = |advice: &str| {
+            json!(format!(
+                "shaped response is {} bytes, over the {MAX_RESPONSE_BYTES} byte limit for a \
+                 single tool result. {advice}",
+                MAX_RESPONSE_BYTES + 1
+            ))
+        };
+        assert_eq!(
+            over[0]["error"]["message"],
+            refusal("`disconnect` the connections that are no longer needed.")
+        );
+        assert_eq!(
+            over[1]["error"]["message"],
+            refusal("Filter by `connection_id`, or `unsubscribe` what is no longer needed.")
+        );
+    }
+
+    // The results that are not tool results repeat nothing of a request:
+    // the largest, `tools/list` with every tool listed, is well within
+    // the cap, so it need not be held to it.
+    #[test]
+    fn the_results_that_are_not_tool_results_are_fixed_and_within_the_cap() {
+        let server = every_tool_answering(0);
+        let tools = serde_json::to_vec(&server.tools()).unwrap().len();
+        let info = serde_json::to_vec(&server.get_info()).unwrap().len();
+        assert!(tools < MAX_RESPONSE_BYTES / 2, "{tools}");
+        assert!(info < 1024, "{info}");
     }
 }
 

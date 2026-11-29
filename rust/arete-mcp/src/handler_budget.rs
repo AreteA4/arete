@@ -44,7 +44,11 @@
 //! JSON it is sent as, counted without being encoded. One longer than a
 //! message may be could never be sent: it is dropped there, and its
 //! request answered with the `Internal error` (code -32603) the transport
-//! would have written in its place. For any other, the handler takes the
+//! would have written in its place. An error longer than a tool result
+//! may be ([`MAX_RESPONSE_BYTES`]) is cut short there as well: some errors
+//! repeat what the request sent (rmcp answers an unknown method with the
+//! method's name), and would otherwise wait as long as the request made
+//! them. For any other, the handler takes the
 //! result's bytes from the budget before it hands the result over, and
 //! waits while there is no room: its request so keeps its place among the
 //! requests the transport has in flight, and no other is passed on in its
@@ -92,6 +96,7 @@ use rmcp::{RoleServer, Service};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::registry::MAX_RESPONSE_BYTES;
 use crate::stdio_framing::{MAX_MESSAGE_BYTES, REPLY_TOO_LONG};
 
 /// Cap on requests whose handler is running or whose reply is not yet
@@ -107,8 +112,8 @@ pub const MAX_RUNNING_HANDLERS: usize = 1024;
 /// limit the largest one that can be sent would wait for room for good.
 /// The same again keeps one such result, while it waits to be written,
 /// from holding back the others: it is what the results of all the
-/// requests the transport has in flight come to at the 512 KiB the tools
-/// that cap their results hold them to. It counts JSON, which the text of
+/// requests the transport has in flight come to at the 512 KiB a tool's
+/// result is held to. It counts JSON, which the text of
 /// a result takes about as much memory as.
 pub(crate) const MAX_RESULT_BYTES: usize = 2 * MAX_MESSAGE_BYTES;
 
@@ -122,6 +127,9 @@ pub const OVER_BUDGET: &str = "too many requests are still being handled, cancel
 /// Why a request whose handler panicked is answered with an error, as
 /// reported to the client. What the panic said is logged, not sent.
 const HANDLER_PANICKED: &str = "the request's handler panicked";
+
+/// How much of its message an error over [`MAX_RESPONSE_BYTES`] keeps.
+const ERROR_MESSAGE_KEPT: usize = 256;
 
 /// The places under [`MAX_RUNNING_HANDLERS`] and the bytes under
 /// [`MAX_RESULT_BYTES`], shared by the transport and [`HandlerBudget`].
@@ -309,7 +317,7 @@ impl<S: Service<RoleServer>> Service<RoleServer> for HandlerBudget<S> {
             // A result that could never be sent is not kept until the
             // transport finds that out: the error it would write in its
             // place stands in here.
-            let Some(bytes) = result_bytes(&result) else {
+            let Some(mut bytes) = result_bytes(&result) else {
                 tracing::error!(
                     max_bytes = MAX_MESSAGE_BYTES,
                     "answering a request whose result is longer than a message may be with an error"
@@ -318,6 +326,22 @@ impl<S: Service<RoleServer>> Service<RoleServer> for HandlerBudget<S> {
                     "Internal error",
                     Some(REPLY_TOO_LONG.into()),
                 ));
+            };
+            // An error can be as long as what it repeats of its request.
+            // One over the cap on a tool result is cut short, so that no
+            // error waits for room at more than that cap.
+            let result = match result {
+                Err(error) if bytes as usize > MAX_RESPONSE_BYTES => {
+                    tracing::warn!(
+                        bytes,
+                        max_bytes = MAX_RESPONSE_BYTES,
+                        "cutting short an error longer than a tool result may be"
+                    );
+                    let short = Err(cut_short(&error, bytes));
+                    bytes = result_bytes(&short).unwrap_or(bytes);
+                    short
+                }
+                result => result,
             };
             // The result is handed over only once there is room for it, and
             // the room is kept with the place. A request cancelled while
@@ -356,6 +380,24 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("a panic without a message")
+}
+
+/// `error`, whose JSON is `bytes` long, with the same code, the start of
+/// its message, how long it was, and no data.
+fn cut_short(error: &ErrorData, bytes: u32) -> ErrorData {
+    let mut kept = ERROR_MESSAGE_KEPT.min(error.message.len());
+    while !error.message.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    ErrorData::new(
+        error.code,
+        format!(
+            "{} [cut short: the error is {bytes} bytes, over the {MAX_RESPONSE_BYTES} byte limit \
+             for an error]",
+            &error.message[..kept]
+        ),
+        None,
+    )
 }
 
 /// How long `result` is as JSON, the form it is sent in, or `None` if that
@@ -1372,6 +1414,91 @@ mod tests {
         assert_eq!(reply["id"], json!(1), "{reply}");
         assert_eq!(reply["error"]["code"], json!(-32603), "{reply}");
         assert_eq!(reply["error"]["data"], json!(REPLY_TOO_LONG), "{reply}");
+        until_free(&budget).await;
+        session.input.shutdown().await.unwrap();
+        session.served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_error_longer_than_a_tool_result_is_cut_short_as_it_is_returned_and_any_other_is_unchanged(
+    ) {
+        // rmcp answers a method it does not know with the method's name.
+        let unknown =
+            |id: usize, method: &str| line(json!({ "jsonrpc": "2.0", "id": id, "method": method }));
+        let budget = Budget::new();
+        let running = Arc::new(AtomicUsize::new(0));
+        let (_release, released) = watch::channel(true);
+        // A pipe smaller than the error, so that its reply waits on a
+        // client that does not read yet.
+        let mut session = watched(Slow::new(&running, released), &budget, 64).await;
+        let finished = || session.finished.lock().unwrap().clone();
+
+        let long = "m".repeat(MAX_RESPONSE_BYTES);
+        session
+            .input
+            .write_all(unknown(1, &long).as_bytes())
+            .await
+            .unwrap();
+        until("the handler to finish", || !finished().is_empty()).await;
+        let (_, handed_over) = finished().remove(0);
+        let error = handed_over.expect_err("an unknown method was answered with a result");
+        assert_eq!(error.code.0, -32601, "{error:?}");
+        assert!(
+            error.message.starts_with(&long[..ERROR_MESSAGE_KEPT]),
+            "{error:?}"
+        );
+        assert!(
+            error.message.ends_with(&format!(
+                " [cut short: the error is {} bytes, over the {MAX_RESPONSE_BYTES} byte limit \
+                 for an error]",
+                serde_json::to_vec(&ErrorData::new(error.code, long.clone(), None))
+                    .unwrap()
+                    .len()
+            )),
+            "{error:?}"
+        );
+        assert!(error.message.len() < 2 * ERROR_MESSAGE_KEPT, "{error:?}");
+        assert_eq!(error.data, None);
+        // What it takes of the budget is the short error's bytes.
+        assert_eq!(
+            budget.free_result_bytes(),
+            MAX_RESULT_BYTES - serde_json::to_vec(&error).unwrap().len()
+        );
+        let reply: Value =
+            serde_json::from_str(&session.lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
+            "{reply}"
+        );
+
+        // An error within the cap is handed over and sent as it was made.
+        let short = "m".repeat(64 * 1024);
+        session
+            .input
+            .write_all(unknown(2, &short).as_bytes())
+            .await
+            .unwrap();
+        let reply: Value =
+            serde_json::from_str(&session.lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            reply,
+            json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32601, "message": short } }),
+        );
+        let (_, handed_over) = finished().remove(1);
+        assert_eq!(
+            handed_over,
+            Err(ErrorData::new(ErrorCode(-32601), short, None))
+        );
+
+        // The cut never splits a character.
+        let wide = format!("x{}", "é".repeat(ERROR_MESSAGE_KEPT));
+        let cut = cut_short(&ErrorData::internal_error(wide.clone(), None), 0);
+        assert!(
+            cut.message
+                .starts_with(&format!("{} [", &wide[..ERROR_MESSAGE_KEPT - 1])),
+            "{cut:?}"
+        );
         until_free(&budget).await;
         session.input.shutdown().await.unwrap();
         session.served.await.unwrap();
