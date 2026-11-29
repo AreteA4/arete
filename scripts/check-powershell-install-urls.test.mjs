@@ -5,6 +5,13 @@
 // final host, https://docs.arete.run/. curl follows 308, so the install.sh
 // curl lines stay on arete.run.
 //
+// Only a URL written out as the argument is checked. A fetch through a
+// variable (`irm $url`) is not, like any other computed argument: knowing
+// which assignment a call sees takes PowerShell's scopes, comments,
+// here-strings and pipelines, and every shortcut either failed a valid
+// command or missed a bad one. The install commands this guard exists for
+// are written with literal URLs.
+//
 // Runs in an always-on CI job: it scans every tracked file, and a PR that
 // only touches a README or the CLI does not run the docs job.
 
@@ -48,10 +55,6 @@ const SWITCHES = [
   "usebasicparsing",
   "usedefaultcredentials",
 ];
-// An assignment to `$name`. The value is captured when it is a simple literal:
-// `'literal'` or `"literal"`, alone up to `;`, `|`, `#` or the end of the line.
-const ASSIGNMENT =
-  /\$(\w+)\s*=(?!=)(?:\s*(?:'([^']*)'|"([^"]*)")(?=\s*(?:$|[;|#])))?/g;
 
 // A file's text, or null when it is binary. Windows PowerShell 5.1's `>` and
 // Out-File write UTF-16LE with a BOM, which contains NUL bytes.
@@ -59,10 +62,6 @@ function textOf(bytes) {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.toString("utf16le");
   return bytes.includes(0) ? null : bytes.toString("utf8");
 }
-
-// A Markdown code fence line, in a Markdown or MDX file or in a doc comment
-// (`//! ```powershell`). No PowerShell statement starts like one.
-const FENCE = /^[^\w`~]*(?:`{3}|~{3})/;
 
 // Skips the whitespace and PowerShell comments (`#` to the end of the line,
 // `<# ... #>` blocks) from index `i` of `text`, which starts inside a block
@@ -110,8 +109,6 @@ function openCall(line) {
 // WebClient call whose open parenthesis ends a line also continues, without a
 // backtick, to the line holding its first argument: the blank lines and the
 // comments between the parenthesis and that argument are left out.
-// A code fence line is never joined to another line and is marked `fence`:
-// it ends one snippet and starts the next.
 function logicalLines(text) {
   const lines = [];
   let pending = null;
@@ -119,13 +116,6 @@ function logicalLines(text) {
   // `<# ... #>` block is open; null otherwise.
   let waiting = null;
   text.split(/\r?\n/).forEach((physical, i) => {
-    if (FENCE.test(physical)) {
-      if (pending) lines.push(pending);
-      lines.push({ line: i + 1, text: physical, fence: true });
-      pending = null;
-      waiting = null;
-      return;
-    }
     pending ??= { line: i + 1, text: "" };
     let line = physical;
     if (waiting !== null) {
@@ -184,42 +174,10 @@ function readValue(text, i) {
   return [text.slice(i, i + end), i + end];
 }
 
-// `line` with its PowerShell comments blanked out, so that an index into one
-// is an index into the other: `#` to the end of the line and `<# ... #>`
-// blocks. `inBlock` says whether the line starts inside a block; the second
-// value returned says whether it ends inside one. A `#` inside a quoted
-// string or inside a word (`a#b`) does not start a comment.
-function withoutComments(line, inBlock) {
-  if (!inBlock && !line.includes("#")) return [line, false];
-  let code = "";
-  let i = 0;
-  while (i < line.length) {
-    if (inBlock) {
-      const end = line.indexOf("#>", i);
-      const next = end < 0 ? line.length : end + 2;
-      code += " ".repeat(next - i);
-      inBlock = end < 0;
-      i = next;
-    } else if (line[i] === "'" || line[i] === '"') {
-      const next = readValue(line, i)[1];
-      code += line.slice(i, next);
-      i = next;
-    } else if (line.startsWith("<#", i)) {
-      inBlock = true;
-    } else if (line[i] === "#" && /^$|[\s;|&(){},]/.test(line[i - 1] ?? "")) {
-      code += " ".repeat(line.length - i);
-      i = line.length;
-    } else {
-      code += line[i++];
-    }
-  }
-  return [code, inBlock];
-}
-
 // The URL an argument stands for: the argument itself or, when it is a
-// parenthesised group, the single literal or variable that fills the whole
-// group, `('url')` or `(( $url ))`. A group that holds anything else, such
-// as `('url'.Replace('a', 'b'))` or `('https://host' + $path)`, is computed:
+// parenthesised group, the single value that fills the whole group,
+// `('url')` or `(( 'url' ))`. A group that holds anything else, such as
+// `('url'.Replace('a', 'b'))` or `('https://host' + $path)`, is computed:
 // its value is not known here, so it is null and the call is not checked.
 function unwrapped(value) {
   const open = /^(?:\(\s*)+/.exec(value);
@@ -258,10 +216,10 @@ function cmdletUrl(text) {
   }
 }
 
-// The URLs one logical line fetches with PowerShell, each with the index of
-// its call: each cmdlet call's URL and the first argument of each WebClient
-// DownloadString/DownloadFile call. A method argument is an expression, so
-// one that goes on after its first value, `'url'.Replace('a', 'b')` or
+// The URLs one logical line fetches with PowerShell: each cmdlet call's URL
+// and the first argument of each WebClient DownloadString/DownloadFile call.
+// A method argument is an expression, so one that goes on after its first
+// value, `'url'.Replace('a', 'b')` or
 // `'https://host' + $path`, is computed and is not checked either. A call's
 // arguments are read from at most WINDOW characters after its name, which
 // keeps a line full of cmdlet names or open brackets linear.
@@ -271,7 +229,7 @@ function fetchedUrls(line) {
   for (const m of line.matchAll(CMDLET)) {
     const start = m.index + m[0].length;
     const url = cmdletUrl(line.slice(start, start + WINDOW));
-    if (url !== null) urls.push({ index: m.index, url });
+    if (url !== null) urls.push(url);
   }
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
@@ -282,7 +240,7 @@ function fetchedUrls(line) {
     const url = /^\s*(?:[,)]|$)/.test(args.slice(next))
       ? unwrapped(value)
       : null;
-    if (url !== null) urls.push({ index: m.index, url });
+    if (url !== null) urls.push(url);
   }
   return urls;
 }
@@ -305,48 +263,14 @@ function isSkipped(file) {
 }
 
 // `file:line: text` for each logical line of `text` that points a PowerShell
-// fetch at a redirecting host. A `$name` URL argument resolves through the
-// nearest preceding assignment to that variable in the same snippet, as
-// PowerShell does, and only when that assignment is a simple literal
-// (`$name = 'url'`): an earlier or a later value of the variable is not what
-// the call fetches. Concatenations, environment variables and computed
-// strings are not tracked, so a variable last assigned one of those resolves
-// to nothing, and a call whose variable resolves to nothing is not reported.
-// A snippet is what lies between two code fence lines, so a whole script
-// file is one snippet, and each fenced example of a Markdown file, like the
-// prose between two examples, is its own: a variable of one example says
-// nothing about another. An assignment inside a PowerShell comment is not an
-// assignment; a fetch inside a comment is still reported, because usage
-// headers document the install command in comments.
+// fetch at a redirecting host with a literal URL. A fetch inside a comment
+// is reported too, because usage headers document the install command in
+// comments.
 function offendersIn(file, text) {
   if (isSkipped(file)) return [];
-  const vars = new Map();
-  let inBlock = false;
-  const offenders = [];
-  for (const { line, text: logical, fence } of logicalLines(text)) {
-    if (fence) {
-      vars.clear();
-      inBlock = false;
-    }
-    const [code, open] = withoutComments(logical, inBlock);
-    inBlock = open;
-    const steps = [...code.matchAll(ASSIGNMENT), ...fetchedUrls(logical)];
-    steps.sort((a, b) => a.index - b.index);
-    let hit = false;
-    for (const step of steps) {
-      if (step.url === undefined) {
-        const value = step[2] ?? step[3];
-        if (value === undefined) vars.delete(step[1].toLowerCase());
-        else vars.set(step[1].toLowerCase(), value);
-        continue;
-      }
-      const variable = /^\$(\w+)$/.exec(step.url);
-      const url = variable ? vars.get(variable[1].toLowerCase()) : step.url;
-      if (url !== undefined && isRedirectingHost(url)) hit = true;
-    }
-    if (hit) offenders.push(`${file}:${line}: ${logical.trim()}`);
-  }
-  return offenders;
+  return logicalLines(text)
+    .filter(({ text: logical }) => fetchedUrls(logical).some(isRedirectingHost))
+    .map(({ line, text: logical }) => `${file}:${line}: ${logical.trim()}`);
 }
 
 const flagged = (snippet) => offendersIn("snippet.ps1", snippet).length > 0;
@@ -389,8 +313,8 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "Invoke-RestMethod -Uri ('https://arete.run/install.ps1')",
     "irm (( 'https://arete.run/install.ps1' )) | iex",
     "$wc.DownloadString(('https://arete.run/install.ps1'))",
-    "$u = 'https://arete.run/install.ps1'\nirm ($u) | iex",
-    "$u = 'https://arete.run/install.ps1'\n$wc.DownloadFile(( $u ), 'i.ps1')",
+    "# irm https://arete.run/install.ps1 | iex",
+    "<#\n  irm https://arete.run/install.ps1 | iex\n#>",
     "$wc.DownloadString( 'https://arete.run/install.ps1' )",
   ]) {
     assert.ok(flagged(snippet), snippet);
@@ -421,10 +345,14 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     // A computed argument is not checked, whatever it computes.
     "irm ('https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
     "Invoke-RestMethod -Uri ('https://arete.run/install.ps1' -replace '://arete\\.', '://docs.arete.')",
-    "$u = 'https://arete.run/install.ps1'\nirm ($u -replace '://arete\\.', '://docs.arete.')",
     "$wc.DownloadString('https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
     "$wc.DownloadFile('https://arete.run/install.ps1' -replace '://arete\\.', '://docs.arete.', 'i.ps1')",
     "irm (( 'https://arete.run' + '/install.ps1' )) | iex",
+    // Nor is a fetch through a variable, whatever was assigned to it.
+    "$u = 'https://arete.run/install.ps1'\nirm $u | iex",
+    "$u = 'https://arete.run/install.ps1'; Invoke-WebRequest -Uri $u",
+    "$u = 'https://arete.run/install.ps1'\nirm ($u) | iex",
+    "$u = 'https://arete.run/install.ps1'\n$wc.DownloadFile(( $u ), 'i.ps1')",
   ]) {
     assert.ok(!flagged(snippet), snippet);
   }
@@ -444,97 +372,11 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     ".DownloadString( # ",
     ".DownloadString(<# ",
     ".DownloadString(<# #> a) ",
-    "$u = 'a' # ",
-    "<# $u = 'a' #> ",
-    "<# $u = 'a' ",
   ]) {
     assert.deepEqual(offendersIn("big.js", unit.repeat(10_000)), []);
   }
   // About 1 s here; the quadratic parser took over 25 s on these lines.
   assert.ok(performance.now() - started < 5_000);
-});
-
-test("a variable resolves through the nearest preceding simple literal assignment (concatenations, environment variables and computed strings are not resolved)", () => {
-  assert.ok(flagged("$u = 'https://arete.run/install.ps1'\nirm $u | iex"));
-  assert.ok(flagged('$U = "https://arete.run/install.ps1"\n\nirm -Uri $u'));
-  assert.ok(!flagged("$u = 'https://docs.arete.run/install.ps1'\nirm $u"));
-  assert.ok(
-    !flagged("$site = 'https://arete.run/'\nirm https://docs.arete.run/x"),
-  );
-  for (const snippet of [
-    "$url = 'https://docs.arete.run/install.ps1'\n$url = 'https://arete.run/install.ps1'\nirm $url",
-    "$url = 'https://arete.run/install.ps1'; irm $url",
-  ]) {
-    assert.ok(flagged(snippet), snippet);
-  }
-  for (const snippet of [
-    "$url = 'https://arete.run/'\n$url = 'https://docs.arete.run/install.ps1'\nirm $url",
-    "$url = 'https://arete.run/'\n$url = $docs + '/install.ps1'\nirm $url",
-    "irm $url\n$url = 'https://arete.run/install.ps1'",
-  ]) {
-    assert.ok(!flagged(snippet), snippet);
-  }
-});
-
-test("an assignment in a comment or in another code fence is not what a call fetches", () => {
-  for (const snippet of [
-    "$url = 'https://arete.run/install.ps1'\n# $url = 'https://docs.arete.run/install.ps1'\nirm $url",
-    "$url = 'https://arete.run/install.ps1'\n<# $url = 'https://docs.arete.run/install.ps1' #>\nirm $url",
-    "$url = 'https://arete.run/install.ps1'\n<#\n$url = 'https://docs.arete.run/install.ps1'\n#>\nirm $url",
-    "$url = 'https://arete.run/install.ps1' # not the docs host\nirm $url",
-    "$url = 'https://docs.arete.run/install.ps1'\n$note = ' # '; $url = 'https://arete.run/install.ps1'\nirm $url",
-    "# irm https://arete.run/install.ps1 | iex",
-    "<#\n  irm https://arete.run/install.ps1 | iex\n#>",
-  ]) {
-    assert.ok(flagged(snippet), snippet);
-  }
-  for (const snippet of [
-    "$url = 'https://docs.arete.run/install.ps1'\n# $url = 'https://arete.run/'\nirm $url",
-    "$url = 'https://docs.arete.run/install.ps1'; # $url = 'https://arete.run/'\nirm $url",
-    "$url = 'https://docs.arete.run/install.ps1'\n<# $url = 'https://arete.run/' #>\nirm $url",
-    "$url = 'https://docs.arete.run/install.ps1'\n<#\n$url = 'https://arete.run/'\n#>\nirm $url",
-  ]) {
-    assert.ok(!flagged(snippet), snippet);
-  }
-
-  assert.deepEqual(
-    offendersIn(
-      "README.md",
-      "```powershell\n$url = 'https://arete.run/install.ps1'\nirm $url | iex\n```\n",
-    ),
-    ["README.md:3: irm $url | iex"],
-  );
-  assert.deepEqual(
-    offendersIn(
-      "README.md",
-      "```powershell\n$url = 'https://docs.arete.run/install.ps1'\n<# never closed\n```\n\n```powershell\n$url = 'https://arete.run/install.ps1'\nirm $url\n```\n",
-    ),
-    ["README.md:8: irm $url"],
-  );
-  for (const [file, text] of [
-    [
-      "README.md",
-      "```powershell\n$url = 'https://arete.run/'\n```\n\nAnother example:\n\n```powershell\nirm $url\n```\n",
-    ],
-    [
-      "README.md",
-      "```powershell\n$url = 'https://arete.run/'\n```\n\nThen run irm $url to install.\n",
-    ],
-    [
-      "README.md",
-      "$url = 'https://arete.run/'\n\n```powershell\nirm $url\n```\n",
-    ],
-    [
-      "docs/install.mdx",
-      "1. Old:\r\n\r\n   ~~~powershell\r\n   $url = 'https://arete.run/'\r\n   ~~~\r\n\r\n2. New:\r\n\r\n   ~~~powershell\r\n   irm $url\r\n   ~~~\r\n",
-    ],
-    [
-      "cli/src/main.rs",
-      "//! ```powershell\n//! $url = 'https://arete.run/'\n//! ```\n//!\n//! ```powershell\n//! irm $url\n//! ```\n",
-    ],
-  ]) {
-    assert.deepEqual(offendersIn(file, text), [], text);
-  }
 });
 
 test("a WebClient call that continues past its open parenthesis is reported at its first line", () => {
