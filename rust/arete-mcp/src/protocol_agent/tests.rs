@@ -2954,6 +2954,51 @@ async fn another_executions_answer_never_frees_a_run() {
     }
 }
 
+/// A status answer is a state only when it names an intent state: a 2xx
+/// that names this execution with a `state` that is no intent state (a
+/// JSON error page), or with none, replaces nothing and reconciles
+/// nothing. As a poll of the settle wait it keeps the last verified state,
+/// is noted in `pollError` and is read again; as an explicit read it is an
+/// error. The run stays reserved either way.
+#[tokio::test]
+async fn a_status_answer_that_names_no_intent_state_is_no_state() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let target = hosted(Some("d-1"));
+    let args = json!({});
+    let call = tip_call(&args);
+    for (answer, why) in [
+        (
+            json!({ "executionId": "e-1", "state": "error", "transactions": [] }),
+            "returned a state that is no intent state",
+        ),
+        (json!({ "executionId": "e-1" }), "returned no state"),
+    ] {
+        restart(&state);
+        let agent = signing_agent(dir.path(), &origin);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.submit_answer = Some(taken("submitting"));
+            guard.intent_answer = Some((200, answer));
+        }
+        let waited = exec(&agent, &call, Some(Duration::from_millis(1200)))
+            .await
+            .unwrap();
+        assert_eq!(waited["state"], "submitting", "{why}: {waited}");
+        assert_eq!(waited["settled"], false, "{why}: {waited}");
+        let poll_error = waited["pollError"].as_str().unwrap_or_default();
+        assert!(poll_error.contains(why), "{why}: {waited}");
+        let polls = sent(&state, "GET", "/execution-intents/e-1").len();
+        assert!(polls >= 2, "{why}: {polls} polls");
+
+        let error = agent.intent(&target, "e-1").await.unwrap_err();
+        assert!(error.to_string().contains(why), "{why}: {error}");
+        assert_eq!(agent.active.len(), 1, "{why}");
+        assert!(agent.held.is_empty(), "{why}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{why}");
+    }
+}
+
 /// A 2xx submit answer shows the transactions were taken only when it
 /// names an intent state other than `prepared`. A JSON error page with a
 /// `state` of its own, or an answer that still says `prepared`, is settled

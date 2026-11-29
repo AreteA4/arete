@@ -3676,7 +3676,9 @@ impl AreteMcp {
                           left this execution unsettled, a read that shows it final settles \
                           that step too: its run is held or cleared as protocol_execute \
                           describes, and the step is free for other calls. A read that fails \
-                          settles nothing: a 404 never frees the step. An intent over the \
+                          settles nothing: a 404 never frees the step. An answer that names \
+                          no intent state for this execution (a proxy's page, an unknown \
+                          `state`, another execution's state) is a failed read. An intent over the \
                           512 KiB tool-result cap keeps its fields that are not lists or \
                           objects, each transaction's `index`, `state` and `signature`, and \
                           a `note`."

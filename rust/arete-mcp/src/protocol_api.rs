@@ -58,6 +58,22 @@ fn other_execution(body: &Value, execution_id: &str) -> Option<String> {
         None => Some("it names no execution".to_string()),
     }
 }
+
+/// Why a 2xx status answer is no state of `execution_id`: it names no
+/// `state`, one that is no intent state (a JSON error page has its own),
+/// or an intent state that is not this execution's. `None` when it names
+/// that execution's intent state.
+fn no_state_of(body: &Value, execution_id: &str) -> Option<String> {
+    if !body["state"].is_string() {
+        return Some("no state".to_string());
+    }
+    if intent_state(body).is_none() {
+        return Some("a state that is no intent state".to_string());
+    }
+    other_execution(body, execution_id)
+        .map(|why| format!("a state that is not this execution's ({why})"))
+}
+
 /// The access rejection codes a session mint or a prepare may answer with.
 const ACCESS_CODES: [&str; 3] = [
     "step_requires_secret_key",
@@ -428,11 +444,12 @@ impl ProtocolApi {
         Ok(submitted)
     }
 
-    /// The execution intent's current state. An answer that names an
-    /// intent state is one about `execution_id` only when its
-    /// `executionId` is that id, exactly; a state for another execution,
-    /// or for none, is an error, so that nothing is reconciled or reported
-    /// from it.
+    /// The execution intent's current state. Only a 2xx that names an
+    /// intent state for `execution_id` is one: its `executionId` must be
+    /// that id, exactly. An answer with no state (a proxy's page), with a
+    /// state that is no intent state, or with a state for another
+    /// execution or for none is an error, so that nothing is reconciled or
+    /// reported from it.
     pub async fn intent(&self, token: &str, execution_id: &str) -> Result<Value> {
         let (status, body) = self
             .api_json(
@@ -448,37 +465,23 @@ impl ProtocolApi {
                 bounded_body(&body)
             );
         }
-        if intent_state(&body).is_some() {
-            if let Some(why) = other_execution(&body, execution_id) {
-                bail!(
-                    "Reading execution {execution_id} returned a state that is not this \
-                     execution's ({why}): {}",
-                    bounded_body(&body)
-                );
-            }
+        if let Some(why) = no_state_of(&body, execution_id) {
+            bail!(
+                "Reading execution {execution_id} returned {why}: {}",
+                bounded_body(&body)
+            );
         }
         Ok(body)
     }
 
     /// One read after a submit whose outcome is unknown: the intent's state
     /// when the API took the transactions (an intent state other than
-    /// `prepared`), `None` while it is still `prepared`. An answer without
-    /// a state, or with one that is no intent state, is an error: it shows
-    /// neither.
+    /// `prepared`), `None` while it is still `prepared`. A read that names
+    /// no intent state for this execution is an error, as in
+    /// [`Self::intent`]: it shows neither.
     pub async fn taken_state(&self, token: &str, execution_id: &str) -> Result<Option<Value>> {
         let state = self.intent(token, execution_id).await?;
-        match intent_state(&state) {
-            Some("prepared") => Ok(None),
-            Some(_) => Ok(Some(state)),
-            None if state["state"].is_string() => bail!(
-                "Reading execution {execution_id} returned a state that is no intent state: {}",
-                bounded_body(&state)
-            ),
-            None => bail!(
-                "Reading execution {execution_id} returned no state: {}",
-                bounded_body(&state)
-            ),
-        }
+        Ok((intent_state(&state) != Some("prepared")).then_some(state))
     }
 
     /// One status read for [`Self::wait_intent`], bounded by `left` (the
@@ -530,8 +533,10 @@ impl ProtocolApi {
     /// cannot be read to its end ends the wait with the last state read and
     /// the failure in `poll_error` instead of an error that would lose the
     /// execution id. A 5xx, 408 or 429 (whether or not its body arrives
-    /// whole), or a complete 2xx that names no state (a proxy's page), is
-    /// read again until the wait ends, keeping the last state.
+    /// whole), or a complete 2xx that names no intent state for this
+    /// execution (a proxy's page, a state that is no intent state, another
+    /// execution's state), is read again until the wait ends, keeping the
+    /// last state and noting the read in `poll_error`.
     pub async fn wait_intent(
         &self,
         token: &str,
@@ -564,26 +569,19 @@ impl ProtocolApi {
                 continue;
             }
             match self.poll_json(&path, token, left).await {
-                Ok((status, body))
-                    if status.is_success()
-                        && body["state"].is_string()
-                        && other_execution(&body, execution_id).is_none() =>
-                {
-                    state = body;
-                    poll_error = None;
-                }
                 Ok((status, body)) if status.is_success() => {
-                    poll_error = Some(match other_execution(&body, execution_id) {
-                        Some(why) if body["state"].is_string() => format!(
-                            "Reading execution {execution_id} returned a state that is not \
-                             this execution's ({why}) ({status}): {}",
-                            bounded_body(&body)
-                        ),
-                        _ => format!(
-                            "Reading execution {execution_id} returned no state ({status}): {}",
-                            bounded_body(&body)
-                        ),
-                    });
+                    match no_state_of(&body, execution_id) {
+                        None => {
+                            state = body;
+                            poll_error = None;
+                        }
+                        Some(why) => {
+                            poll_error = Some(format!(
+                                "Reading execution {execution_id} returned {why} ({status}): {}",
+                                bounded_body(&body)
+                            ));
+                        }
+                    }
                 }
                 Ok((status, body)) => {
                     let error = format!(
