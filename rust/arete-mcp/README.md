@@ -322,12 +322,14 @@ within one `a4 mcp` session.
      `chain_failed`, and an `expired` execution can still land. Running
      either again from a fresh prepare could repeat a transfer.
    - A run is not held, so a matching call prepares and sends again, only
-     when the final status reports a failure on chain (a transaction
-     `state` of `failed` or `chain_failed`) for every transaction the run
-     signed and submitted, matched by `index`, and lists no row in another
-     state. Nothing else counts: not `expired`, `unknown` or `sent`, not a
+     when the final status has exactly one row for each `index` prepare
+     gave the run's transactions, each reported failed on chain (a
+     transaction `state` of `failed` or `chain_failed`), and no other row.
+     The indices are the ones in the prepare answer, not positions in the
+     list. Nothing else counts: not `expired`, `unknown` or `sent`, not a
      missing `signature`, not a transaction left out of the list, a row
-     repeated in its place, or a row without an `index`.
+     repeated (even beside a complete list), a row with an `index` prepare
+     did not give, or a row without one.
    - The hold lasts until the execution's `expiresAt`, but at least 10
      minutes and at most 1 hour after the run finished. It is measured on
      the monotonic clock; wall-clock times appear only in the answer.
@@ -428,10 +430,11 @@ within one `a4 mcp` session.
 - An unsettled run stays until a read shows its execution final: one
   entry per step call left `settled: false` and never read again. Only a
   restart drops it otherwise.
-- Whether a failed run is freed rests on the final status listing a row
-  reported failed on chain for every transaction the run signed, matched
-  by `index`; a status that leaves one out, repeats a row or lists one
-  without an `index` holds the run.
+- Whether a failed run is freed rests on the final status listing exactly
+  one row reported failed on chain for every `index` prepare gave, and
+  nothing else; a status that leaves one out, repeats a row or lists one
+  without an `index` holds the run, and so does every final status of a
+  run whose prepare gave a transaction no `index` or two the same one.
 - A first call without a key, retried with a key once it has finished,
   is a new operation and sends the step again.
 

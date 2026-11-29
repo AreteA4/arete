@@ -68,6 +68,8 @@ struct MockState {
     mints_left: Option<u32>,
     /// A prepare answers two transactions instead of one.
     two: bool,
+    /// The `index` a prepare gives its second transaction (default: 1).
+    second_index: Option<u64>,
     /// A request (method, path) the mock answers with 200 headers and a
     /// body that breaks off before its announced length, closing the
     /// connection.
@@ -362,6 +364,11 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
         let per_transaction = |entry: &dyn Fn(usize) -> Value| -> Value {
             (0..transactions.len()).map(entry).collect()
         };
+        let second = guard.second_index.unwrap_or(1);
+        let given = |position: usize| match position {
+            1 => second,
+            position => position as u64,
+        };
         return (
             200,
             json!({
@@ -371,14 +378,14 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
                     "expiresAt": guard.expires_at.clone().unwrap_or(json!(1_900_000_000)),
                     "deployment": { "deploymentId": "d-1" } },
                 "intentHash": "h",
-                "transactions": per_transaction(&|index| json!({ "index": index,
+                "transactions": per_transaction(&|index| json!({ "index": given(index),
                     "transactionBase64": b64(&transactions[index]), "messageSha256": "m",
                     "requiredWalletSigners": [b58(&wallet)] })),
-                "anatomy": per_transaction(&|index| json!({ "index": index, "memo": "",
+                "anatomy": per_transaction(&|index| json!({ "index": given(index), "memo": "",
                     "instructions": [
                         { "role": "program", "kind": "program", "programId": b58(&program) }
                     ] })),
-                "simulation": per_transaction(&|index| json!({ "index": index,
+                "simulation": per_transaction(&|index| json!({ "index": given(index),
                     "unitsConsumed": "1200" })),
             }),
         );
@@ -2355,11 +2362,12 @@ async fn a_failed_step_whose_transaction_landed_is_held_like_a_completed_one() {
     assert_eq!(counts(&state), (2, 2));
 }
 
-/// A finished run is freed only when its final status reports a failure
-/// on chain for every transaction it signed, matched by `index`, and lists
-/// no row in any other state. A transaction left out, a row repeated in
-/// its place, a row without an `index` or outside what was signed, and any
-/// other state (`expired` and a missing signature included) hold the run.
+/// A finished run is freed only when its final status has exactly one row
+/// per index prepare gave, each reported failed on chain, and no other
+/// row. A transaction left out, a row repeated (in its place or beside a
+/// complete list), a row without an `index` or outside what prepare gave,
+/// and any other state (`expired` and a missing signature included) hold
+/// the run. The indices are prepare's own, not positions.
 #[test]
 fn only_a_failure_reported_for_every_signed_transaction_frees_a_run() {
     let row =
@@ -2449,14 +2457,44 @@ fn only_a_failure_reported_for_every_signed_transaction_frees_a_run() {
     ];
     for (state, signed, transactions, held) in cases {
         let intent = json!({ "state": state, "transactions": transactions });
-        assert_eq!(must_hold(&intent, signed), held, "{signed}: {intent}");
+        let indices: Vec<u64> = (0..signed).collect();
+        assert_eq!(must_hold(&intent, &indices), held, "{signed}: {intent}");
+    }
+    // A complete list with one row repeated: no longer one row each.
+    let failed = |rows: Value| json!({ "state": "chain_failed", "transactions": rows });
+    let twice = failed(json!([
+        row(0, "failed"),
+        row(1, "failed"),
+        row(1, "failed")
+    ]));
+    assert!(must_hold(&twice, &[0, 1]), "{twice}");
+    assert_eq!(unproven(&twice, &[0, 1]), ["1 (listed 2 times)"]);
+    // Indices that are not positions: prepare gave 0 and 2.
+    let own = failed(json!([row(0, "failed"), row(2, "failed")]));
+    assert!(!must_hold(&own, &[0, 2]), "{own}");
+    let positions = failed(json!([row(0, "failed"), row(1, "failed")]));
+    assert_eq!(
+        unproven(&positions, &[0, 2]),
+        ["2 (not listed)", "1 (`failed`, not one it signed)"]
+    );
+    // What prepare's transactions give: their indices, or nothing to
+    // match by when one is missing or repeated, which holds every run.
+    let prepared = |indices: Value| {
+        json!({ "transactions": indices.as_array().unwrap().iter()
+            .map(|index| json!({ "index": index })).collect::<Vec<_>>() })
+    };
+    assert_eq!(prepared_indices(&prepared(json!([0, 2]))), [0, 2]);
+    for unusable in [json!([0, null]), json!([1, 1]), json!([])] {
+        let indices = prepared_indices(&prepared(unusable));
+        assert!(indices.is_empty(), "{indices:?}");
+        assert!(must_hold(&failed(json!([row(0, "failed")])), &indices));
     }
     // What a held run that did not complete says has no failure reported.
     let intent = json!({ "state": "chain_failed", "transactions": [
         row(0, "confirmed"), row(1, "failed"), row(5, "failed"), { "signature": "s" },
     ] });
     assert_eq!(
-        unproven(&intent, 3),
+        unproven(&intent, &[0, 1, 2]),
         [
             "0 (`confirmed`)",
             "2 (not listed)",
@@ -2465,7 +2503,7 @@ fn only_a_failure_reported_for_every_signed_transaction_frees_a_run() {
         ]
     );
     assert_eq!(
-        unproven(&json!({ "state": "expired" }), 2),
+        unproven(&json!({ "state": "expired" }), &[0, 1]),
         ["0 (not listed)", "1 (not listed)"]
     );
 }
@@ -2473,8 +2511,11 @@ fn only_a_failure_reported_for_every_signed_transaction_frees_a_run() {
 /// A two-transaction step that ends `chain_failed` with only its failed
 /// second transaction listed, once or twice, says nothing of the first:
 /// the run is held, the same call replays and names the transaction with
-/// no failure reported, and the step is prepared once. With both reported
-/// failed the run is freed and the step runs again.
+/// no failure reported, and the step is prepared once. A complete list
+/// with one row repeated holds it too. With both reported failed, once
+/// each, the run is freed and the step runs again. The rows are matched
+/// with the indices prepare gave, which need not be positions: prepared
+/// as 0 and 2, rows 0 and 1 hold the run and rows 0 and 2 free it.
 #[tokio::test]
 async fn a_failed_step_is_freed_only_with_a_failure_for_every_transaction() {
     let (origin, state) = mock_api();
@@ -2482,10 +2523,11 @@ async fn a_failed_step_is_freed_only_with_a_failure_for_every_transaction() {
     let args = json!({});
     let call = tip_call(&args);
     let failed = |index: u64| json!({ "index": index, "signature": "sig", "state": "failed" });
-    let ends = |state: &Shared, transactions: Value| {
+    let ends = |state: &Shared, second: u64, transactions: Value| {
         restart(state);
         let mut guard = state.lock().unwrap();
         guard.two = true;
+        guard.second_index = Some(second);
         guard.numbered = true;
         guard.submit_answer = Some(taken("submitting"));
         guard.intent_answer = Some((
@@ -2493,8 +2535,26 @@ async fn a_failed_step_is_freed_only_with_a_failure_for_every_transaction() {
             json!({ "state": "chain_failed", "transactions": transactions }),
         ));
     };
-    for transactions in [json!([failed(1)]), json!([failed(1), failed(1)])] {
-        ends(&state, transactions.clone());
+    let held = [
+        (1, json!([failed(1)]), "Its transaction 0 (not listed) is"),
+        (
+            1,
+            json!([failed(1), failed(1)]),
+            "Its transactions 0 (not listed), 1 (listed 2 times) are",
+        ),
+        (
+            1,
+            json!([failed(0), failed(1), failed(1)]),
+            "Its transaction 1 (listed 2 times) is",
+        ),
+        (
+            2,
+            json!([failed(0), failed(1)]),
+            "Its transactions 2 (not listed), 1 (`failed`, not one it signed) are",
+        ),
+    ];
+    for (second, transactions, unproven) in held {
+        ends(&state, second, transactions.clone());
         let agent = signing_agent(dir.path(), &origin);
         let first = exec(&agent, &call, None).await.unwrap();
         assert_eq!(first["state"], "chain_failed", "{first}");
@@ -2505,24 +2565,30 @@ async fn a_failed_step_is_freed_only_with_a_failure_for_every_transaction() {
         assert_eq!(again["executionId"], "e-1", "{again}");
         let note = again["note"].as_str().unwrap();
         assert!(
-            note.contains(
-                "Its transaction 0 (not listed) is not reported failed on chain, so it landed \
-                 or may still land. Do not run the step again as it is"
-            ),
+            note.contains(&format!("{unproven} not reported failed on chain, so ")),
+            "{transactions}: {note}"
+        );
+        assert!(
+            note.contains("Do not run the step again as it is"),
             "{note}"
         );
         assert_eq!(sent(&state, "POST", "/prepare").len(), 1, "{transactions}");
         assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{transactions}");
     }
 
-    ends(&state, json!([failed(0), failed(1)]));
-    let agent = signing_agent(dir.path(), &origin);
-    exec(&agent, &call, None).await.unwrap();
-    assert!(agent.held.is_empty());
-    let again = exec(&agent, &call, None).await.unwrap();
-    assert_eq!(again["executionId"], "e-2", "{again}");
-    assert!(again.get("replayed").is_none(), "{again}");
-    assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+    for (second, transactions) in [
+        (1, json!([failed(0), failed(1)])),
+        (2, json!([failed(0), failed(2)])),
+    ] {
+        ends(&state, second, transactions.clone());
+        let agent = signing_agent(dir.path(), &origin);
+        exec(&agent, &call, None).await.unwrap();
+        assert!(agent.held.is_empty(), "{transactions}");
+        let again = exec(&agent, &call, None).await.unwrap();
+        assert_eq!(again["executionId"], "e-2", "{again}");
+        assert!(again.get("replayed").is_none(), "{again}");
+        assert_eq!(sent(&state, "POST", "/prepare").len(), 2);
+    }
 }
 
 /// A held run that ended without listing its transactions says so, and

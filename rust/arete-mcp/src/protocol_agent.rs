@@ -201,6 +201,8 @@ struct ActiveRun {
     /// Its signed transactions, once signed. From then on they may have
     /// been sent, so the run stays, unsettled, when its call ends.
     signed: Option<Vec<String>>,
+    /// The `index` prepare gave each of them (see [`prepared_indices`]).
+    indices: Vec<u64>,
 }
 
 impl ActiveRun {
@@ -229,8 +231,8 @@ struct HeldRun {
     until: Instant,
     /// When it finished, in Unix seconds: for display only.
     finished_at: i64,
-    /// How many transactions it signed and submitted.
-    transactions: usize,
+    /// The `index` prepare gave each transaction it signed and submitted.
+    indices: Vec<u64>,
 }
 
 /// Whether a call names the operation remembered under `key` with `args`:
@@ -292,8 +294,12 @@ impl Reservation {
     }
 
     /// The call signed: from here on its transactions may be sent.
-    fn signed(&self, signed: &[String]) {
-        self.update(|run| run.signed = Some(signed.to_vec()));
+    /// `indices` are the ones prepare gave them.
+    fn signed(&self, signed: &[String], indices: Vec<u64>) {
+        self.update(|run| {
+            run.signed = Some(signed.to_vec());
+            run.indices = indices;
+        });
     }
 
     /// The API refused the transactions, or they were never sent.
@@ -386,16 +392,48 @@ fn outcome(
 /// transaction that failed on chain.
 const FAILED_ON_CHAIN: [&str; 2] = ["failed", "chain_failed"];
 
+/// The `index` prepare gave each transaction of `prepared`, in the order
+/// they are signed and submitted: a final status is matched against these,
+/// not against their positions. Empty when a transaction has no `index` or
+/// two share one: then no status row can be matched to a transaction, and
+/// the run is held whatever its final status lists.
+fn prepared_indices(prepared: &Value) -> Vec<u64> {
+    let indices: Option<Vec<u64>> = prepared["transactions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|transaction| transaction["index"].as_u64())
+        .collect();
+    match indices {
+        Some(indices)
+            if indices
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == indices.len() =>
+        {
+            indices
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The transactions of a finished execution (or of the answer made from
-/// it) that have no failure reported on chain, out of the `signed` ones
-/// the run submitted, each as its index and what the status says of it. A
-/// transaction is proven failed only by a row with its `index` reported
-/// failed and no row for it in another state; a row without an `index`, or
-/// with one the run did not sign, proves nothing and is listed too.
-/// Nothing else proves a transaction did not land: not `expired`, not a
-/// missing `signature` (an intent that expired can land after all), and
-/// not being left out of the list.
-fn unproven(intent: &Value, signed: usize) -> Vec<String> {
+/// it) that have no failure reported on chain, out of the ones the run
+/// submitted, named by the `indices` prepare gave them, each as its index
+/// and what the status says of it. A transaction is proven failed only by
+/// exactly one row with its `index`, reported failed: a row repeated for
+/// it, a row without an `index`, or with one prepare did not give, proves
+/// nothing and is listed too. Nothing else proves a transaction did not
+/// land: not `expired`, not a missing `signature` (an intent that expired
+/// can land after all), and not being left out of the list.
+fn unproven(intent: &Value, indices: &[u64]) -> Vec<String> {
+    if indices.is_empty() {
+        return vec![
+            "of every index (its prepare gave them no distinct `index` to match a status by)"
+                .to_string(),
+        ];
+    }
     let rows = intent["transactions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -408,22 +446,22 @@ fn unproven(intent: &Value, signed: usize) -> Vec<String> {
         Some(state) => format!("`{state}`"),
         None => "no state".to_string(),
     };
-    let signed = signed as u64;
     let mut without = Vec::new();
-    for index in 0..signed {
-        let mut own = rows
+    for &index in indices {
+        let own: Vec<&Value> = rows
             .iter()
             .filter(|row| row["index"].as_u64() == Some(index))
-            .peekable();
-        if own.peek().is_none() {
-            without.push(format!("{index} (not listed)"));
-        } else if let Some(row) = own.find(|row| !failed(row)) {
-            without.push(format!("{index} ({})", shown(row)));
+            .collect();
+        match own.iter().find(|row| !failed(row)) {
+            Some(row) => without.push(format!("{index} ({})", shown(row))),
+            None if own.is_empty() => without.push(format!("{index} (not listed)")),
+            None if own.len() > 1 => without.push(format!("{index} (listed {} times)", own.len())),
+            None => {}
         }
     }
     for row in rows {
         match row["index"].as_u64() {
-            Some(index) if index < signed => {}
+            Some(index) if indices.contains(&index) => {}
             Some(index) => without.push(format!("{index} ({}, not one it signed)", shown(row))),
             None => without.push(format!("a row without an index ({})", shown(row))),
         }
@@ -431,15 +469,16 @@ fn unproven(intent: &Value, signed: usize) -> Vec<String> {
     without
 }
 
-/// Whether a run that signed `signed` transactions and whose execution
-/// ended as `intent` is held: when it completed, and when it ended
-/// otherwise unless its final status reports every one of those
-/// transactions failed on chain (see [`unproven`]). A step of several
+/// Whether a run that signed the transactions prepare gave `indices` and
+/// whose execution ended as `intent` is held: when it completed, and when
+/// it ended otherwise unless its final status has exactly one row per
+/// prepared index, each reported failed on chain, and no other row (see
+/// [`unproven`]). A step of several
 /// transactions can end `chain_failed` with its first transfer confirmed,
 /// and an `expired` one can still land: running either again from a fresh
 /// prepare could repeat a transfer.
-fn must_hold(intent: &Value, signed: usize) -> bool {
-    intent["state"] == "completed" || signed == 0 || !unproven(intent, signed).is_empty()
+fn must_hold(intent: &Value, indices: &[u64]) -> bool {
+    intent["state"] == "completed" || !unproven(intent, indices).is_empty()
 }
 
 /// A held run's answer to a matching call: what it answered, marked as a
@@ -461,7 +500,7 @@ fn replayed(step: &str, run: &HeldRun) -> Value {
              step again on purpose, pass a new `idempotencyKey`."
         )
     } else {
-        let landed = unproven(&answer, run.transactions);
+        let landed = unproven(&answer, &run.indices);
         let landed = if landed.len() == 1 {
             format!(
                 "Its transaction {} is not reported failed on chain, so it landed or may \
@@ -1175,8 +1214,7 @@ impl ProtocolAgent {
         if !run.sent(deployment, execution_id) {
             return;
         }
-        let signed = run.signed.as_ref().map_or(0, Vec::len);
-        if must_hold(intent, signed) {
+        if must_hold(intent, &run.indices) {
             let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
             let mut answer = outcome(execution_id, remembered.as_ref(), intent, true);
             if let Some(summary) = &run.summary {
@@ -1195,7 +1233,7 @@ impl ProtocolAgent {
                     finished,
                     until: finished + hold_for(expires_at.as_ref(), finished_at, self.hold),
                     finished_at,
-                    transactions: signed,
+                    indices: run.indices.clone(),
                 },
             );
         }
@@ -1605,6 +1643,7 @@ impl ProtocolAgent {
                     execution_id: None,
                     summary: None,
                     signed: None,
+                    indices: Vec::new(),
                 });
                 None
             }
@@ -1753,7 +1792,7 @@ impl ProtocolAgent {
         let signed = signer.sign_all(&prepared)?;
         // Signed: from here on it may be sent, so the run stays, unsettled,
         // unless its execution ends or the API refuses it.
-        reservation.signed(&signed);
+        reservation.signed(&signed, prepared_indices(&prepared));
         let remembered = self
             .executions
             .get(&execution_id)
