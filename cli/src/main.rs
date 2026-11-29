@@ -149,12 +149,15 @@ enum Commands {
     /// between them; a request past either limit gets a `Server busy` error
     /// (-32000) with its id, in its framing. A request that repeats the id
     /// of one awaiting a reply gets a `Duplicate request id` error (-32600)
-    /// and takes no room in the budget. The request handlers running at
-    /// once are capped at 1024 too, cancelled requests' included until
-    /// their handler finishes (a cancelled call is not stopped, only its
-    /// reply dropped): a request past that cap gets the same `Server busy`
-    /// error before more input is read, so no client can pile up running
-    /// handlers. An id is free again once its request is answered; a
+    /// and takes no room in the budget. Requests are capped a second way
+    /// too, at 1024: each keeps its place until its handler finishes,
+    /// cancelled or not (a cancelled call is not stopped, only its reply
+    /// dropped), and until its reply is written to stdout or, once
+    /// cancelled, dropped, so a finished handler whose reply waits on
+    /// stdout still holds a place. A request past that cap gets the same
+    /// `Server busy` error before more input is read, so no client can pile
+    /// up running handlers. An id is free again once its request is
+    /// answered; a
     /// cancelled request's id stays taken, and its bytes counted, until its
     /// handler's reply comes back and is dropped, and a request repeating
     /// it gets `Duplicate request id` until then. A handler that panics is
@@ -2689,10 +2692,12 @@ mod tests {
             "At most 1024 requests may await a reply, with 64 KiB of string ids",
             "`Server busy` error (-32000) with its id, in its framing",
             "`Duplicate request id` error (-32600)",
-            // The cap on running handlers, which a cancelled request
-            // counts toward until its handler finishes.
-            "The request handlers running at once are capped at 1024 too, cancelled requests' included until their handler finishes (a cancelled call is not stopped, only its reply dropped)",
-            "a request past that cap gets the same `Server busy` error before more input is read",
+            // The second cap: a request holds its place until its handler
+            // finishes and its reply is written or dropped, so a reply
+            // waiting on stdout counts although its handler has finished.
+            "Requests are capped a second way too, at 1024: each keeps its place until its handler finishes, cancelled or not (a cancelled call is not stopped, only its reply dropped), and until its reply is written to stdout or, once cancelled, dropped",
+            "so a finished handler whose reply waits on stdout still holds a place",
+            "A request past that cap gets the same `Server busy` error before more input is read",
             // `a4 mcp` serves under that cap, so a cancelled request's id
             // is held until its reply comes back.
             "An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped",
