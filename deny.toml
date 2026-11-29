@@ -39,4 +39,8 @@ ignore = [
     { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (via futures-util); no maintained release to move to yet" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (direct dep of the CLI, auth and MCP crates; also via object_store, rmcp, schemars); no maintained release to move to yet" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (via object_store); no maintained release to move to yet" },
+    # curve25519-dalek 4.1.3 picks its AVX-512 backend at run time only when
+    # built with a nightly compiler; this workspace pins stable
+    # (rust-toolchain.toml), which is the advisory's own workaround for 4.x.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 scalar multiplication (via ed25519-dalek); not reachable on the pinned stable toolchain, and the fix needs the curve25519-dalek 5 / ed25519-dalek major bump, tracked separately" },
 ]
