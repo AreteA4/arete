@@ -4844,24 +4844,27 @@ thread_local! {
 
 /// Up to `limit` rows of a subscription, in its order, and how many
 /// entities it holds. The rows are the first `limit` entities `keep`
-/// accepts, each as `project` shapes it.
+/// accepts: the fields at the `select` paths of each, or the whole entity.
 ///
 /// The store reads the entities where it keeps them and hands over only the
-/// rows to return, in order. Each is projected and then copied only while
-/// the rows fit the tool result cap: the read is refused (with `narrow`) at
-/// the row that takes them past it. On an unsorted subscription `keep` runs
-/// up to the last row returned. On a sorted one the store walks the
-/// membership once, holding no more than `limit` entities, and `keep` runs
-/// on each entity that could still be among the rows. Both closures run
-/// under the store's read lock. The count is of the whole subscription, so
-/// the membership is walked to its end either way.
+/// rows to return, in order. Each row is measured where it lies, as it will
+/// serialize, and nothing of it is copied unless the rows still fit the
+/// tool result cap with it: the read is refused (with `narrow`) at the row
+/// that takes them past it. On an unsorted subscription `keep` runs up to
+/// the last row returned. On a sorted one whose sort values are of one kind
+/// the store walks the membership once, holding no more than `limit`
+/// entities, and `keep` runs on each entity that could still be among the
+/// rows; where the kinds are mixed it sorts the membership, and `keep` can
+/// be asked about an entity twice. `keep` runs under the store's read lock,
+/// as do the measuring and the copying. The count is of the whole
+/// subscription, so the membership is walked to its end either way.
 async fn take_rows(
     store: &arete_sdk::SharedStore,
     subscription_id: &str,
     limit: usize,
     narrow: &str,
     mut keep: impl FnMut(&Value) -> bool,
-    mut project: impl for<'a> FnMut(&'a Value) -> std::borrow::Cow<'a, Value>,
+    select: Option<&[Vec<String>]>,
 ) -> Result<(Vec<Value>, usize), McpError> {
     use std::ops::ControlFlow::{Break, Continue};
 
@@ -4878,12 +4881,18 @@ async fn take_rows(
                 keep(value)
             },
             |_, value| {
-                let row = project(value);
-                if !budget.fits(&*row) {
+                let row = match select {
+                    Some(paths) => {
+                        let selected = filter::SelectedFields::new(value, paths);
+                        budget.fits(&selected).then(|| selected.into_owned())
+                    }
+                    None => budget.fits(value).then(|| value.clone()),
+                };
+                let Some(row) = row else {
                     over = true;
                     return Break(());
-                }
-                rows.push(row.into_owned());
+                };
+                rows.push(row);
                 Continue(())
             },
         )
@@ -4924,10 +4933,7 @@ async fn query_entities_result(
         limit.max(1),
         NARROW,
         |value| compiled.is_empty() || compiled.matches(value),
-        |value| match &select_paths {
-            Some(paths) => std::borrow::Cow::Owned(filter::select_fields(value, paths)),
-            None => std::borrow::Cow::Borrowed(value),
-        },
+        select_paths.as_deref(),
     )
     .await?;
 
@@ -5036,15 +5042,7 @@ async fn get_recent_result(
                           `query_entities` and `select`.";
 
     let n = n.unwrap_or(GET_RECENT_DEFAULT).min(QUERY_LIMIT_MAX);
-    let (recent, total) = take_rows(
-        store,
-        subscription_id,
-        n,
-        NARROW,
-        |_| true,
-        |value| std::borrow::Cow::Borrowed(value),
-    )
-    .await?;
+    let (recent, total) = take_rows(store, subscription_id, n, NARROW, |_| true, None).await?;
     let payload = serde_json::json!({
         "view": view,
         "ready": ready,
@@ -9127,6 +9125,51 @@ mod stream_read_tests {
             "{}",
             error.message
         );
+    }
+
+    /// How many selected fields the row reads copied since the last call.
+    fn values_copied() -> usize {
+        filter::VALUES_COPIED.with(|copied| copied.replace(0))
+    }
+
+    /// A projection is measured before it is made. An entity whose `a.b.c`
+    /// alone is over the cap, selected through three overlapping paths, is
+    /// refused with the "more than" size and none of the three fields was
+    /// copied to find that out.
+    #[tokio::test]
+    async fn a_projection_over_the_cap_is_refused_before_any_of_it_is_copied() {
+        let large = json!({"id": 1, "a": {"b": {"c": "x".repeat(MAX_RESPONSE_BYTES)}}});
+        for sort in [None, by_id_descending()] {
+            let store = store_with(vec![("large".to_string(), large.clone())], sort).await;
+            values_copied();
+
+            let overlapping = query(json!({"select": "a,a.b,a.b.c", "limit": 1}));
+            let error = query_entities_result(&store, SUB, VIEW, true, &overlapping)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains(&format!(
+                    "is more than {MAX_RESPONSE_BYTES} bytes, over the"
+                )),
+                "{}",
+                error.message
+            );
+            assert!(
+                error
+                    .message
+                    .ends_with("Narrow it with `select`, a filter or a smaller `limit`."),
+                "{}",
+                error.message
+            );
+            assert_eq!(values_copied(), 0, "refused before a field was copied");
+
+            // The count does see a copy: a projection that fits is made, one
+            // field at a time.
+            let fitting = query(json!({"select": "id,missing,id", "limit": 1}));
+            let found = body(query_entities_result(&store, SUB, VIEW, true, &fitting).await);
+            assert_eq!(found["entities"], json!([{"id": 1}]));
+            assert_eq!(values_copied(), 1);
+        }
     }
 
     /// The budget on rows refuses nothing that fits: a result of exactly the
