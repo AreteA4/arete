@@ -511,6 +511,9 @@ pub fn cli_hint(refusal: &SandboxRefusal) -> Option<&'static str> {
         "sandbox-grant-missing" | "sandbox-consent-unsigned" => {
             "The sandbox's owner has not granted this agent access to this sandbox (or must grant it again). `a4 sandbox list` shows the ones it may use and `a4 sandbox use` picks one; or ask the owner to grant access in the dashboard."
         }
+        "sandbox-agent-key-required" => {
+            "A sandbox needs the agent account's secret API key, for the profile and API this command uses. Log in as the agent: `a4 --profile agent auth login --key <a4_ak_...>`, adding `--api-url <url>` when the API is not the default. ARETE_API_KEY counts only when no profile is selected, and is then read before any login, so set it to the agent's key or unset it."
+        }
         _ => return None,
     })
 }
@@ -2978,6 +2981,28 @@ mod tests {
             assert!(!hint.contains("sandbox_"), "{code}: {hint}");
         }
         assert_eq!(cli_hint("sandbox-paused"), None);
+    }
+
+    /// The MCP hint for this code speaks of the MCP server and its generated
+    /// config; `a4 sandbox` prints its own.
+    #[test]
+    fn a_missing_agent_key_gets_a_cli_hint() {
+        let shown = shown_refusal(&SandboxRefusal {
+            status: 403,
+            body: json!({ "code": "sandbox-agent-key-required", "error": "agent key only" }),
+            kind: arete_mcp::sandbox::CallKind::Read,
+        });
+        let hint = shown["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("`a4 --profile agent auth login --key <a4_ak_...>`, adding `--api-url <url>` when the API is not the default"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("ARETE_API_KEY counts only when no profile is selected, and is then read before any login"),
+            "{hint}"
+        );
+        assert!(!hint.contains("MCP"), "{hint}");
+        assert!(!hint.contains("set ARETE_API_KEY"), "{hint}");
     }
 
     #[test]
