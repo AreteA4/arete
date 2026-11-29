@@ -491,9 +491,12 @@ place of a `get_entity` (with `select`) or a `list_entities` (with a filter
 and a smaller `limit`) that is too large. They read the cache in place and
 copy only the rows they return, at most `limit` or `n` of them (a `limit`
 of 0 reads one). One whose rows pass 512 KiB is refused at that row and
-reports the size as "more than" the limit. A sorted subscription is not
-sorted whole for a read: its membership is walked once, holding references
-to at most `limit` or `n` entities at a time.
+reports the size as "more than" the limit. A sorted subscription whose sort
+values are of one kind (numbers, strings, booleans, or arrays and objects;
+missing and `null` values go with any) is not sorted whole for a read: its
+membership is walked once, holding references to at most `limit` or `n`
+entities at a time. One whose sort values mix kinds is sorted whole for each
+read.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the
