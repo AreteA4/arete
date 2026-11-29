@@ -27,10 +27,11 @@
 //! combine with `is_ci = false` when a board should show only non-CI events.
 //!
 //! Every event also carries `run_target`: `hosted`, `local` or `custom`,
-//! classified from the API URL this process uses. The URL and its host are
-//! never sent. A tool that drives the CLI can set `ARETE_TELEMETRY_CLIENT`
-//! to a label (`^[a-z0-9][a-z0-9_-]{0,63}$`); events then carry it as
-//! `client`, and any other non-empty value is sent as `unknown`.
+//! classified from the configured API URL (`--api-url`, `ARETE_API_URL`,
+//! else the default). The URL and its host are never sent. A tool that
+//! drives the CLI can set `ARETE_TELEMETRY_CLIENT` to a label
+//! (`^[a-z0-9][a-z0-9_-]{0,63}$`); events then carry it as `client`, and
+//! any other non-empty value, an API key included, is sent as `unknown`.
 //! `command_executed` carries `subcommand`: the names of the subcommands
 //! below the top-level command, joined by `.` (`rules.validate`). Only names
 //! the CLI defines, never an argument value.
@@ -266,7 +267,9 @@ pub fn client_tag() -> Option<String> {
 
 fn client_label(mut var: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let value = var(CLIENT_ENV).filter(|value| !value.is_empty())?;
-    Some(if is_label(&value, false) {
+    // An API key in lowercase has the form of a label: a wrapper that
+    // exported the wrong variable must not get it sent.
+    Some(if is_label(&value, false) && scrub_text(&value) == value {
         value
     } else {
         "unknown".to_string()
@@ -289,9 +292,20 @@ fn is_label(value: &str, dots: bool) -> bool {
         })
 }
 
-/// `hosted`, `local` or `custom` for the API URL this process uses.
+/// `hosted`, `local` or `custom` for the configured API URL.
 pub fn run_target_label() -> &'static str {
-    classify_run_target(&crate::config::get_api_url(None))
+    run_target_of(&crate::config::get_api_url(None))
+}
+
+/// A blank URL counts as the default one: commands that fall back to the
+/// default read it that way.
+fn run_target_of(configured: &str) -> &'static str {
+    let configured = configured.trim().trim_end_matches('/');
+    classify_run_target(if configured.is_empty() {
+        crate::config::DEFAULT_API_URL
+    } else {
+        configured
+    })
 }
 
 fn classify_run_target(api_url: &str) -> &'static str {
@@ -1104,7 +1118,7 @@ fn scrubbers() -> &'static [Regex] {
             r"/home/[^/\s]+",
             r"C:\\Users\\[^\\]+",
             r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
-            r"(?i)\ba4_(?:sk|pk)_[A-Za-z0-9_\-]+",
+            r"(?i)\b(?:a4_(?:sk|pk|ak)|hsp?k)_[A-Za-z0-9_\-]+",
             r"(?i)\bphc_[A-Za-z0-9]+",
             r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+",
         ]
@@ -1384,6 +1398,20 @@ mod tests {
     }
 
     #[test]
+    fn every_class_of_api_key_is_scrubbed() {
+        for key in [
+            "a4_sk_0123456789abcdef",
+            "a4_pk_0123456789abcdef",
+            "a4_ak_0123456789abcdef",
+            "hsk_0123456789abcdef",
+            "hspk_0123456789abcdef",
+            "A4_AK_0123456789ABCDEF",
+        ] {
+            assert_eq!(scrub_text(key), "[REDACTED]", "{key}");
+        }
+    }
+
+    #[test]
     fn client_label_accepts_only_labels() {
         let label = |value: Option<&str>| {
             client_label(|key| {
@@ -1405,6 +1433,9 @@ mod tests {
             "-lead",
             " ",
             &"a".repeat(65),
+            // Keys that have the form of a label.
+            "a4_ak_0123456789abcdef0123456789abcdef",
+            "hsk_0123456789abcdef0123456789abcdef",
         ] {
             assert_eq!(
                 label(Some(invalid)).as_deref(),
@@ -1435,15 +1466,31 @@ mod tests {
             ("http://devbox.local:3000", "local"),
             ("https://staging.arete.run", "custom"),
             ("https://api.arete.run.example.com", "custom"),
+            ("https://api.arete.run@evil.example", "custom"),
             ("https://notlocalhost", "custom"),
             ("https://8.8.8.8", "custom"),
             ("https://[2001:db8::1]", "custom"),
+            ("http://[::ffff:8.8.8.8]", "custom"),
             ("localhost:3000", "custom"),
             ("not a url", "custom"),
             ("", "custom"),
+            // A trailing dot, and space around the URL.
+            ("https://api.arete.run.", "hosted"),
+            ("http://localhost.:3000", "local"),
+            (" https://api.arete.run ", "hosted"),
         ] {
             assert_eq!(classify_run_target(url), expected, "{url}");
         }
+    }
+
+    #[test]
+    fn a_blank_api_url_counts_as_the_default() {
+        let default = classify_run_target(crate::config::DEFAULT_API_URL);
+        for blank in ["", "  ", "/", " / "] {
+            assert_eq!(run_target_of(blank), default, "{blank:?}");
+        }
+        assert_eq!(run_target_of("http://127.0.0.1:3000/"), "local");
+        assert_eq!(run_target_of("https://example.com"), "custom");
     }
 
     #[test]

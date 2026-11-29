@@ -3393,5 +3393,43 @@ mod tests {
             path(&["a4", "dev", "instance", "list"]).as_deref(),
             Some("instance")
         );
+        // An alias is recorded under the name the CLI defines.
+        assert_eq!(
+            path(&["a4", "dev", "time-travel", "+2h"]).as_deref(),
+            Some("warp")
+        );
+    }
+
+    #[test]
+    fn subcommand_path_stops_at_a_name_the_cli_does_not_define() {
+        // No command of the CLI takes free-form subcommands today; one that
+        // did must not get what the user typed recorded.
+        let tool = || {
+            clap::Command::new("tool")
+                .allow_external_subcommands(true)
+                .subcommand(
+                    clap::Command::new("run").subcommand(
+                        clap::Command::new("plugin")
+                            .allow_external_subcommands(true)
+                            .subcommand(clap::Command::new("list")),
+                    ),
+                )
+        };
+        let path = |args: &[&str]| {
+            let mut command = tool();
+            let matches = command
+                .try_get_matches_from_mut(args)
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            subcommand_path(&command, &matches)
+        };
+        assert_eq!(
+            path(&["tool", "run", "plugin", "list"]).as_deref(),
+            Some("plugin.list")
+        );
+        assert_eq!(
+            path(&["tool", "run", "plugin", "typed-by-user", "arg"]).as_deref(),
+            Some("plugin")
+        );
+        assert_eq!(path(&["tool", "typed-by-user", "run"]), None);
     }
 }

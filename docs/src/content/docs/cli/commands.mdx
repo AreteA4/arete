@@ -3014,7 +3014,7 @@ a4 stack stop my-stack --branch feature-x
 
 Arete collects anonymous usage data to improve the CLI. No personal information or project details are sent.
 
-Every event carries `run_target`: `hosted`, `local` or `custom`, depending on the API endpoint the CLI talks to. `command_executed` also carries `subcommand`, the names of the subcommands that ran below the top-level command (`rules.validate` for `a4 sandbox rules validate`). A tool that drives the CLI can set `ARETE_TELEMETRY_CLIENT` to a label, which is sent as `client`; a value that is not a label is sent as `unknown`. No URL, host or argument value is sent. `a4 telemetry status` shows the run target and the client tag.
+Every event carries `run_target`: `hosted`, `local` or `custom`, from the configured API URL (`--api-url` or `ARETE_API_URL`, else the default). `command_executed` also carries `subcommand`, the names of the subcommands that ran below the top-level command (`rules.validate` for `a4 sandbox rules validate`). A tool that drives the CLI can set `ARETE_TELEMETRY_CLIENT` to a label, which is sent as `client`; a value that is not a label, or that looks like an API key, is sent as `unknown`. No URL, host or argument value is sent. `a4 telemetry status` shows the run target and the client tag.
 
 ### a4 telemetry status
 
