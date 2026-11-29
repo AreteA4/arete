@@ -60,6 +60,10 @@ function textOf(bytes) {
   return bytes.includes(0) ? null : bytes.toString("utf8");
 }
 
+// A Markdown code fence line, in a Markdown or MDX file or in a doc comment
+// (`//! ```powershell`). No PowerShell statement starts like one.
+const FENCE = /^[^\w`~]*(?:`{3}|~{3})/;
+
 // A line that ends inside the parentheses of a WebClient call, before its
 // first argument.
 const OPEN_CALL = /\.Download(?:String|File)\s*\(\s*$/i;
@@ -71,11 +75,20 @@ const OPEN_CALL = /\.Download(?:String|File)\s*\(\s*$/i;
 // closes at the end of a line (`irm`) is not joined to the next line. A
 // WebClient call whose open parenthesis ends a line also continues, without a
 // backtick, through any blank lines to the line holding its first argument.
+// A code fence line is never joined to another line and is marked `fence`:
+// it ends one snippet and starts the next.
 function logicalLines(text) {
   const lines = [];
   let pending = null;
   let open = false;
   text.split(/\r?\n/).forEach((line, i) => {
+    if (FENCE.test(line)) {
+      if (pending) lines.push(pending);
+      lines.push({ line: i + 1, text: line, fence: true });
+      pending = null;
+      open = false;
+      return;
+    }
     pending ??= { line: i + 1, text: "" };
     const continued = /(^|\s)`[ \t]*$/.exec(line);
     if (continued) {
@@ -124,6 +137,38 @@ function readValue(text, i) {
   }
   const end = text.slice(i).search(/[\s|;,)}]|$/);
   return [text.slice(i, i + end), i + end];
+}
+
+// `line` with its PowerShell comments blanked out, so that an index into one
+// is an index into the other: `#` to the end of the line and `<# ... #>`
+// blocks. `inBlock` says whether the line starts inside a block; the second
+// value returned says whether it ends inside one. A `#` inside a quoted
+// string or inside a word (`a#b`) does not start a comment.
+function withoutComments(line, inBlock) {
+  if (!inBlock && !line.includes("#")) return [line, false];
+  let code = "";
+  let i = 0;
+  while (i < line.length) {
+    if (inBlock) {
+      const end = line.indexOf("#>", i);
+      const next = end < 0 ? line.length : end + 2;
+      code += " ".repeat(next - i);
+      inBlock = end < 0;
+      i = next;
+    } else if (line[i] === "'" || line[i] === '"') {
+      const next = readValue(line, i)[1];
+      code += line.slice(i, next);
+      i = next;
+    } else if (line.startsWith("<#", i)) {
+      inBlock = true;
+    } else if (line[i] === "#" && /^$|[\s;|&(){},]/.test(line[i - 1] ?? "")) {
+      code += " ".repeat(line.length - i);
+      i = line.length;
+    } else {
+      code += line[i++];
+    }
+  }
+  return [code, inBlock];
 }
 
 // The value inside a parenthesised argument, `('url')` or `(('url'))`: the
@@ -204,18 +249,31 @@ function isSkipped(file) {
 
 // `file:line: text` for each logical line of `text` that points a PowerShell
 // fetch at a redirecting host. A `$name` URL argument resolves through the
-// nearest preceding assignment to that variable in the same file, as
+// nearest preceding assignment to that variable in the same snippet, as
 // PowerShell does, and only when that assignment is a simple literal
 // (`$name = 'url'`): an earlier or a later value of the variable is not what
 // the call fetches. Concatenations, environment variables and computed
 // strings are not tracked, so a variable last assigned one of those resolves
-// to nothing.
+// to nothing, and a call whose variable resolves to nothing is not reported.
+// A snippet is what lies between two code fence lines, so a whole script
+// file is one snippet, and each fenced example of a Markdown file, like the
+// prose between two examples, is its own: a variable of one example says
+// nothing about another. An assignment inside a PowerShell comment is not an
+// assignment; a fetch inside a comment is still reported, because usage
+// headers document the install command in comments.
 function offendersIn(file, text) {
   if (isSkipped(file)) return [];
   const vars = new Map();
+  let inBlock = false;
   const offenders = [];
-  for (const { line, text: logical } of logicalLines(text)) {
-    const steps = [...logical.matchAll(ASSIGNMENT), ...fetchedUrls(logical)];
+  for (const { line, text: logical, fence } of logicalLines(text)) {
+    if (fence) {
+      vars.clear();
+      inBlock = false;
+    }
+    const [code, open] = withoutComments(logical, inBlock);
+    inBlock = open;
+    const steps = [...code.matchAll(ASSIGNMENT), ...fetchedUrls(logical)];
     steps.sort((a, b) => a.index - b.index);
     let hit = false;
     for (const step of steps) {
@@ -315,6 +373,9 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     "irm ((",
     "irm @{ ",
     ".DownloadString((",
+    "$u = 'a' # ",
+    "<# $u = 'a' #> ",
+    "<# $u = 'a' ",
   ]) {
     assert.deepEqual(offendersIn("big.js", unit.repeat(10_000)), []);
   }
@@ -341,6 +402,67 @@ test("a variable resolves through the nearest preceding simple literal assignmen
     "irm $url\n$url = 'https://arete.run/install.ps1'",
   ]) {
     assert.ok(!flagged(snippet), snippet);
+  }
+});
+
+test("an assignment in a comment or in another code fence is not what a call fetches", () => {
+  for (const snippet of [
+    "$url = 'https://arete.run/install.ps1'\n# $url = 'https://docs.arete.run/install.ps1'\nirm $url",
+    "$url = 'https://arete.run/install.ps1'\n<# $url = 'https://docs.arete.run/install.ps1' #>\nirm $url",
+    "$url = 'https://arete.run/install.ps1'\n<#\n$url = 'https://docs.arete.run/install.ps1'\n#>\nirm $url",
+    "$url = 'https://arete.run/install.ps1' # not the docs host\nirm $url",
+    "$url = 'https://docs.arete.run/install.ps1'\n$note = ' # '; $url = 'https://arete.run/install.ps1'\nirm $url",
+    "# irm https://arete.run/install.ps1 | iex",
+    "<#\n  irm https://arete.run/install.ps1 | iex\n#>",
+  ]) {
+    assert.ok(flagged(snippet), snippet);
+  }
+  for (const snippet of [
+    "$url = 'https://docs.arete.run/install.ps1'\n# $url = 'https://arete.run/'\nirm $url",
+    "$url = 'https://docs.arete.run/install.ps1'; # $url = 'https://arete.run/'\nirm $url",
+    "$url = 'https://docs.arete.run/install.ps1'\n<# $url = 'https://arete.run/' #>\nirm $url",
+    "$url = 'https://docs.arete.run/install.ps1'\n<#\n$url = 'https://arete.run/'\n#>\nirm $url",
+  ]) {
+    assert.ok(!flagged(snippet), snippet);
+  }
+
+  assert.deepEqual(
+    offendersIn(
+      "README.md",
+      "```powershell\n$url = 'https://arete.run/install.ps1'\nirm $url | iex\n```\n",
+    ),
+    ["README.md:3: irm $url | iex"],
+  );
+  assert.deepEqual(
+    offendersIn(
+      "README.md",
+      "```powershell\n$url = 'https://docs.arete.run/install.ps1'\n<# never closed\n```\n\n```powershell\n$url = 'https://arete.run/install.ps1'\nirm $url\n```\n",
+    ),
+    ["README.md:8: irm $url"],
+  );
+  for (const [file, text] of [
+    [
+      "README.md",
+      "```powershell\n$url = 'https://arete.run/'\n```\n\nAnother example:\n\n```powershell\nirm $url\n```\n",
+    ],
+    [
+      "README.md",
+      "```powershell\n$url = 'https://arete.run/'\n```\n\nThen run irm $url to install.\n",
+    ],
+    [
+      "README.md",
+      "$url = 'https://arete.run/'\n\n```powershell\nirm $url\n```\n",
+    ],
+    [
+      "docs/install.mdx",
+      "1. Old:\r\n\r\n   ~~~powershell\r\n   $url = 'https://arete.run/'\r\n   ~~~\r\n\r\n2. New:\r\n\r\n   ~~~powershell\r\n   irm $url\r\n   ~~~\r\n",
+    ],
+    [
+      "cli/src/main.rs",
+      "//! ```powershell\n//! $url = 'https://arete.run/'\n//! ```\n//!\n//! ```powershell\n//! irm $url\n//! ```\n",
+    ],
+  ]) {
+    assert.deepEqual(offendersIn(file, text), [], text);
   }
 });
 
