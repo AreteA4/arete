@@ -2968,7 +2968,10 @@ mod tests {
         transport.send(reply(1)).await.unwrap();
         let passed_on = transport.receive().await.unwrap();
         assert_eq!(request_id(&passed_on), last + 1);
-        assert_eq!(serde_json::to_vec(&passed_on).unwrap().len(), long.len() - 1);
+        assert_eq!(
+            serde_json::to_vec(&passed_on).unwrap().len(),
+            long.len() - 1
+        );
         assert!(transport.buf.is_empty());
         assert_eq!(transport.window.available_permits(), 0);
         writer.await.unwrap();
