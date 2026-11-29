@@ -611,7 +611,8 @@ pub struct ProtocolSubmitArgs {
 pub struct ProtocolIntentArgs {
     /// `executionId` from protocol_prepare.
     pub execution_id: String,
-    /// Deployment id; not needed for an execution this server prepared.
+    /// Deployment id; not needed for an execution this server prepared or
+    /// submitted.
     #[serde(default)]
     pub deployment: Option<String>,
     /// Target the local `a4 dev` session instead of Arete.
@@ -2683,7 +2684,8 @@ impl AreteMcp {
                           512 KiB tool-result cap keeps its fields that are not lists or \
                           objects, `wallet`, each transaction's `index`, `state` and \
                           `signature`, and a `note`: the step ran, so do not run it again \
-                          for the rest."
+                          for the rest. A value or a transaction list that is itself too \
+                          large is left out as protocol_intent leaves it out."
     )]
     async fn dev_step(
         &self,
@@ -3642,7 +3644,8 @@ impl AreteMcp {
                           send the same signed transactions again, restart a4 mcp and resend \
                           them here. A result over the 512 KiB \
                           tool-result cap keeps only `executionId`, `state`, `settled`, \
-                          `pollError`, `next` and a `note`; protocol_intent returns the \
+                          `pollError`, `next` and a `note` (`state` and `pollError` only \
+                          when at most 1 KiB each); protocol_intent returns the \
                           execution's state and each transaction's index, state and \
                           signature."
     )]
@@ -3681,7 +3684,9 @@ impl AreteMcp {
                           `state`, another execution's state) is a failed read. An intent over the \
                           512 KiB tool-result cap keeps its fields that are not lists or \
                           objects, each transaction's `index`, `state` and `signature`, and \
-                          a `note`."
+                          a `note`. A value over 1 KiB and the transactions after the \
+                          first 256 KiB of rows are left out too, as the `note` says; an \
+                          answer still over the cap keeps only `executionId` and a `note`."
     )]
     async fn protocol_intent(
         &self,
@@ -4973,6 +4978,54 @@ fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> 
     bounded_result(text)
 }
 
+/// Most bytes one value kept in a compact execution result may serialize
+/// to: an id, a state, a signature, a receipt URL and a status-read error
+/// are all shorter.
+const COMPACT_FIELD_BYTES: usize = 1024;
+
+/// Most bytes the transaction rows of a compact execution result may
+/// serialize to: half the cap, so the id, the other fields and the note fit
+/// beside them.
+const COMPACT_ROWS_BYTES: usize = MAX_RESPONSE_BYTES / 2;
+
+/// `value` when it serializes to at most [`COMPACT_FIELD_BYTES`].
+fn compact_value(value: &Value) -> Option<Value> {
+    // A string serializes to at least its own length: no need to write a
+    // long one out to measure it.
+    let fits = value
+        .as_str()
+        .is_none_or(|text| text.len() <= COMPACT_FIELD_BYTES)
+        && serde_json::to_string(value).is_ok_and(|text| text.len() <= COMPACT_FIELD_BYTES);
+    fits.then(|| value.clone())
+}
+
+/// The note's sentence naming the fields `cut` for their own size, if any.
+fn cut_note(cut: &[&str]) -> String {
+    if cut.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Left out as well, each being over {COMPACT_FIELD_BYTES} bytes: `{}`.",
+        cut.join("`, `")
+    )
+}
+
+/// `compact` when it fits the cap, else `minimal`: the execution id, at
+/// most a flag beside it, and a fixed note. The parts of `compact` this
+/// module bounds leave room for the id and the note, and `minimal` holds
+/// nothing else, so only an `executionId` that is itself within about a
+/// kilobyte of the cap is still refused for its size, like any other
+/// result. `protocol_submit` and `protocol_intent` were passed that id by
+/// their caller.
+fn compact_or_minimal(compact: &Value, minimal: &Value) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(compact)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    if text.len() <= MAX_RESPONSE_BYTES {
+        return bounded_result(text);
+    }
+    shaped_result(minimal)
+}
+
 /// The result of `protocol_submit` or `protocol_execute`. Once the submit
 /// was acknowledged (`settled` is set), the execution id must reach the
 /// caller whatever the size of the rest: over the cap, the answer keeps
@@ -4981,31 +5034,31 @@ fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> 
 /// it, instead of the size refusal, leaving out the transaction list and
 /// the simulation summary. The run's own `note` (what a replay or an
 /// answer for an unsettled run says to do) comes before the size notice.
+/// `state` and `pollError` come from the API, so each is kept only within
+/// [`COMPACT_FIELD_BYTES`]; when the answer is over the cap all the same,
+/// it is cut to the id, `settled`, the run's key and the do-not-resubmit
+/// guidance.
 fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string(result)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
     if text.len() <= MAX_RESPONSE_BYTES || result.get("settled").is_none() {
         return bounded_result(text);
     }
-    let notice = format!(
-        "The transactions and the other details were left out: the full result is {} bytes, \
-         over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. protocol_intent \
-         with this `executionId` returns its state and each transaction's index, state \
-         and signature.",
-        text.len()
-    );
     let mut compact = json!({
         "executionId": result["executionId"],
-        "state": result["state"],
         "settled": result["settled"],
-        "note": match result["note"].as_str() {
-            // A note that long is the oversized part itself.
-            Some(own) if own.len() <= MAX_RESPONSE_BYTES / 2 => format!("{own} {notice}"),
-            _ => notice,
-        },
     });
+    let mut cut = Vec::new();
+    for key in ["state", "pollError"] {
+        match result.get(key).map(compact_value) {
+            Some(Some(value)) => compact[key] = value,
+            Some(None) => cut.push(key),
+            None => {}
+        }
+    }
+    // What this server wrote itself, all of it short: its own `next`, the
+    // run's key and what marks a replayed answer.
     for key in [
-        "pollError",
         "next",
         "idempotencyKey",
         "replayed",
@@ -5016,7 +5069,38 @@ fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
             compact[key] = value.clone();
         }
     }
-    shaped_result(&compact)
+    let notice = format!(
+        "The transactions and the other details were left out: the full result is {} bytes, \
+         over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. protocol_intent \
+         with this `executionId` returns its state and each transaction's index, state \
+         and signature.{}",
+        text.len(),
+        cut_note(&cut)
+    );
+    compact["note"] = json!(match result["note"].as_str() {
+        // A note that long is the oversized part itself.
+        Some(own) if own.len() <= MAX_RESPONSE_BYTES / 2 => format!("{own} {notice}"),
+        _ => notice,
+    });
+    let key = result.get("idempotencyKey").and_then(compact_value);
+    let kept = match key {
+        Some(_) => "`executionId`, `settled` and `idempotencyKey`",
+        None => "`executionId` and `settled`",
+    };
+    let mut minimal = json!({
+        "executionId": result["executionId"],
+        "settled": result["settled"],
+        "note": format!(
+            "Only {kept} were kept: the rest does not fit the \
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result. The transactions were \
+             submitted: do not resubmit. Read the execution with protocol_intent and this \
+             `executionId`."
+        ),
+    });
+    if let Some(key) = key {
+        minimal["idempotencyKey"] = key;
+    }
+    compact_or_minimal(&compact, &minimal)
 }
 
 /// The result of `protocol_intent` or `dev_step`: what happened to an
@@ -5024,7 +5108,10 @@ fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
 /// dev step has already run). Over the cap, the answer keeps the fields
 /// that say what happened instead of the size refusal: the top-level
 /// fields that are not lists or objects, `wallet`, and each transaction's
-/// `index`, `state` and `signature`. `then` is added to the `note`.
+/// `index`, `state` and `signature`. Each of those values is kept only
+/// within [`COMPACT_FIELD_BYTES`] and the rows only up to
+/// [`COMPACT_ROWS_BYTES`]; when the answer is over the cap all the same,
+/// it is cut to the id. `then` is added to the `note`.
 fn execution_result(result: &Value, then: &str) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string(result)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -5034,34 +5121,82 @@ fn execution_result(result: &Value, then: &str) -> Result<CallToolResult, McpErr
     else {
         return bounded_result(text);
     };
-    let mut compact: serde_json::Map<String, Value> = fields
-        .iter()
-        .filter(|(key, value)| *key == "wallet" || !(value.is_array() || value.is_object()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    let id = fields.get("executionId");
+    let mut compact = serde_json::Map::new();
+    let mut cut = Vec::new();
+    for (key, value) in fields {
+        if key == "executionId" || (key != "wallet" && (value.is_array() || value.is_object())) {
+            continue;
+        }
+        match compact_value(value) {
+            Some(value) => {
+                compact.insert(key.clone(), value);
+            }
+            None => cut.push(key.as_str()),
+        }
+    }
+    if let Some(id) = id {
+        compact.insert("executionId".to_string(), id.clone());
+    }
+    let mut rows_note = String::new();
     if let Some(rows) = fields.get("transactions").and_then(Value::as_array) {
-        let rows = rows
-            .iter()
-            .map(|row| {
-                ["index", "state", "signature"]
-                    .into_iter()
-                    .filter_map(|key| Some((key.to_string(), row.get(key)?.clone())))
-                    .collect::<serde_json::Map<_, _>>()
-            })
-            .map(Value::Object)
-            .collect();
-        compact.insert("transactions".to_string(), Value::Array(rows));
+        let mut kept = Vec::new();
+        let (mut bytes, mut cut_values) = (0usize, 0usize);
+        for row in rows {
+            let mut kept_row = serde_json::Map::new();
+            let mut cut_here = 0;
+            for key in ["index", "state", "signature"] {
+                match row.get(key).map(compact_value) {
+                    Some(Some(value)) => {
+                        kept_row.insert(key.to_string(), value);
+                    }
+                    Some(None) => cut_here += 1,
+                    None => {}
+                }
+            }
+            let row = Value::Object(kept_row);
+            // Its length and the comma after it.
+            bytes += serde_json::to_string(&row).map_or(0, |row| row.len()) + 1;
+            if bytes > COMPACT_ROWS_BYTES {
+                break;
+            }
+            cut_values += cut_here;
+            kept.push(row);
+        }
+        if cut_values > 0 {
+            rows_note.push_str(&format!(
+                " {cut_values} `index`, `state` or `signature` value(s) of the transactions \
+                 were left out, each being over {COMPACT_FIELD_BYTES} bytes."
+            ));
+        }
+        if kept.len() < rows.len() {
+            rows_note.push_str(&format!(
+                " Only the first {} of {} transactions are listed.",
+                kept.len(),
+                rows.len()
+            ));
+        }
+        compact.insert("transactions".to_string(), Value::Array(kept));
     }
     compact.insert(
         "note".to_string(),
         json!(format!(
             "Each transaction keeps only its `index`, `state` and `signature`, and every other \
              list or object but `wallet` was left out: the full result is {} bytes, over the \
-             {MAX_RESPONSE_BYTES} byte limit for a single tool result.{then}",
-            text.len()
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result.{}{rows_note}{then}",
+            text.len(),
+            cut_note(&cut)
         )),
     );
-    shaped_result(&Value::Object(compact))
+    let minimal = json!({
+        "executionId": id,
+        "note": format!(
+            "Only `executionId` was kept: the rest does not fit the {MAX_RESPONSE_BYTES} byte \
+             limit for a single tool result. This answer does not say how the execution ended, \
+             so do not send its transactions again because of it.{then}"
+        ),
+    });
+    compact_or_minimal(&Value::Object(compact), &minimal)
 }
 
 /// Return reshaped text (a brief list, search page or vocabulary) only if it
@@ -6887,8 +7022,7 @@ mod explore_args_tests {
 
     /// An execution read back over the cap keeps what happened to it: its
     /// scalar fields and each transaction's `index`, `state` and
-    /// `signature`. Within the cap it is unchanged, and a compact answer
-    /// that is itself over the cap is still refused.
+    /// `signature`. Within the cap it is unchanged.
     #[test]
     fn an_oversized_execution_result_keeps_its_outcome() {
         let body = |answer: CallToolResult| -> Value {
@@ -6953,8 +7087,160 @@ mod explore_args_tests {
         );
         let note = compact["note"].as_str().unwrap();
         assert!(note.ends_with(" Do not run it again."), "{note}");
+    }
 
-        let refused = serde_json::json!({ "state": "x".repeat(MAX_RESPONSE_BYTES + 1) });
+    /// No part of an execution's result can cost the caller its id: a value
+    /// or a row list that is itself too large is left out and named in the
+    /// note, and a compact answer still over the cap is cut to the id and
+    /// the guidance. Only an id near the cap itself is refused. Results
+    /// within the cap are returned as they are, byte for byte.
+    #[test]
+    fn a_compact_execution_result_cannot_lose_the_execution() {
+        let text = |answer: CallToolResult| -> String {
+            let answer = serde_json::to_value(&answer).unwrap();
+            answer["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let body =
+            |answer: CallToolResult| -> Value { serde_json::from_str(&text(answer)).unwrap() };
+        let keys = |body: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let big = || "x".repeat(MAX_RESPONSE_BYTES);
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let submitted = |id: String, state: String, next: String| {
+            serde_json::json!({
+                "step": "tip",
+                "executionId": id,
+                "state": state,
+                "settled": false,
+                "transactions": [{ "index": 0, "state": "sent" }],
+                "pollError": "Reading execution e-1 failed (401 Unauthorized): {}",
+                "next": next,
+            })
+        };
+
+        let small = submitted("e-1".into(), "submitting".into(), next.into());
+        assert_eq!(
+            text(submitted_result(&small).unwrap()),
+            serde_json::to_string(&small).unwrap()
+        );
+
+        // An acknowledged submit whose `state` alone is over the cap.
+        let answer = body(submitted_result(&submitted("e-1".into(), big(), next.into())).unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["settled"], false);
+        assert_eq!(answer["next"], next);
+        assert_eq!(answer["pollError"], small["pollError"]);
+        assert!(answer.get("state").is_none(), "the state was kept");
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(" Left out as well, each being over 1024 bytes: `state`."),
+            "{note}"
+        );
+
+        // Still over the cap: only the id, `settled` and the guidance.
+        let long_id = "e".repeat(MAX_RESPONSE_BYTES - 1024);
+        for id in ["e-1".to_string(), long_id.clone()] {
+            let answer = body(submitted_result(&submitted(id.clone(), big(), big())).unwrap());
+            assert_eq!(keys(&answer), ["executionId", "note", "settled"]);
+            assert_eq!(answer["executionId"], id.as_str());
+            assert_eq!(answer["settled"], false);
+            let note = answer["note"].as_str().unwrap();
+            assert!(note.contains("do not resubmit"), "{note}");
+            assert!(note.contains("protocol_intent"), "{note}");
+        }
+        // Nothing can be cut from an id that is itself as large as the cap.
+        let err = submitted_result(&submitted(big(), big(), big())).unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
+
+        let intent = |state: String, signature: String, rows: usize, extra: usize| {
+            let mut intent = serde_json::json!({
+                "executionId": "e-1",
+                "state": state,
+                "instanceId": "i-1",
+                "transactions": (0..rows)
+                    .map(|index| serde_json::json!({ "index": index, "state": "confirmed",
+                        "signature": if index == 0 { signature.clone() } else { "s".repeat(88) } }))
+                    .collect::<Vec<_>>(),
+            });
+            for n in 0..extra {
+                intent[format!("field{n}")] = serde_json::json!("y".repeat(1000));
+            }
+            intent
+        };
+        let small = intent("completed".into(), "sig".into(), 2, 0);
+        assert_eq!(
+            text(execution_result(&small, "").unwrap()),
+            serde_json::to_string(&small).unwrap()
+        );
+
+        // An oversized scalar.
+        let answer = body(execution_result(&intent(big(), "sig".into(), 2, 0), "").unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["instanceId"], "i-1");
+        assert!(answer.get("state").is_none(), "the state was kept");
+        assert_eq!(answer["transactions"].as_array().unwrap().len(), 2);
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(" Left out as well, each being over 1024 bytes: `state`."),
+            "{note}"
+        );
+
+        // An oversized value in a row.
+        let answer = body(execution_result(&intent("completed".into(), big(), 2, 0), "").unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["state"], "completed");
+        assert_eq!(
+            answer["transactions"][0],
+            serde_json::json!({ "index": 0, "state": "confirmed" })
+        );
+        assert_eq!(answer["transactions"][1]["signature"], "s".repeat(88));
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(
+                " 1 `index`, `state` or `signature` value(s) of the transactions were left \
+                 out, each being over 1024 bytes."
+            ),
+            "{note}"
+        );
+
+        // So many rows that even cut down they are over the cap.
+        let many = intent("completed".into(), "sig".into(), 8000, 0);
+        let answer = execution_result(&many, " Then.").unwrap();
+        assert!(text(answer.clone()).len() <= MAX_RESPONSE_BYTES);
+        let answer = body(answer);
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["state"], "completed");
+        let listed = answer["transactions"].as_array().unwrap();
+        assert!(
+            listed.len() > 1000 && listed.len() < 8000,
+            "{}",
+            listed.len()
+        );
+        assert_eq!(listed[listed.len() - 1]["index"], listed.len() - 1);
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(&format!(
+                " Only the first {} of 8000 transactions are listed. Then.",
+                listed.len()
+            )),
+            "{note}"
+        );
+
+        // Still over the cap (a thousand fields, each within its bound):
+        // only the id and the guidance.
+        let wide = intent("completed".into(), "sig".into(), 2, 1000);
+        let answer = body(execution_result(&wide, " Then.").unwrap());
+        assert_eq!(keys(&answer), ["executionId", "note"]);
+        assert_eq!(answer["executionId"], "e-1");
+        let note = answer["note"].as_str().unwrap();
+        assert!(note.starts_with("Only `executionId` was kept"), "{note}");
+        assert!(note.ends_with(" Then."), "{note}");
+
+        let mut refused = wide;
+        refused["executionId"] = serde_json::json!(big());
         let err = execution_result(&refused, "").unwrap_err();
         assert!(err.message.contains("byte limit"), "{}", err.message);
     }
@@ -9401,6 +9687,12 @@ pub(crate) mod deadline_tests {
                 (200, submitted("e-big", "x".repeat(MAX_RESPONSE_BYTES)))
             } else if request.starts_with("POST /api/execution-intents/e-small/submit ") {
                 (200, submitted("e-small", "ok".into()))
+            } else if request.starts_with("POST /api/execution-intents/e-state/submit ") {
+                let state = "x".repeat(MAX_RESPONSE_BYTES);
+                (
+                    200,
+                    json!({ "executionId": "e-state", "state": state, "transactions": [] }),
+                )
             } else if read_again {
                 (
                     200,
@@ -9433,9 +9725,11 @@ pub(crate) mod deadline_tests {
         let note = body["note"].as_str().unwrap();
         assert!(note.contains("protocol_intent"), "{note}");
 
+        // Only the id, as the compact answer says: the submit remembered
+        // the deployment it was sent to.
         let read = json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
             "name": "protocol_intent",
-            "arguments": {"executionId": "e-big", "deployment": "d-1"},
+            "arguments": {"executionId": "e-big"},
         }});
         session.send(&read.to_string()).await;
         let answer = session.reply(19).await;
@@ -9460,6 +9754,17 @@ pub(crate) mod deadline_tests {
         assert_eq!(body["executionId"], json!("e-small"), "{body}");
         assert_eq!(body["transactions"][0]["logs"], json!("ok"), "{body}");
         assert!(body.get("note").is_none(), "{body}");
+
+        // Here a `state` that is no intent state, an oversized one included,
+        // does not show the submit taken: the outcome is unknown, the error
+        // still names the execution, and it does not repeat the answer whole.
+        session.send(&submit_call(20, "e-state")).await;
+        let answer = session.reply(20).await;
+        let data = &answer["error"]["data"];
+        assert_eq!(data["code"], json!("submit-outcome-unknown"), "{answer}");
+        assert_eq!(data["executionId"], json!("e-state"), "{answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.len() < 8 * 1024, "{} bytes", message.len());
     }
 
     /// A read tool whose registry answer asks for a claim link mints one

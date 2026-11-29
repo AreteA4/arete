@@ -249,7 +249,11 @@ No tool call waits on the network forever. Two bounds apply:
   keeps its fields that are not lists or objects (and `wallet`), each
   transaction's `index`, `state` and `signature`, and a `note`, with the
   other per-transaction details left out. The simulation summary is not
-  kept.
+  kept. In these compact answers a value that is itself over 1 KiB (a
+  `state`, say) is left out and the transactions are listed only up to
+  256 KiB of rows, as the `note` says; an answer still over the cap keeps
+  only `executionId`, `settled` for a submit, and a `note` that says not to
+  send the transactions again.
   `dev_step` settles any answer to its submit that is not a 2xx (a 4xx
   included), a 2xx that names no state for its execution or whose body
   cannot be read to its end, and a submit request that fails in transit,

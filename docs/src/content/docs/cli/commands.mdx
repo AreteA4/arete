@@ -561,7 +561,10 @@ execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
 `settled`, `pollError`, `next` and a `note`; `protocol_intent` then returns its
 state and each transaction's index, state and signature. A `protocol_intent` or
 `dev_step` result over the cap keeps its fields that are not lists or objects,
-each transaction's `index`, `state` and `signature`, and a `note`.
+each transaction's `index`, `state` and `signature`, and a `note`. In these
+compact answers a value over 1 KiB and the transactions after the first 256 KiB
+of rows are left out, as the `note` says; an answer still over the cap keeps
+only `executionId` (and `settled`) and a `note`.
 `dev_step` settles a submit whose answer is lost the same way (a 4xx, a 2xx
 whose body breaks off and a request that fails in transit included); when the
 read does
