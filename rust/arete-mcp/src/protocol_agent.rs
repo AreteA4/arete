@@ -100,8 +100,9 @@ struct Remembered {
 /// with anything but a 2xx that names its execution taken, and one read
 /// did not show the API took the
 /// transactions. A read that shows the execution `prepared` does not rule
-/// that out, so the safe ways on are the same signed bytes again, which
-/// cannot land twice, or waiting until the execution is `expired`.
+/// that out, so the safe way on is the same signed bytes again, which
+/// cannot land twice. Neither a 404 nor `expired` makes a new run of the
+/// step safe: neither shows that the transactions did not land.
 #[derive(Debug)]
 pub struct MaybeSubmitted {
     pub execution_id: String,
@@ -150,9 +151,11 @@ impl std::fmt::Display for MaybeSubmitted {
                  `idempotencyKey` resends them itself, and a new run needs a new \
                  `idempotencyKey`; restarting a4 mcp clears that guard: after a restart, a \
                  run would prepare and sign a new execution. If the execution can no longer \
-                 be read, the step stays reserved (a 404 never frees it): check the \
-                 transactions' signatures on chain, and restart a4 mcp to run the step again \
-                 in this session."
+                 be read, the step stays reserved (a 404 never frees it), and protocol_submit \
+                 for an execution this session sent reads it first and sends nothing when \
+                 that read fails: check the transactions' signatures on chain; only if none \
+                 landed and none can still land, restart a4 mcp, and then run the step again \
+                 or resend them with protocol_submit."
             )?;
         }
         Ok(())
@@ -1713,11 +1716,12 @@ impl ProtocolAgent {
                              protocol_intent, or protocol_submit with its signed \
                              transactions, shows it final, the step is free for other calls. \
                              If that execution can no longer be read, the step stays reserved \
-                             (a 404 never frees it): resend its signed transactions with \
-                             protocol_submit if you have them, check their signatures on \
-                             chain, and restart a4 mcp to run the step again in this session, \
-                             only after checking that execution {execution}'s transactions \
-                             did not land (`expired` alone does not show that).",
+                             (a 404 never frees it), and protocol_submit for an execution this \
+                             session sent reads it first and sends nothing when that read \
+                             fails: check its transactions' signatures on chain; only if none \
+                             landed and none can still land (`expired` alone does not show \
+                             that), restart a4 mcp, and then run the step again or resend its \
+                             signed transactions with protocol_submit.",
                             call.step, run.args, run.key
                         ),
                         execution_id,

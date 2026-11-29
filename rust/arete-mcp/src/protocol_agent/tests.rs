@@ -1241,8 +1241,10 @@ fn unknown_guidance(execution: &str, expires_at: &str, execute: bool) -> String 
              `idempotencyKey` resends them itself, and a new run needs a new `idempotencyKey`; \
              restarting a4 mcp clears that guard: after a restart, a run would prepare and \
              sign a new execution. If the execution can no longer be read, the step stays \
-             reserved (a 404 never frees it): check the transactions' signatures on chain, \
-             and restart a4 mcp to run the step again in this session.",
+             reserved (a 404 never frees it), and protocol_submit for an execution this \
+             session sent reads it first and sends nothing when that read fails: check the \
+             transactions' signatures on chain; only if none landed and none can still land, \
+             restart a4 mcp, and then run the step again or resend them with protocol_submit.",
         );
     }
     text
@@ -2896,6 +2898,15 @@ async fn another_executions_answer_never_frees_a_run() {
         let poll_error = waited["pollError"].as_str().unwrap_or_default();
         assert!(poll_error.contains(why), "{case}: {waited}");
         reserved(&agent, &case);
+        // A retry with the run's key reads first, gets the same answer and
+        // prepares and sends nothing.
+        let error = exec(&agent, &keyed, None).await.unwrap_err();
+        let unknown = error
+            .downcast_ref::<MaybeSubmitted>()
+            .unwrap_or_else(|| panic!("{case}: {error:#}"));
+        assert_eq!(unknown.execution_id, "e-1", "{case}");
+        reserved(&agent, &case);
+        assert_eq!(sent(&state, "POST", "/submit").len(), 1, "{case}");
 
         // The submit's answer and the settle read after it.
         restart(&state);
@@ -3058,9 +3069,9 @@ async fn running_protocol_submit_again_sends_an_execution_once() {
 /// transactions with protocol_submit, from `signedTransactions` in
 /// protocol_execute's error or from the external signer's own, never
 /// prepares a second execution, and every submit carries the same bytes.
-/// So do duplicate protocol_submit calls in parallel. Waiting until the
-/// execution is `expired` is the other way: only then does a fresh run
-/// prepare anew.
+/// So do duplicate protocol_submit calls in parallel. Nothing else guards
+/// the step after a restart: a fresh agent holds no run, so its
+/// protocol_execute prepares anew whatever the earlier execution's state.
 #[tokio::test]
 async fn after_a_restart_the_safe_way_on_sends_no_second_transaction() {
     let (origin, state) = mock_api();
@@ -3138,7 +3149,10 @@ async fn after_a_restart_the_safe_way_on_sends_no_second_transaction() {
     assert_eq!(same_bytes(&state), 4);
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
 
-    // Expired: it can no longer land, so a fresh run is a new execution.
+    // A fresh agent holds no run, so its run is a new execution, here after
+    // a read showed the earlier one `expired`. That read alone does not
+    // show the earlier transactions did not land; that check is the
+    // caller's.
     restart(&state);
     state.lock().unwrap().intent_answer = Some(taken("expired"));
     let fresh = signing_agent(dir.path(), &origin);
@@ -3231,10 +3245,11 @@ async fn a_step_in_flight_is_prepared_and_sent_once() {
              to answer for that execution; once that answer, protocol_intent, or \
              protocol_submit with its signed transactions, shows it final, the step is free \
              for other calls. If that execution can no longer be read, the step stays reserved \
-             (a 404 never frees it): resend its signed transactions with protocol_submit if you \
-             have them, check their signatures on chain, and restart a4 mcp to run the step \
-             again in this session, only after checking that execution e-1's transactions did \
-             not land (`expired` alone does not show that)."
+             (a 404 never frees it), and protocol_submit for an execution this session sent \
+             reads it first and sends nothing when that read fails: check its transactions' \
+             signatures on chain; only if none landed and none can still land (`expired` alone \
+             does not show that), restart a4 mcp, and then run the step again or resend its \
+             signed transactions with protocol_submit."
         )
     );
     // The same args under another key are another operation too.
@@ -3387,7 +3402,10 @@ async fn a_4xx_to_a_submit_is_a_refusal_only_when_it_says_not_submitted() {
     assert_eq!(sent(&state, "POST", "/prepare").len(), 1);
     assert_eq!(sent(&state, "POST", "/submit").len(), 1);
 
-    // The documented signal that nothing was taken: refused, the step free.
+    // The marker with which an answer says nothing was taken (the
+    // transaction relay's own; the protocol API's client types do not have
+    // it), followed by a read that shows the execution still `prepared`:
+    // refused, the step free.
     for refusal in [
         json!({ "code": "intent-invalid", "submissionState": "not_submitted" }),
         json!({ "error": { "code": "intent-invalid", "submissionState": "not_submitted" } }),

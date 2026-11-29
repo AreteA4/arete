@@ -418,10 +418,12 @@ within one `a4 mcp` session.
   without its key, runs the step again.
 - A run whose execution can no longer be read stays unsettled, since no
   `404` frees it: the API answers `404` for any execution the session may
-  not read, and a gateway can answer one too. To get out, resend the same
-  signed transactions with `protocol_submit` if you have them, check their
-  signatures on chain, and restart `a4 mcp` to run the step again in that
-  session. Reads are matched by deployment id and execution id, the
+  not read, and a gateway can answer one too. While that read fails,
+  `protocol_submit` for an execution that session sent sends nothing
+  (point 4). To get out, check the transactions' signatures on chain; only
+  if none landed and none can still land, restart `a4 mcp`, and then run
+  the step again or resend the same signed transactions with
+  `protocol_submit`. Reads are matched by deployment id and execution id, the
   answer's own `executionId` included.
 - A submit the API refused with a 4xx that does not say
   `"submissionState": "not_submitted"` is an unknown outcome like any

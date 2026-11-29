@@ -449,7 +449,10 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            bail!("Reading execution {execution_id} failed ({status}): {body}");
+            bail!(
+                "Reading execution {execution_id} failed ({status}): {}",
+                bounded_body(&body)
+            );
         }
         if intent_state(&body).is_some() {
             if let Some(why) = other_execution(&body, execution_id) {

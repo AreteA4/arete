@@ -3747,10 +3747,13 @@ impl AreteMcp {
                           protocol_submit), a matching call answers for that execution \
                           (`note` says so) and any other is refused with `step-unsettled`, \
                           until that answer, protocol_intent or protocol_submit shows the \
-                          execution final; a 404 never frees the step, so when the execution \
-                          can no longer be read, resend the `signedTransactions` with \
-                          protocol_submit if you have them, check their signatures on chain, \
-                          and restart a4 mcp to run the step again in this session. A \
+                          execution final. A 404 never frees the step, and protocol_submit \
+                          for an execution this session sent reads it first and sends \
+                          nothing when that read fails. So when the execution can no longer \
+                          be read, check its transactions' signatures on chain; only if none \
+                          landed and none can still land, restart a4 mcp, and then run the \
+                          step again or resend the `signedTransactions` with \
+                          protocol_submit. A \
                           run that completed, or that ended `chain_failed`, `expired` or \
                           `rejected` unless its final status reports every transaction it \
                           signed failed on chain, is held until its `expiresAt`, for at \

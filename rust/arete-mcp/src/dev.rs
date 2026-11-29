@@ -2390,8 +2390,9 @@ mod tests {
 
     /// Any 5xx, 408 or 429 answer to a submit, coded or not, is settled
     /// with one read: taken, the step completes; otherwise the error says
-    /// why the read did not settle it and to wait for the execution to
-    /// settle or expire, since a `prepared` read does not rule out that it
+    /// why the read did not settle it and to check the outcome of the
+    /// execution's transactions before running the step again, since a
+    /// `prepared` read does not rule out that it
     /// was taken. Only a body that says `not_submitted`, followed by a read
     /// that shows the execution still `prepared`, is a plain refusal.
     #[tokio::test]
