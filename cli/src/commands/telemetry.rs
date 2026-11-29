@@ -55,6 +55,23 @@ pub fn status() -> Result<()> {
         "  Install source: {}",
         telemetry::install_source_label().dimmed()
     );
+    println!("  Run target: {}", telemetry::run_target_label().dimmed());
+    if let Some(client) = telemetry::client_tag() {
+        let raw = std::env::var(telemetry::CLIENT_ENV).ok();
+        if raw.as_deref() == Some(client.as_str()) {
+            println!("  Client: {}", client.dimmed());
+        } else {
+            println!(
+                "  Client: {} {}",
+                client.dimmed(),
+                format!(
+                    "({} is not a valid label; sent as unknown)",
+                    telemetry::CLIENT_ENV
+                )
+                .yellow()
+            );
+        }
+    }
 
     println!();
     println!("  Learn more: {}", telemetry::TELEMETRY_DOCS_URL.cyan());

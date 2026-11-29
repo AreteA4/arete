@@ -1207,6 +1207,7 @@ fn main() {
         result.is_ok(),
         error_code.as_deref(),
         start.elapsed(),
+        typed_subcommand_path().as_deref(),
         None,
     );
     if let Err(error) = result.as_ref() {
@@ -1331,6 +1332,36 @@ fn typed_subcommand() -> Option<String> {
         .ok()?;
     let (_, command) = matches.subcommand()?;
     command.subcommand_name().map(str::to_string)
+}
+
+/// The subcommands this process was asked to run below the top-level command,
+/// joined by `.` (`rules.validate` for `a4 sandbox rules validate ...`).
+fn typed_subcommand_path() -> Option<String> {
+    let mut command = Cli::command();
+    let matches = command.try_get_matches_from_mut(std::env::args_os()).ok()?;
+    subcommand_path(&command, &matches)
+}
+
+/// Walks `matches` down `command`, keeping only the subcommand names the
+/// command defines: it stops at an external or free-form name, and never
+/// reads an argument value.
+fn subcommand_path(command: &clap::Command, matches: &clap::ArgMatches) -> Option<String> {
+    fn defined<'a>(command: &'a clap::Command, name: &str) -> Option<&'a clap::Command> {
+        command
+            .get_subcommands()
+            .find(|subcommand| subcommand.get_name() == name)
+    }
+    let (name, mut matches) = matches.subcommand()?;
+    let mut command = defined(command, name)?;
+    let mut path: Vec<&str> = Vec::new();
+    while let Some((name, below)) = matches.subcommand() {
+        let Some(subcommand) = defined(command, name) else {
+            break;
+        };
+        path.push(subcommand.get_name());
+        (command, matches) = (subcommand, below);
+    }
+    (!path.is_empty()).then(|| path.join("."))
 }
 
 fn command_name(cmd: &Commands) -> &'static str {
@@ -3329,5 +3360,32 @@ mod tests {
             }
             _ => panic!("expected create-publishable"),
         }
+    }
+
+    #[test]
+    fn subcommand_path_names_only_defined_subcommands() {
+        let path = |args: &[&str]| {
+            let mut command = Cli::command();
+            let matches = command
+                .try_get_matches_from_mut(args)
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            subcommand_path(&command, &matches)
+        };
+        assert_eq!(path(&["a4"]), None);
+        assert_eq!(path(&["a4", "doctor"]), None);
+        assert_eq!(
+            path(&["a4", "telemetry", "status"]).as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            path(&["a4", "--json", "sandbox", "rules", "validate", "rules.json"]).as_deref(),
+            Some("rules.validate")
+        );
+        // An argument value is never part of the path, even one that names a
+        // subcommand elsewhere.
+        assert_eq!(
+            path(&["a4", "dev", "instance", "list"]).as_deref(),
+            Some("instance")
+        );
     }
 }

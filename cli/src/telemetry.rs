@@ -26,6 +26,15 @@
 //! still sent. Filter them in PostHog with `install_source != agent`, and
 //! combine with `is_ci = false` when a board should show only non-CI events.
 //!
+//! Every event also carries `run_target`: `hosted`, `local` or `custom`,
+//! classified from the API URL this process uses. The URL and its host are
+//! never sent. A tool that drives the CLI can set `ARETE_TELEMETRY_CLIENT`
+//! to a label (`^[a-z0-9][a-z0-9_-]{0,63}$`); events then carry it as
+//! `client`, and any other non-empty value is sent as `unknown`.
+//! `command_executed` carries `subcommand`: the names of the subcommands
+//! below the top-level command, joined by `.` (`rules.validate`). Only names
+//! the CLI defines, never an argument value.
+//!
 //! The PostHog project key is the public write-only `phc_` key already
 //! embedded below. Do not rotate it here.
 
@@ -245,6 +254,85 @@ fn config_path() -> PathBuf {
 /// to a non-empty, non-false value. The values themselves are never sent.
 pub fn in_ci() -> bool {
     ci_signaled(|key| std::env::var(key).ok())
+}
+
+pub const CLIENT_ENV: &str = "ARETE_TELEMETRY_CLIENT";
+
+/// The `client` tag of this process: the label in `ARETE_TELEMETRY_CLIENT`,
+/// `unknown` when the value is not a label, `None` when unset or empty.
+pub fn client_tag() -> Option<String> {
+    client_label(|key| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
+}
+
+fn client_label(mut var: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let value = var(CLIENT_ENV).filter(|value| !value.is_empty())?;
+    Some(if is_label(&value, false) {
+        value
+    } else {
+        "unknown".to_string()
+    })
+}
+
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`, with `.` also allowed after the first
+/// character when `dots` is set.
+fn is_label(value: &str, dots: bool) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'_' | b'-')
+                || (dots && *byte == b'.')
+        })
+}
+
+/// `hosted`, `local` or `custom` for the API URL this process uses.
+pub fn run_target_label() -> &'static str {
+    classify_run_target(&crate::config::get_api_url(None))
+}
+
+fn classify_run_target(api_url: &str) -> &'static str {
+    use std::net::IpAddr;
+    use url::Host;
+
+    let Ok(url) = url::Url::parse(api_url.trim()) else {
+        return "custom";
+    };
+    let local_ip = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+    };
+    let local = match url.host() {
+        Some(Host::Ipv4(ip)) => local_ip(ip.into()),
+        Some(Host::Ipv6(ip)) => local_ip(ip.into()),
+        Some(Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host == "api.arete.run" {
+                return "hosted";
+            }
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "host.docker.internal"
+                || host.ends_with(".local")
+                || host.parse().is_ok_and(local_ip)
+        }
+        None => false,
+    };
+    if local {
+        "local"
+    } else {
+        "custom"
+    }
 }
 
 fn ci_signaled(mut var: impl FnMut(&str) -> Option<String>) -> bool {
@@ -565,6 +653,18 @@ pub struct TelemetryEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_scope: Option<String>,
 
+    /// Subcommand path below `command` (`rules.validate`), on
+    /// `command_executed`. Only names the CLI defines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+
+    /// Label of the tool driving the CLI, from `ARETE_TELEMETRY_CLIENT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+
+    /// `hosted`, `local` or `custom`. Never the API URL or its host.
+    pub run_target: String,
+
     /// `curl`, `npm`, `cargo`, `agent`, or `unknown`.
     pub install_source: String,
 
@@ -599,6 +699,7 @@ struct Capture<'a> {
     stack_scope: Option<&'a str>,
     deployment_status: Option<&'a str>,
     mcp_scope: Option<&'a str>,
+    subcommand: Option<&'a str>,
 }
 
 fn capture(spec: Capture<'_>) {
@@ -610,6 +711,7 @@ fn capture(spec: Capture<'_>) {
     if identity.opted_out {
         return;
     }
+    let client = client_tag();
     if identity.emit_first_run {
         spawn_send(build_event(
             &identity.anonymous_id,
@@ -624,15 +726,17 @@ fn capture(spec: Capture<'_>) {
                 stack_scope: None,
                 deployment_status: None,
                 mcp_scope: None,
+                subcommand: None,
             },
+            client.clone(),
         ));
     }
     if spec.event != "first_run" {
-        spawn_send(build_event(&identity.anonymous_id, spec));
+        spawn_send(build_event(&identity.anonymous_id, spec, client));
     }
 }
 
-fn build_event(anonymous_id: &str, spec: Capture<'_>) -> TelemetryEvent {
+fn build_event(anonymous_id: &str, spec: Capture<'_>, client: Option<String>) -> TelemetryEvent {
     let reason = spec
         .reason
         .map(sanitize_reason)
@@ -651,6 +755,12 @@ fn build_event(anonymous_id: &str, spec: Capture<'_>) -> TelemetryEvent {
         stack_scope: spec.stack_scope.and_then(sanitize_scope),
         deployment_status: spec.deployment_status.map(sanitize_deployment_status),
         mcp_scope: spec.mcp_scope.and_then(sanitize_mcp_scope),
+        subcommand: spec
+            .subcommand
+            .filter(|path| is_label(path, true))
+            .map(str::to_string),
+        client,
+        run_target: run_target_label().to_string(),
         install_source: install_source_label().to_string(),
         is_ci: in_ci(),
         anonymous_id: anonymous_id.to_string(),
@@ -737,6 +847,7 @@ pub fn record_command(
     success: bool,
     error_code: Option<&str>,
     duration: Duration,
+    subcommand: Option<&str>,
     extra: Option<HashMap<String, String>>,
 ) {
     let template = extra
@@ -756,6 +867,7 @@ pub fn record_command(
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand,
     });
 }
 
@@ -771,6 +883,7 @@ pub fn record_first_run() {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -788,6 +901,7 @@ pub fn record_template_selected(template: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -804,6 +918,7 @@ pub fn record_create_completed(template: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -822,6 +937,7 @@ pub fn record_create_failed(template: Option<&str>, reason: &str, duration: Dura
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -839,6 +955,7 @@ pub fn record_stack_deployed(scope: &str, duration: Duration) {
         stack_scope: Some(scope),
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -855,6 +972,7 @@ pub fn record_up_failed(reason: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -872,6 +990,7 @@ pub fn record_protocol_deployed(status: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: Some(status),
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -888,6 +1007,7 @@ pub fn record_mcp_connected(scope: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: Some(scope),
+        subcommand: None,
     });
 }
 
@@ -904,6 +1024,7 @@ pub fn record_sdk_generated(language: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -960,6 +1081,9 @@ fn scrub_event(event: &TelemetryEvent) -> TelemetryEvent {
     event.stack_scope = event.stack_scope.as_deref().map(scrub_text);
     event.deployment_status = event.deployment_status.as_deref().map(scrub_text);
     event.mcp_scope = event.mcp_scope.as_deref().map(scrub_text);
+    event.subcommand = event.subcommand.as_deref().map(scrub_text);
+    event.client = event.client.as_deref().map(scrub_text);
+    event.run_target = scrub_text(&event.run_target);
     event.install_source = scrub_text(&event.install_source);
     event
 }
@@ -1066,6 +1190,9 @@ mod tests {
             stack_scope: None,
             deployment_status: None,
             mcp_scope: None,
+            subcommand: Some("/home/jane/sub".to_string()),
+            client: Some("jane@example.com".to_string()),
+            run_target: "hosted".to_string(),
             install_source: "unknown".to_string(),
             is_ci: false,
             anonymous_id: "test-id".to_string(),
@@ -1246,5 +1373,126 @@ mod tests {
         assert!(!parsed.first_run_recorded);
         assert_eq!(parsed.anonymous_id.as_deref(), Some("abc"));
         assert!(!should_emit_first_run(parsed.anonymous_id.as_deref()));
+    }
+
+    #[test]
+    fn scrub_event_covers_the_tag_fields() {
+        let scrubbed = scrub_event(&sample_event());
+        assert!(!scrubbed.subcommand.unwrap().contains("jane"));
+        assert!(!scrubbed.client.unwrap().contains("jane"));
+        assert_eq!(scrubbed.run_target, "hosted");
+    }
+
+    #[test]
+    fn client_label_accepts_only_labels() {
+        let label = |value: Option<&str>| {
+            client_label(|key| {
+                assert_eq!(key, CLIENT_ENV);
+                value.map(str::to_string)
+            })
+        };
+        assert_eq!(label(None), None);
+        assert_eq!(label(Some("")), None);
+        for valid in ["platform-sdk-install", "a", "0_x-1", &"a".repeat(64)] {
+            assert_eq!(label(Some(valid)).as_deref(), Some(valid));
+        }
+        for invalid in [
+            "Platform",
+            "sdk install",
+            "jane@example.com",
+            "/home/jane/tool",
+            "a.b",
+            "-lead",
+            " ",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(
+                label(Some(invalid)).as_deref(),
+                Some("unknown"),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_target_classifies_api_urls() {
+        for (url, expected) in [
+            ("https://api.arete.run", "hosted"),
+            ("https://API.arete.run:443/v1", "hosted"),
+            ("http://localhost:3000", "local"),
+            ("http://api.localhost:3000", "local"),
+            ("http://127.0.0.1:3000", "local"),
+            ("http://[::1]:3000", "local"),
+            ("http://[::ffff:127.0.0.1]:3000", "local"),
+            ("http://192.168.1.20:3000", "local"),
+            ("http://10.0.0.5", "local"),
+            ("http://169.254.10.1", "local"),
+            ("http://0.0.0.0:3000", "local"),
+            ("http://[::]:3000", "local"),
+            ("http://[fd00::1]:3000", "local"),
+            ("http://[fe80::1]:3000", "local"),
+            ("http://host.docker.internal:3000", "local"),
+            ("http://devbox.local:3000", "local"),
+            ("https://staging.arete.run", "custom"),
+            ("https://api.arete.run.example.com", "custom"),
+            ("https://notlocalhost", "custom"),
+            ("https://8.8.8.8", "custom"),
+            ("https://[2001:db8::1]", "custom"),
+            ("localhost:3000", "custom"),
+            ("not a url", "custom"),
+            ("", "custom"),
+        ] {
+            assert_eq!(classify_run_target(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn command_event_json_carries_the_tags() {
+        let spec = |event: &'static str, subcommand| Capture {
+            event,
+            command: "sandbox",
+            success: true,
+            error_code: None,
+            duration: Duration::ZERO,
+            template: None,
+            reason: None,
+            stack_scope: None,
+            deployment_status: None,
+            mcp_scope: None,
+            subcommand,
+        };
+        let json = |event: TelemetryEvent| serde_json::to_value(event).unwrap();
+
+        let tagged = json(build_event(
+            "id",
+            spec("command_executed", Some("rules.validate")),
+            Some("platform-sdk-install".to_string()),
+        ));
+        assert_eq!(tagged["command"], "sandbox");
+        assert_eq!(tagged["subcommand"], "rules.validate");
+        assert_eq!(tagged["client"], "platform-sdk-install");
+        // Other tests set the API URL, so only the closed set is asserted.
+        let targets = ["hosted", "local", "custom"];
+        assert!(targets.contains(&tagged["run_target"].as_str().unwrap()));
+        assert_eq!(tagged["install_source"], install_source_label());
+        assert!(tagged["is_ci"].is_boolean());
+
+        let plain = json(build_event(
+            "id",
+            spec("command_executed", Some("rules.validate")),
+            None,
+        ));
+        assert!(plain.get("client").is_none());
+
+        let unfit = json(build_event(
+            "id",
+            spec("command_executed", Some("Not A Label")),
+            None,
+        ));
+        assert!(unfit.get("subcommand").is_none());
+
+        let other = json(build_event("id", spec("first_run", None), None));
+        assert!(other.get("subcommand").is_none());
+        assert!(targets.contains(&other["run_target"].as_str().unwrap()));
     }
 }
