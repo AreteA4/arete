@@ -478,7 +478,10 @@ return is held to 512 KiB: a larger one is refused, with its size and how to
 make it smaller. That is `select`, a filter or a smaller `limit` for
 `query_entities`, a smaller `n` for `get_recent`, and `query_entities` in
 place of a `get_entity` (with `select`) or a `list_entities` (with a filter
-and a smaller `limit`) that is too large.
+and a smaller `limit`) that is too large. They read the cache in place and
+copy only the rows they return: a read stops at its `limit` or `n`, and one
+whose rows pass 512 KiB stops there and reports the size as "more than" the
+limit rather than read the rest.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the

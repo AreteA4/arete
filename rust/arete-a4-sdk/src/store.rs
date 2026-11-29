@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock as StdRwLock};
 use tokio::sync::{broadcast, watch, RwLock};
 
@@ -1129,6 +1130,47 @@ impl SharedStore {
             .unwrap_or_default()
     }
 
+    /// Visit a subscription's entities where they are stored, in the order
+    /// [`Self::list_for_subscription`] returns them, until `visit` breaks.
+    /// Returns how many entities the subscription holds, visited or not.
+    ///
+    /// Nothing is cloned. `visit` runs under the store's read lock, so it
+    /// must be quick and must not call back into the store; frames wait to
+    /// be applied until it returns. An unknown subscription has no entities.
+    pub async fn visit_subscription(
+        &self,
+        subscription_id: &str,
+        visit: impl FnMut(&str, &Value) -> ControlFlow<()>,
+    ) -> usize {
+        let state = self.state.read().await;
+        visit_query_raw(&state, subscription_id, visit)
+    }
+
+    /// Visit a subscription's membership in the order
+    /// [`Self::keys_for_subscription`] returns it, with each member's entity
+    /// if the view holds one, until `visit` breaks. Returns the size of the
+    /// membership. Unlike [`Self::visit_subscription`] this never sorts, so
+    /// it is the cheap way to read keys or look one member up.
+    ///
+    /// `visit` runs under the store's read lock, as there.
+    pub async fn visit_subscription_members(
+        &self,
+        subscription_id: &str,
+        mut visit: impl FnMut(&str, Option<&Value>) -> ControlFlow<()>,
+    ) -> usize {
+        let state = self.state.read().await;
+        let Some(query) = state.queries.get(subscription_id) else {
+            return 0;
+        };
+        let view = state.views.get(&query.effective_query.view);
+        for key in &query.membership {
+            if visit(key, view.and_then(|view| view.entities.get(key))).is_break() {
+                break;
+            }
+        }
+        query.membership.len()
+    }
+
     pub fn get_for_query_sync<T: DeserializeOwned>(
         &self,
         query: &SubscriptionQuery,
@@ -1258,48 +1300,73 @@ impl SharedStore {
 }
 
 fn list_query_raw(state: &StoreState, subscription_id: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    visit_query_raw(state, subscription_id, |_, value| {
+        rows.push(value.clone());
+        ControlFlow::Continue(())
+    });
+    rows
+}
+
+/// Call `visit` with each entity of a subscription, in the subscription's
+/// order, until it breaks; returns how many entities there are. A sorted
+/// subscription is ordered through references, so no entity is copied.
+fn visit_query_raw<'a>(
+    state: &'a StoreState,
+    subscription_id: &str,
+    mut visit: impl FnMut(&'a str, &'a Value) -> ControlFlow<()>,
+) -> usize {
     let Some(query) = state.queries.get(subscription_id) else {
-        return Vec::new();
+        return 0;
     };
     let Some(view) = state.views.get(&query.effective_query.view) else {
-        return Vec::new();
+        return 0;
+    };
+    let members = query
+        .membership
+        .iter()
+        .filter_map(|key| view.entities.get(key).map(|value| (key.as_str(), value)));
+    let Some(sort) = &query.sort else {
+        let mut total = 0;
+        let mut visiting = true;
+        for (key, value) in members {
+            total += 1;
+            visiting = visiting && visit(key, value).is_continue();
+        }
+        return total;
     };
     // Entity keys are decorated with their collation key: it is recomputed on
     // every comparison otherwise, and the tie-break consults it constantly.
-    let mut rows: Vec<(CollationKey, Value)> = query
-        .membership
-        .iter()
-        .filter_map(|key| {
-            view.entities
-                .get(key)
-                .cloned()
-                .map(|value| (collation_key(key), value))
-        })
+    let mut rows: Vec<(CollationKey, &str, &Value)> = members
+        .map(|(key, value)| (collation_key(key), key, value))
         .collect();
-    if let Some(sort) = &query.sort {
-        rows.sort_by(|(left_key, left), (right_key, right)| {
-            let left_value = ranked_value(left, &sort.field);
-            let right_value = ranked_value(right, &sort.field);
-            let order = match (left_value, right_value) {
-                // No sort value: after every ranked entity in both
-                // directions (canonical §5); `desc` does not flip it.
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(_), Some(_)) => {
-                    let order = compare_at_path(left, right, &sort.field);
-                    match sort.order {
-                        SortOrder::Asc => order,
-                        SortOrder::Desc => order.reverse(),
-                    }
+    rows.sort_by(|(left_key, _, left), (right_key, _, right)| {
+        let left_value = ranked_value(left, &sort.field);
+        let right_value = ranked_value(right, &sort.field);
+        let order = match (left_value, right_value) {
+            // No sort value: after every ranked entity in both
+            // directions (canonical §5); `desc` does not flip it.
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(_), Some(_)) => {
+                let order = compare_at_path(left, right, &sort.field);
+                match sort.order {
+                    SortOrder::Asc => order,
+                    SortOrder::Desc => order.reverse(),
                 }
-            };
-            // query-store.ts:387 breaks ties on the entity key with
-            // `localeCompare`, ascending, *after* the desc negation.
-            order.then_with(|| left_key.cmp(right_key))
-        });
+            }
+        };
+        // query-store.ts:387 breaks ties on the entity key with
+        // `localeCompare`, ascending, *after* the desc negation.
+        order.then_with(|| left_key.cmp(right_key))
+    });
+    for &(_, key, value) in &rows {
+        if visit(key, value).is_break() {
+            break;
+        }
     }
-    rows.into_iter().map(|(_, value)| value).collect()
+    rows.len()
 }
 
 fn compare_at_path(left: &Value, right: &Value, path: &[String]) -> Ordering {
@@ -2149,6 +2216,101 @@ mod tests {
             ),
             Ordering::Less,
         );
+    }
+
+    /// `visit_subscription` reads the entities `list_for_subscription`
+    /// copies, in the same order, stops when told to, and still reports how
+    /// many there are. For a sorted subscription and an unsorted one.
+    #[tokio::test]
+    async fn visiting_a_subscription_follows_its_order_and_stops_when_told() {
+        let (sorted, sorted_id) = store_with_sorted_list(
+            &["Zap1", "aBc1", "Bqq", "apple"],
+            SortConfig {
+                field: vec!["rank".to_string()],
+                order: SortOrder::Asc,
+            },
+        )
+        .await;
+        let unsorted = SharedStore::new();
+        register(&unsorted, "s", SubscriptionQuery::new("Thing/state")).await;
+        for key in ["Zap1", "aBc1", "Bqq", "apple"] {
+            unsorted
+                .apply_frame(upsert("s", key, json!({"owner": key}), None))
+                .await
+                .unwrap();
+        }
+
+        for (store, subscription_id, order) in [
+            (
+                &sorted,
+                sorted_id.as_str(),
+                ["aBc1", "apple", "Bqq", "Zap1"],
+            ),
+            // A live upsert puts its key at the head of the membership.
+            (&unsorted, "s", ["apple", "Bqq", "aBc1", "Zap1"]),
+        ] {
+            assert_eq!(owners(store, subscription_id).await, order);
+            for stop_after in [1, 2, 4, 9] {
+                let mut seen = Vec::new();
+                let total = store
+                    .visit_subscription(subscription_id, |key, value| {
+                        assert_eq!(value["owner"], key);
+                        seen.push(key.to_string());
+                        if seen.len() == stop_after {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .await;
+                assert_eq!(total, 4, "the count does not depend on where it stopped");
+                assert_eq!(seen, order[..stop_after.min(4)], "{stop_after}");
+            }
+
+            let total = store
+                .visit_subscription("unknown", |_, _| panic!("nothing to visit"))
+                .await;
+            assert_eq!(total, 0);
+        }
+    }
+
+    /// `visit_subscription_members` follows the membership as
+    /// `keys_for_subscription` returns it, never the sort, and hands over
+    /// each member's entity.
+    #[tokio::test]
+    async fn visiting_members_follows_the_membership_and_stops_when_told() {
+        let keys = ["Zap1", "aBc1", "Bqq", "apple"];
+        let (store, subscription_id) = store_with_sorted_list(
+            &keys,
+            SortConfig {
+                field: vec!["rank".to_string()],
+                order: SortOrder::Asc,
+            },
+        )
+        .await;
+        assert_eq!(store.keys_for_subscription(&subscription_id).await, keys);
+
+        for stop_after in [1, 3, 9] {
+            let mut seen = Vec::new();
+            let total = store
+                .visit_subscription_members(&subscription_id, |key, value| {
+                    assert_eq!(value.unwrap()["owner"], key);
+                    seen.push(key.to_string());
+                    if seen.len() == stop_after {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .await;
+            assert_eq!(total, 4);
+            assert_eq!(seen, keys[..stop_after.min(4)], "{stop_after}");
+        }
+
+        let total = store
+            .visit_subscription_members("unknown", |_, _| panic!("nothing to visit"))
+            .await;
+        assert_eq!(total, 0);
     }
 
     /// A view read's wait sees a snapshot that lands after its readiness

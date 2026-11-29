@@ -4466,50 +4466,7 @@ impl AreteMcp {
         let ready = store
             .wait_for_subscription_ready(&wire_subscription_id, SNAPSHOT_WAIT)
             .await;
-
-        let mut compiled = Filter::parse(&args.r#where)
-            .map_err(|e| McpError::invalid_params(format!("invalid where: {e}"), None))?;
-        let structured = Filter::from_structured(&args.filters)
-            .map_err(|e| McpError::invalid_params(format!("invalid filters: {e}"), None))?;
-        compiled.extend(structured);
-
-        let select_paths = args.select.as_deref().map(filter::parse_select);
-        let limit = args
-            .limit
-            .unwrap_or(QUERY_LIMIT_DEFAULT)
-            .min(QUERY_LIMIT_MAX);
-
-        // Snapshot raw entries under the read lock, then filter/project outside
-        // the lock to keep the critical section short.
-        let raw: Vec<serde_json::Value> = store.list_for_subscription(&wire_subscription_id).await;
-        let total_scanned = raw.len();
-        let mut matched: Vec<serde_json::Value> = Vec::new();
-        for value in raw {
-            if !compiled.is_empty() && !compiled.matches(&value) {
-                continue;
-            }
-            let projected = match &select_paths {
-                Some(paths) => filter::select_fields(&value, paths),
-                None => value,
-            };
-            matched.push(projected);
-            if matched.len() >= limit {
-                break;
-            }
-        }
-
-        let payload = serde_json::json!({
-            "view": view,
-            "ready": ready,
-            "total_scanned": total_scanned,
-            "returned": matched.len(),
-            "limit_applied": limit,
-            "entities": matched,
-        });
-        capped_result(
-            &payload,
-            "Narrow it with `select`, a filter or a smaller `limit`.",
-        )
+        query_entities_result(&store, &wire_subscription_id, &view, ready, &args).await
     }
 
     #[tool(
@@ -4532,20 +4489,7 @@ impl AreteMcp {
         let ready = store
             .wait_for_subscription_ready(&wire_subscription_id, SNAPSHOT_WAIT)
             .await;
-        let value: Option<serde_json::Value> = store
-            .get_for_subscription(&wire_subscription_id, &args.key)
-            .await;
-        let payload = serde_json::json!({
-            "view": view,
-            "ready": ready,
-            "key": args.key,
-            "found": value.is_some(),
-            "data": value,
-        });
-        capped_result(
-            &payload,
-            "Read the fields you need with `query_entities` and `select`.",
-        )
+        get_entity_result(&store, &wire_subscription_id, &view, ready, &args.key).await
     }
 
     #[tool(description = "List entity keys currently cached for a subscription. \
@@ -4571,22 +4515,7 @@ impl AreteMcp {
         let ready = store
             .wait_for_subscription_ready(&wire_subscription_id, SNAPSHOT_WAIT)
             .await;
-        let all_keys = store.keys_for_subscription(&wire_subscription_id).await;
-        let total_cached = all_keys.len();
-        let keys: Vec<String> = all_keys.into_iter().take(QUERY_LIMIT_MAX).collect();
-        let truncated = total_cached > keys.len();
-        let payload = serde_json::json!({
-            "view": view,
-            "ready": ready,
-            "total_cached": total_cached,
-            "returned": keys.len(),
-            "truncated": truncated,
-            "keys": keys,
-        });
-        capped_result(
-            &payload,
-            "Read fewer with `query_entities`, a filter and a smaller `limit`.",
-        )
+        list_entities_result(&store, &wire_subscription_id, &view, ready).await
     }
 
     #[tool(description = "Return up to `n` entities from a subscription's exact \
@@ -4612,22 +4541,7 @@ impl AreteMcp {
         let ready = store
             .wait_for_subscription_ready(&wire_subscription_id, SNAPSHOT_WAIT)
             .await;
-        let n = args.n.unwrap_or(GET_RECENT_DEFAULT).min(QUERY_LIMIT_MAX);
-        let all: Vec<serde_json::Value> = store.list_for_subscription(&wire_subscription_id).await;
-        let total = all.len();
-        let recent: Vec<serde_json::Value> = all.into_iter().take(n).collect();
-        let payload = serde_json::json!({
-            "view": view,
-            "ready": ready,
-            "total_cached": total,
-            "returned": recent.len(),
-            "entities": recent,
-        });
-        capped_result(
-            &payload,
-            "Ask for fewer with a smaller `n`, or read the fields you need with \
-             `query_entities` and `select`.",
-        )
+        get_recent_result(&store, &wire_subscription_id, &view, ready, args.n).await
     }
 
     #[tool(description = "List active subscriptions, optionally filtered by connection_id.")]
@@ -4874,7 +4788,7 @@ fn bounded_result(text: String) -> Result<CallToolResult, McpError> {
 
 /// The refusal for a tool result of `bytes` over [`MAX_RESPONSE_BYTES`],
 /// with how to make it smaller.
-fn oversized_result(bytes: usize, narrow: &str) -> McpError {
+fn oversized_result(bytes: impl std::fmt::Display, narrow: &str) -> McpError {
     McpError::internal_error(
         format!(
             "shaped response is {bytes} bytes, over the {MAX_RESPONSE_BYTES} byte limit for a single \
@@ -4882,6 +4796,254 @@ fn oversized_result(bytes: usize, narrow: &str) -> McpError {
         ),
         None,
     )
+}
+
+/// The refusal for a stream read given up while its rows were gathered: they
+/// already come to more than [`MAX_RESPONSE_BYTES`], so the rest was not
+/// read and the full size is not known.
+fn over_budget(narrow: &str) -> McpError {
+    oversized_result(format_args!("more than {MAX_RESPONSE_BYTES}"), narrow)
+}
+
+/// Counts what the rows of a stream read serialize to, without keeping it,
+/// and fails the write that takes them past [`MAX_RESPONSE_BYTES`]. Rows
+/// that pass it cannot fit a tool result, so nothing that fits is refused
+/// here; `capped_result` still checks the whole result to the byte.
+#[derive(Default)]
+struct RowBudget {
+    bytes: usize,
+}
+
+impl RowBudget {
+    /// Whether `row` still fits after the rows counted so far. One that
+    /// does not is not serialized past the cap.
+    fn fits(&mut self, row: &(impl Serialize + ?Sized)) -> bool {
+        serde_json::to_writer(self, row).is_ok()
+    }
+}
+
+impl std::io::Write for RowBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes += bytes.len();
+        if self.bytes > MAX_RESPONSE_BYTES {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Entities `take_rows` was handed on this thread.
+    static ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Up to `limit` rows of a subscription, in its order, and how many
+/// entities it holds. `row` decides for each entity, read where the store
+/// keeps it, whether it is kept and what of it (`None` skips it).
+///
+/// Only rows that are kept are copied, and only while they fit the tool
+/// result cap: the read stops at `limit` rows, or is refused (with `narrow`)
+/// at the row that takes them past the cap. `row` runs under the store's
+/// read lock. The count is of the whole subscription, so the keys past the
+/// last row are still walked, without their entities being read.
+async fn take_rows(
+    store: &arete_sdk::SharedStore,
+    subscription_id: &str,
+    limit: usize,
+    narrow: &str,
+    mut row: impl for<'a> FnMut(&'a Value) -> Option<std::borrow::Cow<'a, Value>>,
+) -> Result<(Vec<Value>, usize), McpError> {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let mut rows = Vec::new();
+    let mut budget = RowBudget::default();
+    let mut over = false;
+    let total = store
+        .visit_subscription(subscription_id, |_, value| {
+            #[cfg(test)]
+            ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+            if rows.len() >= limit {
+                return Break(());
+            }
+            let Some(kept) = row(value) else {
+                return Continue(());
+            };
+            if !budget.fits(&*kept) {
+                over = true;
+                return Break(());
+            }
+            rows.push(kept.into_owned());
+            if rows.len() >= limit {
+                Break(())
+            } else {
+                Continue(())
+            }
+        })
+        .await;
+    if over {
+        return Err(over_budget(narrow));
+    }
+    Ok((rows, total))
+}
+
+/// What `query_entities` answers from `store` for a subscription whose
+/// snapshot is `ready`.
+async fn query_entities_result(
+    store: &arete_sdk::SharedStore,
+    subscription_id: &str,
+    view: &str,
+    ready: bool,
+    args: &QueryEntitiesArgs,
+) -> Result<CallToolResult, McpError> {
+    const NARROW: &str = "Narrow it with `select`, a filter or a smaller `limit`.";
+
+    let mut compiled = Filter::parse(&args.r#where)
+        .map_err(|e| McpError::invalid_params(format!("invalid where: {e}"), None))?;
+    let structured = Filter::from_structured(&args.filters)
+        .map_err(|e| McpError::invalid_params(format!("invalid filters: {e}"), None))?;
+    compiled.extend(structured);
+
+    let select_paths = args.select.as_deref().map(filter::parse_select);
+    let limit = args
+        .limit
+        .unwrap_or(QUERY_LIMIT_DEFAULT)
+        .min(QUERY_LIMIT_MAX);
+
+    // A `limit` of 0 has always returned the first match, and still does.
+    let (matched, total_scanned) =
+        take_rows(store, subscription_id, limit.max(1), NARROW, |value| {
+            if !compiled.is_empty() && !compiled.matches(value) {
+                return None;
+            }
+            Some(match &select_paths {
+                Some(paths) => std::borrow::Cow::Owned(filter::select_fields(value, paths)),
+                None => std::borrow::Cow::Borrowed(value),
+            })
+        })
+        .await?;
+
+    let payload = serde_json::json!({
+        "view": view,
+        "ready": ready,
+        "total_scanned": total_scanned,
+        "returned": matched.len(),
+        "limit_applied": limit,
+        "entities": matched,
+    });
+    capped_result(&payload, NARROW)
+}
+
+/// What `get_entity` answers from `store`. The entity is measured where the
+/// store keeps it and copied only if it fits a tool result.
+async fn get_entity_result(
+    store: &arete_sdk::SharedStore,
+    subscription_id: &str,
+    view: &str,
+    ready: bool,
+    key: &str,
+) -> Result<CallToolResult, McpError> {
+    use std::ops::ControlFlow::{Break, Continue};
+    const NARROW: &str = "Read the fields you need with `query_entities` and `select`.";
+
+    let mut data = None;
+    let mut over = false;
+    store
+        .visit_subscription_members(subscription_id, |member, value| {
+            if member != key {
+                return Continue(());
+            }
+            match value {
+                Some(value) if RowBudget::default().fits(value) => data = Some(value.clone()),
+                Some(_) => over = true,
+                None => {}
+            }
+            Break(())
+        })
+        .await;
+    if over {
+        return Err(over_budget(NARROW));
+    }
+    let payload = serde_json::json!({
+        "view": view,
+        "ready": ready,
+        "key": key,
+        "found": data.is_some(),
+        "data": data,
+    });
+    capped_result(&payload, NARROW)
+}
+
+/// What `list_entities` answers from `store`: the first
+/// [`QUERY_LIMIT_MAX`] keys of the membership, the only ones copied.
+async fn list_entities_result(
+    store: &arete_sdk::SharedStore,
+    subscription_id: &str,
+    view: &str,
+    ready: bool,
+) -> Result<CallToolResult, McpError> {
+    use std::ops::ControlFlow::{Break, Continue};
+    const NARROW: &str = "Read fewer with `query_entities`, a filter and a smaller `limit`.";
+
+    let mut keys: Vec<String> = Vec::new();
+    let mut budget = RowBudget::default();
+    let mut over = false;
+    let total_cached = store
+        .visit_subscription_members(subscription_id, |key, _| {
+            if keys.len() >= QUERY_LIMIT_MAX {
+                return Break(());
+            }
+            if !budget.fits(key) {
+                over = true;
+                return Break(());
+            }
+            keys.push(key.to_string());
+            Continue(())
+        })
+        .await;
+    if over {
+        return Err(over_budget(NARROW));
+    }
+    let truncated = total_cached > keys.len();
+    let payload = serde_json::json!({
+        "view": view,
+        "ready": ready,
+        "total_cached": total_cached,
+        "returned": keys.len(),
+        "truncated": truncated,
+        "keys": keys,
+    });
+    capped_result(&payload, NARROW)
+}
+
+/// What `get_recent` answers from `store` for the `n` it was asked for.
+async fn get_recent_result(
+    store: &arete_sdk::SharedStore,
+    subscription_id: &str,
+    view: &str,
+    ready: bool,
+    n: Option<usize>,
+) -> Result<CallToolResult, McpError> {
+    const NARROW: &str = "Ask for fewer with a smaller `n`, or read the fields you need with \
+                          `query_entities` and `select`.";
+
+    let n = n.unwrap_or(GET_RECENT_DEFAULT).min(QUERY_LIMIT_MAX);
+    let (recent, total) = take_rows(store, subscription_id, n, NARROW, |value| {
+        Some(std::borrow::Cow::Borrowed(value))
+    })
+    .await?;
+    let payload = serde_json::json!({
+        "view": view,
+        "ready": ready,
+        "total_cached": total,
+        "returned": recent.len(),
+        "entities": recent,
+    });
+    capped_result(&payload, NARROW)
 }
 
 /// Validate that a subscribe `view` argument has the expected
@@ -6532,8 +6694,7 @@ mod explore_args_tests {
         // one byte more is refused with its size. The stream reads
         // (`query_entities`, `get_recent`, `get_entity`, `list_entities`)
         // return through `capped_result` as well, each with advice of its
-        // own; no test drives them, as a subscription needs a live
-        // connection.
+        // own; `stream_read_tests` drives them over a store.
         let entities = |pad: usize| serde_json::json!({"entities": ["x".repeat(pad)]});
         let envelope = serde_json::to_string(&entities(0)).unwrap().len();
         let fits = shaped_result(&entities(MAX_RESPONSE_BYTES - envelope)).unwrap();
@@ -8392,5 +8553,429 @@ mod sandbox_result_tests {
         assert_eq!(body["actionId"], "a-1");
         assert_eq!(body["idempotencyKey"], "k-1");
         assert!(body["hint"].as_str().unwrap().contains("sandbox_action"));
+    }
+}
+
+/// The stream read tools, driven over a `SharedStore` fed through its public
+/// API: no connection is involved.
+#[cfg(test)]
+mod stream_read_tests {
+    use super::*;
+    use arete_sdk::{
+        Mode, ServerFrame, SharedStore, SnapshotEntity, SortConfig, SortOrder, PROTOCOL_VERSION,
+    };
+
+    const SUB: &str = "sub-1";
+    const VIEW: &str = "Thing/list";
+
+    /// A store whose subscription `SUB` holds `rows`, in that order of
+    /// arrival, ordered by the server's `sort` if there is one.
+    async fn store_with(rows: Vec<(String, Value)>, sort: Option<SortConfig>) -> SharedStore {
+        let store = SharedStore::new();
+        store
+            .register_subscription(SUB, SubscriptionQuery::new(VIEW), true)
+            .await
+            .unwrap();
+        store
+            .apply_frame(ServerFrame::Subscribed {
+                protocol_version: PROTOCOL_VERSION,
+                subscription_id: SUB.to_string(),
+                query: SubscriptionQuery::new(VIEW),
+                mode: Mode::List,
+                sort,
+                replay_window: None,
+                whole_entities: true,
+            })
+            .await
+            .unwrap();
+        store
+            .apply_frame(ServerFrame::Snapshot {
+                protocol_version: PROTOCOL_VERSION,
+                subscription_id: SUB.to_string(),
+                snapshot_id: "snap-1".to_string(),
+                authoritative: true,
+                mode: Mode::List,
+                entity: VIEW.to_string(),
+                key: None,
+                data: rows
+                    .into_iter()
+                    .map(|(key, data)| SnapshotEntity { key, data })
+                    .collect(),
+                complete: true,
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    /// `count` entities `k00000`, `k00001`, ... of about `pad` bytes each.
+    fn padded(count: usize, pad: usize) -> Vec<(String, Value)> {
+        (0..count)
+            .map(|id| {
+                (
+                    format!("k{id:05}"),
+                    json!({"id": id, "name": format!("n{id}"), "pad": "x".repeat(pad)}),
+                )
+            })
+            .collect()
+    }
+
+    fn by_id_descending() -> Option<SortConfig> {
+        Some(SortConfig {
+            field: vec!["id".to_string()],
+            order: SortOrder::Desc,
+        })
+    }
+
+    fn query(args: Value) -> QueryEntitiesArgs {
+        let mut args = args;
+        args["subscription_id"] = json!("sub_1");
+        serde_json::from_value(args).unwrap()
+    }
+
+    fn text(result: Result<CallToolResult, McpError>) -> String {
+        result.unwrap().content[0].as_text().unwrap().text.clone()
+    }
+
+    fn body(result: Result<CallToolResult, McpError>) -> Value {
+        serde_json::from_str(&text(result)).unwrap()
+    }
+
+    /// How many entities the row reads were handed since the last call.
+    fn rows_visited() -> usize {
+        ROWS_VISITED.with(|visited| visited.replace(0))
+    }
+
+    /// A read that wants a few rows of a large membership is handed only the
+    /// entities up to its last row, in the subscription's order, whether the
+    /// store keeps that order or sorts for it; the counts are still of the
+    /// whole membership.
+    #[tokio::test]
+    async fn a_small_read_of_a_large_membership_stops_at_its_last_row() {
+        let unsorted = store_with(padded(5000, 200), None).await;
+        let sorted = store_with(padded(5000, 200), by_id_descending()).await;
+        rows_visited();
+
+        let args = query(json!({"where": ["id>=10"], "select": "id,name", "limit": 3}));
+        let found = body(query_entities_result(&unsorted, SUB, VIEW, true, &args).await);
+        assert_eq!(rows_visited(), 13, "ten skipped, three kept");
+        assert_eq!(
+            found["entities"],
+            json!([
+                {"id": 10, "name": "n10"},
+                {"id": 11, "name": "n11"},
+                {"id": 12, "name": "n12"},
+            ])
+        );
+        assert_eq!(found["total_scanned"], 5000);
+        assert_eq!(found["returned"], 3);
+        assert_eq!(found["limit_applied"], 3);
+
+        let args = query(json!({"where": ["id<4990"], "select": "id", "limit": 3}));
+        let found = body(query_entities_result(&sorted, SUB, VIEW, true, &args).await);
+        assert_eq!(rows_visited(), 13);
+        assert_eq!(
+            found["entities"],
+            json!([{"id": 4989}, {"id": 4988}, {"id": 4987}])
+        );
+        assert_eq!(found["total_scanned"], 5000);
+
+        for (store, first) in [(&unsorted, 0), (&sorted, 4999)] {
+            let recent = body(get_recent_result(store, SUB, VIEW, true, Some(2)).await);
+            assert_eq!(rows_visited(), 2);
+            assert_eq!(recent["entities"][0]["id"], first);
+            assert_eq!(recent["returned"], 2);
+            assert_eq!(recent["total_cached"], 5000);
+        }
+
+        let keys = body(list_entities_result(&sorted, SUB, VIEW, true).await);
+        assert_eq!(keys["keys"].as_array().unwrap().len(), QUERY_LIMIT_MAX);
+        assert_eq!(keys["keys"][0], "k00000");
+        assert_eq!(keys["returned"], QUERY_LIMIT_MAX);
+        assert_eq!(keys["total_cached"], 5000);
+        assert_eq!(keys["truncated"], true);
+
+        let entity = body(get_entity_result(&sorted, SUB, VIEW, true, "k04999").await);
+        assert_eq!(entity["found"], true);
+        assert_eq!(entity["data"]["id"], 4999);
+        let entity = body(get_entity_result(&sorted, SUB, VIEW, true, "missing").await);
+        assert_eq!(
+            entity,
+            json!({"view": VIEW, "ready": true, "key": "missing", "found": false, "data": null})
+        );
+    }
+
+    /// Each tool refuses a result over the cap with its own advice, and the
+    /// row reads give up at the row that passes the cap rather than gather
+    /// the rest.
+    #[tokio::test]
+    async fn a_read_over_the_cap_is_refused_with_its_own_advice_before_it_is_built() {
+        let more_than = format!("is more than {MAX_RESPONSE_BYTES} bytes, over the");
+        // 700 entities of about 1 KiB: some 500 of them fit a result.
+        let store = store_with(padded(700, 1024), None).await;
+        rows_visited();
+
+        let everything = query(json!({"limit": 1000}));
+        let error = query_entities_result(&store, SUB, VIEW, true, &everything)
+            .await
+            .unwrap_err();
+        let visited = rows_visited();
+        assert!((400..600).contains(&visited), "{visited}");
+        assert!(error.message.contains(&more_than), "{}", error.message);
+        assert!(
+            error
+                .message
+                .ends_with("Narrow it with `select`, a filter or a smaller `limit`."),
+            "{}",
+            error.message
+        );
+        let narrowed = query(json!({"select": "id", "limit": 1000}));
+        let found = body(query_entities_result(&store, SUB, VIEW, true, &narrowed).await);
+        assert_eq!(found["returned"], 700);
+        rows_visited();
+
+        let error = get_recent_result(&store, SUB, VIEW, true, Some(1000))
+            .await
+            .unwrap_err();
+        let visited = rows_visited();
+        assert!((400..600).contains(&visited), "{visited}");
+        assert!(error.message.contains(&more_than), "{}", error.message);
+        assert!(
+            error.message.ends_with(
+                "Ask for fewer with a smaller `n`, or read the fields you need with \
+                 `query_entities` and `select`."
+            ),
+            "{}",
+            error.message
+        );
+        let recent = body(get_recent_result(&store, SUB, VIEW, true, Some(10)).await);
+        assert_eq!(recent["returned"], 10);
+
+        let large = json!({"blob": "x".repeat(MAX_RESPONSE_BYTES)});
+        let store = store_with(vec![("large".to_string(), large)], None).await;
+        let error = get_entity_result(&store, SUB, VIEW, true, "large")
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(&more_than), "{}", error.message);
+        assert!(
+            error
+                .message
+                .ends_with("Read the fields you need with `query_entities` and `select`."),
+            "{}",
+            error.message
+        );
+
+        let long_keys = (0..1000)
+            .map(|id| (format!("{id:0600}"), json!({})))
+            .collect();
+        let store = store_with(long_keys, None).await;
+        let error = list_entities_result(&store, SUB, VIEW, true)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains(&more_than), "{}", error.message);
+        assert!(
+            error
+                .message
+                .ends_with("Read fewer with `query_entities`, a filter and a smaller `limit`."),
+            "{}",
+            error.message
+        );
+    }
+
+    /// The budget on rows refuses nothing that fits: a result of exactly the
+    /// cap is returned whole, and one a byte longer is refused with its
+    /// exact size, as before.
+    #[tokio::test]
+    async fn a_read_is_held_to_the_cap_to_the_byte() {
+        let one_row = |pad: usize| async move {
+            let row = json!({"blob": "x".repeat(pad)});
+            let store = store_with(vec![("k".to_string(), row)], None).await;
+            get_recent_result(&store, SUB, VIEW, true, None).await
+        };
+        let envelope = text(one_row(0).await).len();
+        let fits = text(one_row(MAX_RESPONSE_BYTES - envelope).await);
+        assert_eq!(fits.len(), MAX_RESPONSE_BYTES);
+        let error = one_row(MAX_RESPONSE_BYTES - envelope + 1)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("is {} bytes", MAX_RESPONSE_BYTES + 1)),
+            "{}",
+            error.message
+        );
+    }
+
+    /// What each tool built before it read the store in place, kept here to
+    /// compare against.
+    mod before {
+        use super::*;
+
+        pub async fn query_entities(store: &SharedStore, args: &QueryEntitiesArgs) -> String {
+            let mut compiled = Filter::parse(&args.r#where).unwrap();
+            compiled.extend(Filter::from_structured(&args.filters).unwrap());
+            let select_paths = args.select.as_deref().map(filter::parse_select);
+            let limit = args
+                .limit
+                .unwrap_or(QUERY_LIMIT_DEFAULT)
+                .min(QUERY_LIMIT_MAX);
+            let raw: Vec<Value> = store.list_for_subscription(SUB).await;
+            let total_scanned = raw.len();
+            let mut matched: Vec<Value> = Vec::new();
+            for value in raw {
+                if !compiled.is_empty() && !compiled.matches(&value) {
+                    continue;
+                }
+                let projected = match &select_paths {
+                    Some(paths) => filter::select_fields(&value, paths),
+                    None => value,
+                };
+                matched.push(projected);
+                if matched.len() >= limit {
+                    break;
+                }
+            }
+            json!({
+                "view": VIEW,
+                "ready": true,
+                "total_scanned": total_scanned,
+                "returned": matched.len(),
+                "limit_applied": limit,
+                "entities": matched,
+            })
+            .to_string()
+        }
+
+        pub async fn get_entity(store: &SharedStore, key: &str) -> String {
+            let value: Option<Value> = store.get_for_subscription(SUB, key).await;
+            json!({
+                "view": VIEW,
+                "ready": true,
+                "key": key,
+                "found": value.is_some(),
+                "data": value,
+            })
+            .to_string()
+        }
+
+        pub async fn list_entities(store: &SharedStore) -> String {
+            let all_keys = store.keys_for_subscription(SUB).await;
+            let total_cached = all_keys.len();
+            let keys: Vec<String> = all_keys.into_iter().take(QUERY_LIMIT_MAX).collect();
+            let truncated = total_cached > keys.len();
+            json!({
+                "view": VIEW,
+                "ready": true,
+                "total_cached": total_cached,
+                "returned": keys.len(),
+                "truncated": truncated,
+                "keys": keys,
+            })
+            .to_string()
+        }
+
+        pub async fn get_recent(store: &SharedStore, n: Option<usize>) -> String {
+            let n = n.unwrap_or(GET_RECENT_DEFAULT).min(QUERY_LIMIT_MAX);
+            let all: Vec<Value> = store.list_for_subscription(SUB).await;
+            let total = all.len();
+            let recent: Vec<Value> = all.into_iter().take(n).collect();
+            json!({
+                "view": VIEW,
+                "ready": true,
+                "total_cached": total,
+                "returned": recent.len(),
+                "entities": recent,
+            })
+            .to_string()
+        }
+    }
+
+    /// A result within the cap is, to the byte, what the tool returned when
+    /// it copied the membership first: pinned for one call of each tool, and
+    /// compared with that code for those and more, on a sorted subscription
+    /// (rows in the server's order, keys in the order they arrived) and an
+    /// unsorted one.
+    #[tokio::test]
+    async fn a_read_within_the_cap_returns_what_it_always_did() {
+        let rows = || {
+            vec![
+                (
+                    "b".to_string(),
+                    json!({"name": "b", "rank": 1, "meta": {"tag": "y"}}),
+                ),
+                (
+                    "a".to_string(),
+                    json!({"name": "a", "rank": 3, "meta": {"tag": "x"}}),
+                ),
+                ("c".to_string(), json!({"name": "c", "rank": 2})),
+                ("d".to_string(), json!({"name": "d"})),
+            ]
+        };
+        let by_rank = SortConfig {
+            field: vec!["rank".to_string()],
+            order: SortOrder::Desc,
+        };
+        let sorted = store_with(rows(), Some(by_rank)).await;
+        let unsorted = store_with(rows(), None).await;
+
+        let ranked = query(json!({"where": ["rank?"], "select": "name,meta.tag", "limit": 2}));
+        assert_eq!(
+            text(query_entities_result(&sorted, SUB, VIEW, true, &ranked).await),
+            r#"{"entities":[{"meta.tag":"x","name":"a"},{"name":"c"}],"limit_applied":2,"ready":true,"returned":2,"total_scanned":4,"view":"Thing/list"}"#
+        );
+        assert_eq!(
+            text(get_recent_result(&sorted, SUB, VIEW, true, Some(3)).await),
+            r#"{"entities":[{"meta":{"tag":"x"},"name":"a","rank":3},{"name":"c","rank":2},{"meta":{"tag":"y"},"name":"b","rank":1}],"ready":true,"returned":3,"total_cached":4,"view":"Thing/list"}"#
+        );
+        assert_eq!(
+            text(get_entity_result(&sorted, SUB, VIEW, true, "c").await),
+            r#"{"data":{"name":"c","rank":2},"found":true,"key":"c","ready":true,"view":"Thing/list"}"#
+        );
+        assert_eq!(
+            text(list_entities_result(&sorted, SUB, VIEW, true).await),
+            r#"{"keys":["b","a","c","d"],"ready":true,"returned":4,"total_cached":4,"truncated":false,"view":"Thing/list"}"#
+        );
+
+        for store in [&sorted, &unsorted] {
+            for args in [
+                json!({"where": ["rank?"], "select": "name,meta.tag", "limit": 2}),
+                json!({}),
+                json!({"filters": [{"path": "rank", "op": "gt", "value": 1}]}),
+                json!({"where": ["name=zzz"]}),
+                // A `limit` of 0 has always returned the first match.
+                json!({"limit": 0}),
+            ] {
+                let args = query(args);
+                assert_eq!(
+                    text(query_entities_result(store, SUB, VIEW, true, &args).await),
+                    before::query_entities(store, &args).await,
+                    "{args:?}"
+                );
+            }
+            for n in [None, Some(0), Some(3), Some(4), Some(9)] {
+                assert_eq!(
+                    text(get_recent_result(store, SUB, VIEW, true, n).await),
+                    before::get_recent(store, n).await,
+                    "{n:?}"
+                );
+            }
+            for key in ["c", "d", "missing"] {
+                assert_eq!(
+                    text(get_entity_result(store, SUB, VIEW, true, key).await),
+                    before::get_entity(store, key).await,
+                    "{key}"
+                );
+            }
+            assert_eq!(
+                text(list_entities_result(store, SUB, VIEW, true).await),
+                before::list_entities(store).await
+            );
+        }
+        // An unknown subscription reads as an empty one, as before.
+        assert_eq!(
+            text(get_recent_result(&sorted, "unknown", VIEW, true, None).await),
+            r#"{"entities":[],"ready":true,"returned":0,"total_cached":0,"view":"Thing/list"}"#
+        );
     }
 }
