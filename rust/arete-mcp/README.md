@@ -36,7 +36,12 @@ on stdout is one encoded reply, as a reply is encoded only when it is its
 turn to be written, and the results behind it. Those the calls have
 returned are held to 32 MiB between them, counted as JSON, until each is
 written or dropped: a call whose result does not fit finishes only once
-there is room, keeping its place among the 32 meanwhile. The client's own
+there is room, keeping its place among the 32 meanwhile. What waits for
+room is so at most one reply for each of those 32 requests, none over
+512 KiB: a tool result past that is refused (counted as its text), an error
+past it is cut down to the start of its message (counted as JSON), and the
+other results are of fixed size, the largest `tools/list` at about 130 KiB
+with every tool listed. The client's own
 writes block until it reads again. A reply over the 16 MiB limit on a
 message, which the newline that ends a line counts toward, is not sent:
 its request is answered with an `Internal error` (`-32603`) instead.
