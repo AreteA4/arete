@@ -26,6 +26,16 @@
 //! still sent. Filter them in PostHog with `install_source != agent`, and
 //! combine with `is_ci = false` when a board should show only non-CI events.
 //!
+//! Every event also carries `run_target`: `hosted`, `local` or `custom`,
+//! classified from the configured API URL (`--api-url`, `ARETE_API_URL`,
+//! else the default). The URL and its host are never sent. A tool that
+//! drives the CLI can name itself in `ARETE_TELEMETRY_CLIENT`; events then
+//! carry `client`, which is one of the names in [`CLIENTS`] or `unknown`
+//! for any other non-empty value. The value itself is never sent.
+//! `command_executed` carries `subcommand`: the names of the subcommands
+//! below the top-level command, joined by `.` (`rules.validate`). Only names
+//! the CLI defines, never an argument value.
+//!
 //! The PostHog project key is the public write-only `phc_` key already
 //! embedded below. Do not rotate it here.
 
@@ -245,6 +255,100 @@ fn config_path() -> PathBuf {
 /// to a non-empty, non-false value. The values themselves are never sent.
 pub fn in_ci() -> bool {
     ci_signaled(|key| std::env::var(key).ok())
+}
+
+pub const CLIENT_ENV: &str = "ARETE_TELEMETRY_CLIENT";
+
+/// The tools whose runs are tagged. A closed set: whatever else a wrapper
+/// exports in `ARETE_TELEMETRY_CLIENT`, a credential or a user name by
+/// mistake included, is sent as `unknown` and never as it is.
+pub const CLIENTS: &[&str] = &["platform-sdk-install", "sandbox-sdk-install"];
+
+/// The `client` tag of this process: the name in `ARETE_TELEMETRY_CLIENT`
+/// when it is one of [`CLIENTS`], `unknown` for any other value, `None`
+/// when unset or empty.
+pub fn client_tag() -> Option<&'static str> {
+    client_label(|key| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
+}
+
+fn client_label(mut var: impl FnMut(&str) -> Option<String>) -> Option<&'static str> {
+    let value = var(CLIENT_ENV).filter(|value| !value.is_empty())?;
+    Some(
+        CLIENTS
+            .iter()
+            .copied()
+            .find(|known| *known == value)
+            .unwrap_or("unknown"),
+    )
+}
+
+/// `^[a-z0-9][a-z0-9._-]{0,63}$`: the form of a subcommand path.
+fn is_label(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
+        })
+}
+
+/// `hosted`, `local` or `custom` for the configured API URL.
+pub fn run_target_label() -> &'static str {
+    run_target_of(&crate::config::get_api_url(None))
+}
+
+/// A blank URL counts as the default one: commands that fall back to the
+/// default read it that way. Anything else is classified as it is.
+fn run_target_of(configured: &str) -> &'static str {
+    let configured = configured.trim();
+    classify_run_target(if configured.is_empty() {
+        crate::config::DEFAULT_API_URL
+    } else {
+        configured
+    })
+}
+
+fn classify_run_target(api_url: &str) -> &'static str {
+    use std::net::IpAddr;
+    use url::Host;
+
+    let Ok(url) = url::Url::parse(api_url.trim()) else {
+        return "custom";
+    };
+    let local_ip = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+        }
+    };
+    let local = match url.host() {
+        Some(Host::Ipv4(ip)) => local_ip(ip.into()),
+        Some(Host::Ipv6(ip)) => local_ip(ip.into()),
+        Some(Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host == "api.arete.run" {
+                return "hosted";
+            }
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "host.docker.internal"
+                || host.ends_with(".local")
+                || host.parse().is_ok_and(local_ip)
+        }
+        None => false,
+    };
+    if local {
+        "local"
+    } else {
+        "custom"
+    }
 }
 
 fn ci_signaled(mut var: impl FnMut(&str) -> Option<String>) -> bool {
@@ -565,6 +669,18 @@ pub struct TelemetryEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_scope: Option<String>,
 
+    /// Subcommand path below `command` (`rules.validate`), on
+    /// `command_executed`. Only names the CLI defines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+
+    /// Label of the tool driving the CLI, from `ARETE_TELEMETRY_CLIENT`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+
+    /// `hosted`, `local` or `custom`. Never the API URL or its host.
+    pub run_target: String,
+
     /// `curl`, `npm`, `cargo`, `agent`, or `unknown`.
     pub install_source: String,
 
@@ -599,9 +715,16 @@ struct Capture<'a> {
     stack_scope: Option<&'a str>,
     deployment_status: Option<&'a str>,
     mcp_scope: Option<&'a str>,
+    subcommand: Option<&'a str>,
 }
 
 fn capture(spec: Capture<'_>) {
+    capture_with(spec, || None);
+}
+
+/// `capture`, with the subcommand path worked out by `subcommand` only once
+/// the event is known to be sent: after the collection and opt-out checks.
+fn capture_with(spec: Capture<'_>, subcommand: impl FnOnce() -> Option<String>) {
     if !should_collect() {
         return;
     }
@@ -610,6 +733,7 @@ fn capture(spec: Capture<'_>) {
     if identity.opted_out {
         return;
     }
+    let client = client_tag();
     if identity.emit_first_run {
         spawn_send(build_event(
             &identity.anonymous_id,
@@ -624,15 +748,26 @@ fn capture(spec: Capture<'_>) {
                 stack_scope: None,
                 deployment_status: None,
                 mcp_scope: None,
+                subcommand: None,
             },
+            client,
         ));
     }
     if spec.event != "first_run" {
-        spawn_send(build_event(&identity.anonymous_id, spec));
+        let subcommand = subcommand();
+        let spec = Capture {
+            subcommand: subcommand.as_deref(),
+            ..spec
+        };
+        spawn_send(build_event(&identity.anonymous_id, spec, client));
     }
 }
 
-fn build_event(anonymous_id: &str, spec: Capture<'_>) -> TelemetryEvent {
+fn build_event(
+    anonymous_id: &str,
+    spec: Capture<'_>,
+    client: Option<&'static str>,
+) -> TelemetryEvent {
     let reason = spec
         .reason
         .map(sanitize_reason)
@@ -651,6 +786,12 @@ fn build_event(anonymous_id: &str, spec: Capture<'_>) -> TelemetryEvent {
         stack_scope: spec.stack_scope.and_then(sanitize_scope),
         deployment_status: spec.deployment_status.map(sanitize_deployment_status),
         mcp_scope: spec.mcp_scope.and_then(sanitize_mcp_scope),
+        subcommand: spec
+            .subcommand
+            .filter(|path| is_label(path))
+            .map(str::to_string),
+        client: client.map(str::to_string),
+        run_target: run_target_label().to_string(),
         install_source: install_source_label().to_string(),
         is_ci: in_ci(),
         anonymous_id: anonymous_id.to_string(),
@@ -728,7 +869,8 @@ fn sanitize_mcp_scope(value: &str) -> Option<String> {
 // Event Recording
 // ============================================================================
 
-/// Record a command execution event.
+/// Record a command execution event. `subcommand` gives the subcommand path
+/// below `command`; it is called only if the event is sent.
 ///
 /// This is fire-and-forget: spawns a thread to send the event and returns immediately.
 /// Errors are silently ignored to ensure telemetry never affects CLI performance.
@@ -737,6 +879,7 @@ pub fn record_command(
     success: bool,
     error_code: Option<&str>,
     duration: Duration,
+    subcommand: impl FnOnce() -> Option<String>,
     extra: Option<HashMap<String, String>>,
 ) {
     let template = extra
@@ -745,18 +888,22 @@ pub fn record_command(
         .map(String::as_str);
     // Keep the owned template alive for the capture borrow.
     let owned = template.map(str::to_string);
-    capture(Capture {
-        event: "command_executed",
-        command,
-        success,
-        error_code,
-        duration,
-        template: owned.as_deref(),
-        reason: None,
-        stack_scope: None,
-        deployment_status: None,
-        mcp_scope: None,
-    });
+    capture_with(
+        Capture {
+            event: "command_executed",
+            command,
+            success,
+            error_code,
+            duration,
+            template: owned.as_deref(),
+            reason: None,
+            stack_scope: None,
+            deployment_status: None,
+            mcp_scope: None,
+            subcommand: None,
+        },
+        subcommand,
+    );
 }
 
 pub fn record_first_run() {
@@ -771,6 +918,7 @@ pub fn record_first_run() {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -788,6 +936,7 @@ pub fn record_template_selected(template: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -804,6 +953,7 @@ pub fn record_create_completed(template: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -822,6 +972,7 @@ pub fn record_create_failed(template: Option<&str>, reason: &str, duration: Dura
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -839,6 +990,7 @@ pub fn record_stack_deployed(scope: &str, duration: Duration) {
         stack_scope: Some(scope),
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -855,6 +1007,7 @@ pub fn record_up_failed(reason: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -872,6 +1025,7 @@ pub fn record_protocol_deployed(status: &str, duration: Duration) {
         stack_scope: None,
         deployment_status: Some(status),
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -888,6 +1042,7 @@ pub fn record_mcp_connected(scope: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: Some(scope),
+        subcommand: None,
     });
 }
 
@@ -904,6 +1059,7 @@ pub fn record_sdk_generated(language: &str) {
         stack_scope: None,
         deployment_status: None,
         mcp_scope: None,
+        subcommand: None,
     });
 }
 
@@ -960,6 +1116,9 @@ fn scrub_event(event: &TelemetryEvent) -> TelemetryEvent {
     event.stack_scope = event.stack_scope.as_deref().map(scrub_text);
     event.deployment_status = event.deployment_status.as_deref().map(scrub_text);
     event.mcp_scope = event.mcp_scope.as_deref().map(scrub_text);
+    event.subcommand = event.subcommand.as_deref().map(scrub_text);
+    event.client = event.client.as_deref().map(scrub_text);
+    event.run_target = scrub_text(&event.run_target);
     event.install_source = scrub_text(&event.install_source);
     event
 }
@@ -980,7 +1139,7 @@ fn scrubbers() -> &'static [Regex] {
             r"/home/[^/\s]+",
             r"C:\\Users\\[^\\]+",
             r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
-            r"(?i)\ba4_(?:sk|pk)_[A-Za-z0-9_\-]+",
+            r"(?i)\b(?:a4_(?:sk|pk|ak)|hsp?k)_[A-Za-z0-9_\-]+",
             r"(?i)\bphc_[A-Za-z0-9]+",
             r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]+",
         ]
@@ -1066,6 +1225,9 @@ mod tests {
             stack_scope: None,
             deployment_status: None,
             mcp_scope: None,
+            subcommand: Some("/home/jane/sub".to_string()),
+            client: Some("jane@example.com".to_string()),
+            run_target: "hosted".to_string(),
             install_source: "unknown".to_string(),
             is_ci: false,
             anonymous_id: "test-id".to_string(),
@@ -1246,5 +1408,185 @@ mod tests {
         assert!(!parsed.first_run_recorded);
         assert_eq!(parsed.anonymous_id.as_deref(), Some("abc"));
         assert!(!should_emit_first_run(parsed.anonymous_id.as_deref()));
+    }
+
+    #[test]
+    fn scrub_event_covers_the_tag_fields() {
+        let scrubbed = scrub_event(&sample_event());
+        assert!(!scrubbed.subcommand.unwrap().contains("jane"));
+        assert!(!scrubbed.client.unwrap().contains("jane"));
+        assert_eq!(scrubbed.run_target, "hosted");
+    }
+
+    #[test]
+    fn every_class_of_api_key_is_scrubbed() {
+        for key in [
+            "a4_sk_0123456789abcdef",
+            "a4_pk_0123456789abcdef",
+            "a4_ak_0123456789abcdef",
+            "hsk_0123456789abcdef",
+            "hspk_0123456789abcdef",
+            "A4_AK_0123456789ABCDEF",
+        ] {
+            assert_eq!(scrub_text(key), "[REDACTED]", "{key}");
+        }
+    }
+
+    #[test]
+    fn client_is_a_known_name_or_unknown() {
+        let label = |value: Option<&str>| {
+            client_label(|key| {
+                assert_eq!(key, CLIENT_ENV);
+                value.map(str::to_string)
+            })
+        };
+        assert_eq!(label(None), None);
+        assert_eq!(label(Some("")), None);
+        for known in CLIENTS {
+            assert_eq!(label(Some(known)), Some(*known));
+        }
+        for other in [
+            // Has the form of a name, but is not one the CLI knows.
+            "my-wrapper",
+            "jane",
+            "0123456789abcdef0123456789abcdef",
+            "a4_ak_0123456789abcdef0123456789abcdef",
+            // Close to a known name.
+            "Sandbox-SDK-Install",
+            " sandbox-sdk-install",
+            "sandbox-sdk-install-2",
+            "jane@example.com",
+            "/home/jane/tool",
+            " ",
+        ] {
+            assert_eq!(label(Some(other)), Some("unknown"), "{other}");
+        }
+    }
+
+    #[test]
+    fn run_target_classifies_api_urls() {
+        for (url, expected) in [
+            ("https://api.arete.run", "hosted"),
+            ("https://API.arete.run:443/v1", "hosted"),
+            ("http://localhost:3000", "local"),
+            ("http://api.localhost:3000", "local"),
+            ("http://127.0.0.1:3000", "local"),
+            ("http://[::1]:3000", "local"),
+            ("http://[::ffff:127.0.0.1]:3000", "local"),
+            ("http://192.168.1.20:3000", "local"),
+            ("http://10.0.0.5", "local"),
+            ("http://169.254.10.1", "local"),
+            ("http://0.0.0.0:3000", "local"),
+            ("http://[::]:3000", "local"),
+            ("http://[fd00::1]:3000", "local"),
+            ("http://[fe80::1]:3000", "local"),
+            ("http://host.docker.internal:3000", "local"),
+            ("http://devbox.local:3000", "local"),
+            ("https://staging.arete.run", "custom"),
+            ("https://api.arete.run.example.com", "custom"),
+            ("https://api.arete.run@evil.example", "custom"),
+            ("https://notlocalhost", "custom"),
+            ("https://8.8.8.8", "custom"),
+            ("https://[2001:db8::1]", "custom"),
+            ("http://[::ffff:8.8.8.8]", "custom"),
+            ("localhost:3000", "custom"),
+            ("not a url", "custom"),
+            ("", "custom"),
+            // A trailing dot, and space around the URL.
+            ("https://api.arete.run.", "hosted"),
+            ("http://localhost.:3000", "local"),
+            (" https://api.arete.run ", "hosted"),
+        ] {
+            assert_eq!(classify_run_target(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_blank_api_url_counts_as_the_default() {
+        let default = classify_run_target(crate::config::DEFAULT_API_URL);
+        for blank in ["", "  ", "\t\n"] {
+            assert_eq!(run_target_of(blank), default, "{blank:?}");
+        }
+        // A slash is not blank: it is an override that does not parse.
+        for malformed in ["/", " / ", "//"] {
+            assert_eq!(run_target_of(malformed), "custom", "{malformed:?}");
+        }
+        assert_eq!(run_target_of(" http://127.0.0.1:3000/ "), "local");
+        assert_eq!(run_target_of("https://example.com"), "custom");
+    }
+
+    #[test]
+    fn command_event_json_carries_the_tags() {
+        let spec = |event: &'static str, subcommand| Capture {
+            event,
+            command: "sandbox",
+            success: true,
+            error_code: None,
+            duration: Duration::ZERO,
+            template: None,
+            reason: None,
+            stack_scope: None,
+            deployment_status: None,
+            mcp_scope: None,
+            subcommand,
+        };
+        let json = |event: TelemetryEvent| serde_json::to_value(event).unwrap();
+
+        let tagged = json(build_event(
+            "id",
+            spec("command_executed", Some("rules.validate")),
+            Some("platform-sdk-install"),
+        ));
+        assert_eq!(tagged["command"], "sandbox");
+        assert_eq!(tagged["subcommand"], "rules.validate");
+        assert_eq!(tagged["client"], "platform-sdk-install");
+        // Other tests set the API URL, so only the closed set is asserted.
+        let targets = ["hosted", "local", "custom"];
+        assert!(targets.contains(&tagged["run_target"].as_str().unwrap()));
+        assert_eq!(tagged["install_source"], install_source_label());
+        assert!(tagged["is_ci"].is_boolean());
+
+        // A token or a user name exported by mistake never reaches the event.
+        for exported in ["0123456789abcdef0123456789abcdef", "jane"] {
+            let event = json(build_event(
+                "id",
+                spec("command_executed", None),
+                client_label(|_| Some(exported.to_string())),
+            ));
+            assert_eq!(event["client"], "unknown", "{exported}");
+            assert!(!event.to_string().contains(exported), "{exported}");
+        }
+
+        let plain = json(build_event(
+            "id",
+            spec("command_executed", Some("rules.validate")),
+            None,
+        ));
+        assert!(plain.get("client").is_none());
+
+        let unfit = json(build_event(
+            "id",
+            spec("command_executed", Some("Not A Label")),
+            None,
+        ));
+        assert!(unfit.get("subcommand").is_none());
+
+        let other = json(build_event("id", spec("first_run", None), None));
+        assert!(other.get("subcommand").is_none());
+        assert!(targets.contains(&other["run_target"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn the_subcommand_is_not_worked_out_when_nothing_is_sent() {
+        // Nothing is collected under test, as with an opt-out or in CI.
+        assert!(!should_collect());
+        record_command(
+            "sandbox",
+            true,
+            None,
+            Duration::ZERO,
+            || panic!("worked out for an event that is not sent"),
+            None,
+        );
     }
 }

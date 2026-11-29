@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 #[cfg(not(feature = "local"))]
-const DEFAULT_API_URL: &str = "https://api.arete.run";
+pub(crate) const DEFAULT_API_URL: &str = "https://api.arete.run";
 
 #[cfg(feature = "local")]
-const DEFAULT_API_URL: &str = "http://localhost:3000";
+pub(crate) const DEFAULT_API_URL: &str = "http://localhost:3000";
 
 pub const PROJECT_AUTH_PROFILE: &str = "agent";
 pub const PROJECT_AUTH_RELATIVE_PATH: &str = ".arete/auth.toml";

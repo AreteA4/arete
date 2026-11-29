@@ -55,6 +55,22 @@ pub fn status() -> Result<()> {
         "  Install source: {}",
         telemetry::install_source_label().dimmed()
     );
+    println!("  Run target: {}", telemetry::run_target_label().dimmed());
+    if let Some(client) = telemetry::client_tag() {
+        if client == "unknown" {
+            println!(
+                "  Client: {} {}",
+                client.dimmed(),
+                format!(
+                    "({} is not a client the CLI knows; sent as unknown)",
+                    telemetry::CLIENT_ENV
+                )
+                .yellow()
+            );
+        } else {
+            println!("  Client: {}", client.dimmed());
+        }
+    }
 
     println!();
     println!("  Learn more: {}", telemetry::TELEMETRY_DOCS_URL.cyan());
