@@ -513,7 +513,10 @@ timed-out action up with `sandbox_action`. Once `protocol_submit` or
 returns `executionId`, `settled: false`, the last state read and `pollError`
 (with the status), with a `next` that says to read it with `protocol_intent` and
 not resubmit; a 5xx, 408 or 429 read, or a complete 2xx without a state, is read
-again until the wait ends, keeping the last state.
+again until the wait ends, keeping the last state. A result for a submitted
+execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
+`settled`, `pollError`, `next` and a `note`, and leaves the rest to
+`protocol_intent`.
 A submit request that fails in transit answers with that request's error, and
 the submit may still have been taken. `dev_step` reports a failed status read
 after its

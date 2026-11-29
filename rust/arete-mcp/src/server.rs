@@ -3576,7 +3576,9 @@ impl AreteMcp {
                           per-transaction states with signatures. When `settled` is false, \
                           read it later with protocol_intent and do not resubmit; \
                           `pollError` then says why, when reading its state failed after \
-                          the submit."
+                          the submit. A result over the 512 KiB tool-result cap keeps only \
+                          `executionId`, `state`, `settled`, `pollError`, `next` and a \
+                          `note`; read the rest with protocol_intent."
     )]
     async fn protocol_submit(
         &self,
@@ -3595,7 +3597,7 @@ impl AreteMcp {
             )
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        submitted_result(&result)
     }
 
     #[tool(
@@ -3668,8 +3670,9 @@ impl AreteMcp {
                           directory. A refusal returns `state: \"refused\"` with the `rule` it \
                           broke and why, and nothing is signed or sent.\n\n\
                           Otherwise returns what protocol_submit returns plus the prepare \
-                          `summary`. Guard and access rejections come back as `state: \
-                          \"rejected\"` like protocol_prepare."
+                          `summary` (both left out of a result over the 512 KiB cap, which \
+                          still names the execution). Guard and access rejections come back \
+                          as `state: \"rejected\"` like protocol_prepare."
     )]
     async fn protocol_execute(
         &self,
@@ -3695,7 +3698,7 @@ impl AreteMcp {
             )
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        submitted_result(&result)
     }
 
     #[tool(
@@ -4845,6 +4848,36 @@ fn shaped_result(value: &serde_json::Value) -> Result<CallToolResult, McpError> 
     let text = serde_json::to_string(value)
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
     bounded_result(text)
+}
+
+/// The result of `protocol_submit` or `protocol_execute`. Once the submit
+/// was acknowledged (`settled` is set), the execution id must reach the
+/// caller whatever the size of the rest: over the cap, the answer keeps
+/// what identifies the execution and how to read it instead of the size
+/// refusal, leaving out the transaction list and the simulation summary.
+fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(result)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    if text.len() <= MAX_RESPONSE_BYTES || result.get("settled").is_none() {
+        return bounded_result(text);
+    }
+    let mut compact = json!({
+        "executionId": result["executionId"],
+        "state": result["state"],
+        "settled": result["settled"],
+        "note": format!(
+            "The transactions and the other details were left out: the full result is {} bytes, \
+             over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. Read the \
+             execution with protocol_intent and this `executionId`.",
+            text.len()
+        ),
+    });
+    for key in ["pollError", "next"] {
+        if let Some(value) = result.get(key) {
+            compact[key] = value.clone();
+        }
+    }
+    shaped_result(&compact)
 }
 
 /// Return reshaped text (a brief list, search page or vocabulary) only if it
@@ -6591,6 +6624,44 @@ mod explore_args_tests {
         let err = bounded_result("x".repeat(MAX_RESPONSE_BYTES + 1)).unwrap_err();
         assert!(err.message.contains("byte limit"), "{}", err.message);
         assert!(bounded_result("[]".to_string()).is_ok());
+    }
+
+    /// A submitted execution's result over the cap keeps the fields that
+    /// identify it, whichever part made it too large; a result that was
+    /// never submitted is still refused for its size.
+    #[test]
+    fn an_oversized_submitted_result_keeps_the_execution() {
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let result = serde_json::json!({
+            "step": "tip",
+            "executionId": "e-1",
+            "state": "submitting",
+            "settled": false,
+            "transactions": [],
+            "pollError": "Reading execution e-1 failed (401 Unauthorized): {}",
+            "next": next,
+            "summary": { "transactions": [{ "logs": "x".repeat(MAX_RESPONSE_BYTES) }] },
+        });
+        let answer = submitted_result(&result).unwrap();
+        let text = serde_json::to_value(&answer).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["executionId"], "e-1", "{body}");
+        assert_eq!(body["state"], "submitting", "{body}");
+        assert_eq!(body["settled"], false, "{body}");
+        assert_eq!(body["pollError"], result["pollError"], "{body}");
+        assert_eq!(body["next"], next, "{body}");
+        assert!(body["note"].as_str().unwrap().contains("protocol_intent"));
+        assert!(body.get("summary").is_none() && body.get("transactions").is_none());
+
+        let refused = serde_json::json!({
+            "state": "refused",
+            "summary": { "transactions": [{ "logs": "x".repeat(MAX_RESPONSE_BYTES) }] },
+        });
+        let err = submitted_result(&refused).unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
     }
 
     #[test]
@@ -8946,6 +9017,55 @@ mod deadline_tests {
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["state"], json!("completed"), "{body}");
         assert_eq!(body["settled"], json!(true), "{body}");
+    }
+
+    /// Once a submit is acknowledged, the tool-result cap never costs the
+    /// agent the execution id: a result its transaction list makes too
+    /// large answers with the execution, its state, the failed status read
+    /// and the do-not-resubmit hint, and a result that fits is unchanged.
+    #[tokio::test]
+    async fn an_oversized_unsettled_result_still_names_the_execution() {
+        let (base, _) = api_answering(|request| {
+            let submitted = |id: &str, logs: String| {
+                json!({ "executionId": id, "state": "submitting",
+                    "transactions": [{ "index": 0, "state": "sent", "logs": logs }] })
+            };
+            Some(if request.starts_with("POST /ws/sessions ") {
+                (200, json!({ "token": "session-token" }))
+            } else if request.starts_with("POST /api/execution-intents/e-big/submit ") {
+                (200, submitted("e-big", "x".repeat(MAX_RESPONSE_BYTES)))
+            } else if request.starts_with("POST /api/execution-intents/e-small/submit ") {
+                (200, submitted("e-small", "ok".into()))
+            } else {
+                (401, json!({ "error": "session expired" }))
+            })
+        });
+        let mut session = Session::open(protocol_server(&base)).await;
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let answered = |id: u64, answer: Value| {
+            assert!(answer.get("error").is_none(), "{id}: {answer}");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            let body: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(body["state"], json!("submitting"), "{body}");
+            assert_eq!(body["settled"], json!(false), "{body}");
+            assert_eq!(body["next"], json!(next), "{body}");
+            let poll_error = body["pollError"].as_str().unwrap();
+            assert!(poll_error.contains("(401 Unauthorized)"), "{poll_error}");
+            body
+        };
+
+        session.send(&submit_call(17, "e-big")).await;
+        let body = answered(17, session.reply(17).await);
+        assert_eq!(body["executionId"], json!("e-big"), "{body}");
+        assert!(body.get("transactions").is_none(), "the list was kept");
+        let note = body["note"].as_str().unwrap();
+        assert!(note.contains("protocol_intent"), "{note}");
+
+        session.send(&submit_call(18, "e-small")).await;
+        let body = answered(18, session.reply(18).await);
+        assert_eq!(body["executionId"], json!("e-small"), "{body}");
+        assert_eq!(body["transactions"][0]["logs"], json!("ok"), "{body}");
+        assert!(body.get("note").is_none(), "{body}");
     }
 
     /// A read tool whose registry answer asks for a claim link mints one

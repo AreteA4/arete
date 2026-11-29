@@ -238,6 +238,12 @@ No tool call waits on the network forever. Two bounds apply:
   its submit with the execution id and "do not resubmit"; a submit request
   it loses in transit is reported as `Submit of '<step>' failed`, so check
   the environment's state before running that step again.
+  A `protocol_submit` or `protocol_execute` result for a submitted
+  execution that is over the 512 KiB tool-result cap (a long transaction
+  list or simulation summary) is not refused for its size: it answers with
+  `executionId`, `state`, `settled`, `pollError` when the status read
+  failed, `next` and a `note` saying the rest was left out and to read the
+  execution with `protocol_intent`.
 
 ### Which tools are listed
 
@@ -335,7 +341,9 @@ descriptor tools return the registry's sign-in error.
 Summaries, sections, views and operations are cut from the full descriptor on
 the client (`arete_mcp::descriptor`, shared with `a4 explore`). `full: true`
 bodies are the registry's JSON, passed through unchanged. Any tool result over
-512 KB is refused rather than truncated. Install descriptors are read up to
+512 KB is refused rather than truncated, except that of an execution
+`protocol_submit` or `protocol_execute` has submitted (see
+[Deadlines](#deadlines)). Install descriptors are read up to
 8 MB so the summary, views and WebSocket URL of a stack with large programs
 still come back; only `full: true` on such a descriptor is refused, with the
 arguments that return less. Past 8 MB, `explore_stack_schema` still lists the
