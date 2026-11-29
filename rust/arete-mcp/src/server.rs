@@ -2642,7 +2642,11 @@ impl AreteMcp {
                           `chain_failed`, `rejected`, ...), `executionId`, `instanceId` and \
                           per-transaction states; a guard rejection comes back as `state: \
                           \"rejected\"` with its code. Every step is appended to \
-                          `.arete/dev/history.jsonl` for `a4 dev replay`."
+                          `.arete/dev/history.jsonl` for `a4 dev replay`. A result over the \
+                          512 KiB tool-result cap keeps its fields that are not lists or \
+                          objects, `wallet`, each transaction's `index`, `state` and \
+                          `signature`, and a `note`: the step ran, so do not run it again \
+                          for the rest."
     )]
     async fn dev_step(
         &self,
@@ -2657,7 +2661,11 @@ impl AreteMcp {
             result: None,
         };
         let result = client.step(&request).await.map_err(dev_error)?;
-        shaped_result(&result)
+        execution_result(
+            &result,
+            " The step ran and is recorded in `.arete/dev/history.jsonl`: do not run it again \
+             for the rest. Read its instance with dev_instance.",
+        )
     }
 
     #[tool(
@@ -3578,7 +3586,8 @@ impl AreteMcp {
                           `pollError` then says why, when reading its state failed after \
                           the submit. A result over the 512 KiB tool-result cap keeps only \
                           `executionId`, `state`, `settled`, `pollError`, `next` and a \
-                          `note`; read the rest with protocol_intent."
+                          `note`; protocol_intent returns the execution's state and each \
+                          transaction's index, state and signature."
     )]
     async fn protocol_submit(
         &self,
@@ -3605,7 +3614,10 @@ impl AreteMcp {
                           (`prepared`, `submitting`, `partially_completed`, `completed`, \
                           `chain_failed`, `submitted_unknown`, `expired`, `rejected`) and \
                           per-transaction states and signatures, plus `receiptUrl` when Arete \
-                          issues receipts for the deployment (check one with protocol_receipt)."
+                          issues receipts for the deployment (check one with protocol_receipt). \
+                          An intent over the 512 KiB tool-result cap keeps its fields that \
+                          are not lists or objects, each transaction's `index`, `state` and \
+                          `signature`, and a `note`."
     )]
     async fn protocol_intent(
         &self,
@@ -3617,7 +3629,7 @@ impl AreteMcp {
             .intent(&target, &args.execution_id)
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        execution_result(&result, "")
     }
 
     #[tool(
@@ -3671,8 +3683,10 @@ impl AreteMcp {
                           broke and why, and nothing is signed or sent.\n\n\
                           Otherwise returns what protocol_submit returns plus the prepare \
                           `summary` (both left out of a result over the 512 KiB cap, which \
-                          still names the execution). Guard and access rejections come back \
-                          as `state: \"rejected\"` like protocol_prepare."
+                          still names the execution; protocol_intent returns its state and \
+                          each transaction's index, state and signature, not the summary). \
+                          Guard and access rejections come back as `state: \"rejected\"` \
+                          like protocol_prepare."
     )]
     async fn protocol_execute(
         &self,
@@ -4867,8 +4881,9 @@ fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
         "settled": result["settled"],
         "note": format!(
             "The transactions and the other details were left out: the full result is {} bytes, \
-             over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. Read the \
-             execution with protocol_intent and this `executionId`.",
+             over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. protocol_intent \
+             with this `executionId` returns its state and each transaction's index, state \
+             and signature.",
             text.len()
         ),
     });
@@ -4878,6 +4893,51 @@ fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
         }
     }
     shaped_result(&compact)
+}
+
+/// The result of `protocol_intent` or `dev_step`: what happened to an
+/// execution, which the caller cannot get any other way over MCP (and a
+/// dev step has already run). Over the cap, the answer keeps the fields
+/// that say what happened instead of the size refusal: the top-level
+/// fields that are not lists or objects, `wallet`, and each transaction's
+/// `index`, `state` and `signature`. `then` is added to the `note`.
+fn execution_result(result: &Value, then: &str) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(result)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    let Some(fields) = result
+        .as_object()
+        .filter(|_| text.len() > MAX_RESPONSE_BYTES)
+    else {
+        return bounded_result(text);
+    };
+    let mut compact: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter(|(key, value)| *key == "wallet" || !(value.is_array() || value.is_object()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(rows) = fields.get("transactions").and_then(Value::as_array) {
+        let rows = rows
+            .iter()
+            .map(|row| {
+                ["index", "state", "signature"]
+                    .into_iter()
+                    .filter_map(|key| Some((key.to_string(), row.get(key)?.clone())))
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .map(Value::Object)
+            .collect();
+        compact.insert("transactions".to_string(), Value::Array(rows));
+    }
+    compact.insert(
+        "note".to_string(),
+        json!(format!(
+            "Each transaction keeps only its `index`, `state` and `signature`, and every other \
+             list or object but `wallet` was left out: the full result is {} bytes, over the \
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result.{then}",
+            text.len()
+        )),
+    );
+    shaped_result(&Value::Object(compact))
 }
 
 /// Return reshaped text (a brief list, search page or vocabulary) only if it
@@ -6661,6 +6721,80 @@ mod explore_args_tests {
             "summary": { "transactions": [{ "logs": "x".repeat(MAX_RESPONSE_BYTES) }] },
         });
         let err = submitted_result(&refused).unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
+    }
+
+    /// An execution read back over the cap keeps what happened to it: its
+    /// scalar fields and each transaction's `index`, `state` and
+    /// `signature`. Within the cap it is unchanged, and a compact answer
+    /// that is itself over the cap is still refused.
+    #[test]
+    fn an_oversized_execution_result_keeps_its_outcome() {
+        let body = |answer: CallToolResult| -> Value {
+            let answer = serde_json::to_value(&answer).unwrap();
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let intent = |logs: usize| {
+            serde_json::json!({
+                "executionId": "e-1",
+                "instanceId": null,
+                "state": "partially_completed",
+                "receiptUrl": "https://arete.run/r/1",
+                "deployment": { "deploymentId": "d-1" },
+                "transactions": [
+                    { "index": 0, "state": "confirmed", "signature": "sig-0",
+                      "error": null, "logs": "x".repeat(logs) },
+                    { "index": 1, "state": "failed", "error": { "code": 6001 } },
+                    "not a row",
+                ],
+            })
+        };
+        let small = intent(2);
+        assert_eq!(body(execution_result(&small, "").unwrap()), small);
+
+        let compact = body(execution_result(&intent(MAX_RESPONSE_BYTES), "").unwrap());
+        let note = compact["note"].as_str().unwrap();
+        assert!(note.ends_with("limit for a single tool result."), "{note}");
+        assert_eq!(
+            compact,
+            serde_json::json!({
+                "executionId": "e-1",
+                "instanceId": null,
+                "state": "partially_completed",
+                "receiptUrl": "https://arete.run/r/1",
+                "transactions": [
+                    { "index": 0, "state": "confirmed", "signature": "sig-0" },
+                    { "index": 1, "state": "failed" },
+                    {},
+                ],
+                "note": note,
+            })
+        );
+
+        // A dev step's result keeps its `step` and `wallet`, and its note
+        // ends with what the caller can do next.
+        let step = serde_json::json!({
+            "step": "tip",
+            "wallet": "default",
+            "executionId": "e-2",
+            "instanceId": "i-1",
+            "state": "completed",
+            "transactions": [{ "index": 0, "state": "confirmed", "signature": "sig",
+                "logs": "x".repeat(MAX_RESPONSE_BYTES) }],
+        });
+        let compact = body(execution_result(&step, " Do not run it again.").unwrap());
+        assert_eq!(compact["step"], "tip", "{compact}");
+        assert_eq!(compact["wallet"], "default", "{compact}");
+        assert_eq!(compact["executionId"], "e-2", "{compact}");
+        assert_eq!(
+            compact["transactions"],
+            serde_json::json!([{ "index": 0, "state": "confirmed", "signature": "sig" }])
+        );
+        let note = compact["note"].as_str().unwrap();
+        assert!(note.ends_with(" Do not run it again."), "{note}");
+
+        let refused = serde_json::json!({ "state": "x".repeat(MAX_RESPONSE_BYTES + 1) });
+        let err = execution_result(&refused, "").unwrap_err();
         assert!(err.message.contains("byte limit"), "{}", err.message);
     }
 
@@ -9023,9 +9157,16 @@ mod deadline_tests {
     /// agent the execution id: a result its transaction list makes too
     /// large answers with the execution, its state, the failed status read
     /// and the do-not-resubmit hint, and a result that fits is unchanged.
+    /// `protocol_intent`, which the compact answer points to, then answers
+    /// the same oversized intent with its state and its transactions'
+    /// states instead of the size refusal.
     #[tokio::test]
     async fn an_oversized_unsettled_result_still_names_the_execution() {
-        let (base, _) = api_answering(|request| {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (base, _) = api_answering(move |request| {
+            // The first read of `e-big` is the settle wait's: it is refused.
+            let read_again = request.starts_with("GET /api/execution-intents/e-big ")
+                && reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
             let submitted = |id: &str, logs: String| {
                 json!({ "executionId": id, "state": "submitting",
                     "transactions": [{ "index": 0, "state": "sent", "logs": logs }] })
@@ -9036,6 +9177,13 @@ mod deadline_tests {
                 (200, submitted("e-big", "x".repeat(MAX_RESPONSE_BYTES)))
             } else if request.starts_with("POST /api/execution-intents/e-small/submit ") {
                 (200, submitted("e-small", "ok".into()))
+            } else if read_again {
+                (
+                    200,
+                    json!({ "executionId": "e-big", "state": "completed", "instanceId": "i-1",
+                        "transactions": [{ "index": 0, "state": "confirmed", "signature": "sig-0",
+                            "logs": "x".repeat(MAX_RESPONSE_BYTES) }] }),
+                )
             } else {
                 (401, json!({ "error": "session expired" }))
             })
@@ -9060,6 +9208,28 @@ mod deadline_tests {
         assert!(body.get("transactions").is_none(), "the list was kept");
         let note = body["note"].as_str().unwrap();
         assert!(note.contains("protocol_intent"), "{note}");
+
+        let read = json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
+            "name": "protocol_intent",
+            "arguments": {"executionId": "e-big", "deployment": "d-1"},
+        }});
+        session.send(&read.to_string()).await;
+        let answer = session.reply(19).await;
+        assert!(answer.get("error").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["executionId"], json!("e-big"), "{body}");
+        assert_eq!(body["state"], json!("completed"), "{body}");
+        assert_eq!(body["instanceId"], json!("i-1"), "{body}");
+        assert_eq!(
+            body["transactions"],
+            json!([{ "index": 0, "state": "confirmed", "signature": "sig-0" }]),
+            "{body}"
+        );
+        assert!(
+            body["note"].as_str().unwrap().contains("left out"),
+            "{body}"
+        );
 
         session.send(&submit_call(18, "e-small")).await;
         let body = answered(18, session.reply(18).await);

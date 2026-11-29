@@ -516,8 +516,10 @@ or stalls after the headers (`pollError` then names the HTTP status) returns
 or 429 read, whether or not its body arrives whole, or a complete 2xx without a
 state, is read again until the wait ends, keeping the last state. A result for a submitted
 execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
-`settled`, `pollError`, `next` and a `note`, and leaves the rest to
-`protocol_intent`.
+`settled`, `pollError`, `next` and a `note`; `protocol_intent` then returns its
+state and each transaction's index, state and signature. A `protocol_intent` or
+`dev_step` result over the cap keeps its fields that are not lists or objects,
+each transaction's `index`, `state` and `signature`, and a `note`.
 A submit request that fails in transit answers with that request's error, and
 the submit may still have been taken. `dev_step` reports a failed status read
 after its

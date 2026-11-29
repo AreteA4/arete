@@ -243,8 +243,13 @@ No tool call waits on the network forever. Two bounds apply:
   execution that is over the 512 KiB tool-result cap (a long transaction
   list or simulation summary) is not refused for its size: it answers with
   `executionId`, `state`, `settled`, `pollError` when the status read
-  failed, `next` and a `note` saying the rest was left out and to read the
-  execution with `protocol_intent`.
+  failed, `next` and a `note` saying the rest was left out. `protocol_intent`
+  then returns the execution's state and each transaction's index, state
+  and signature: an intent over the cap, like a `dev_step` result over it,
+  keeps its fields that are not lists or objects (and `wallet`), each
+  transaction's `index`, `state` and `signature`, and a `note`, with the
+  other per-transaction details left out. The simulation summary is not
+  kept.
 
 ### Which tools are listed
 
