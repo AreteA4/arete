@@ -23,15 +23,18 @@ in its own framing.
 A client that does not read stdout is held back rather than buffered for.
 At most 32 requests are passed on whose reply is not yet written: the next
 ones wait, neither refused nor run, until a reply is written or a request
-cancelled. While they wait the server still reads stdin, so a cancellation,
-or any other message of up to 64 KiB that is not a request, is acted on at
-once, and a request cancelled while it waits is dropped unanswered; once
-64 KiB of requests wait it decodes no more, reads 64 KiB further ahead and
-leaves the rest in the pipe. What then waits on stdout is the results of
-those 32 requests and one encoded reply, as a reply is encoded only when it
-is its turn to be written, and the client's own writes block until it reads
-again. A reply over the 16 MiB limit on a message is not sent: its request
-is answered with an `Internal error` (`-32603`) instead.
+cancelled. That limits the requests in flight for a client that does read,
+too: with 32 slow calls in flight the next request, a `ping` included, waits
+until one of them is answered or cancelled. While they wait the server
+still reads stdin, so a cancellation, or any other message of up to 64 KiB
+that is not a request, is acted on at once, and a request cancelled while
+it waits is dropped unanswered; once 64 KiB of requests wait it decodes no
+more, reads 64 KiB further ahead and leaves the rest in the pipe. What then
+waits on stdout is the results of those 32 requests and one encoded reply,
+as a reply is encoded only when it is its turn to be written, and the
+client's own writes block until it reads again. A reply over the 16 MiB
+limit on a message is not sent: its request is answered with an
+`Internal error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
 32 back at once, but its handler is not stopped: it runs to its end and its

@@ -138,13 +138,14 @@ enum Commands {
     /// gets a JSON-RPC parse error, and a header block that cannot be used
     /// gets one and closes the stream. A client that does not read stdout
     /// is held back rather than buffered for: at most 32 requests are
-    /// passed on whose reply is not yet written, and the next ones wait
-    /// until a reply is written or a request cancelled. A cancellation sent
-    /// behind them is still acted on; past 64 KiB of waiting requests the
-    /// rest of stdin is left to back up. The request handlers running at
-    /// once are capped too, at 1024, cancelled requests' included until
-    /// their handler finishes (a cancelled call is not stopped, only its
-    /// reply dropped): a request past that cap gets a `Server busy` error
+    /// passed on whose reply is not yet written, and the next ones, a
+    /// `ping` included, wait until a reply is written or a request
+    /// cancelled, however fast the client reads. A cancellation sent behind
+    /// them is still acted on; past 64 KiB of waiting requests the rest of
+    /// stdin is left to back up. The request handlers running at once are
+    /// capped too, at 1024, cancelled requests' included until their
+    /// handler finishes (a cancelled call is not stopped, only its reply
+    /// dropped): a request past that cap gets a `Server busy` error
     /// (-32000), so no client can pile up running handlers. Nothing but MCP
     /// frames is written to stdout; logs go to stderr.
     Mcp(commands::mcp::McpArgs),

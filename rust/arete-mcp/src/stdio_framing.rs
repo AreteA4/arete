@@ -2498,7 +2498,12 @@ mod tests {
             let mut transport = StdioTransport::new(input.as_slice(), write);
             transport.receive().await.unwrap();
             transport.receive().await.unwrap();
-            transport.send(too_long(1)).await.unwrap();
+            // What is written is the error, which fits the pipe. The reply
+            // itself would not, and its send would wait on the client.
+            tokio::time::timeout(Duration::from_secs(30), transport.send(too_long(1)))
+                .await
+                .expect("the send waited on the client: the reply was sent, not the error")
+                .unwrap();
             transport.send(reply(2)).await.unwrap();
             let replies = read_replies(&mut client, 2).await;
             assert_eq!(replies[0].0, framing);
