@@ -4090,48 +4090,31 @@ impl AreteMcp {
             .await?
         {
             reject_url_token(&args.url)?;
-            let auth = sandbox.stream_auth(&args.url, refused.clone());
+            let info = connecting(args.url, "sandbox")?;
+            let auth = sandbox.stream_auth(&info.url, refused.clone());
             let id = match self
                 .connections
-                .connect_with(args.url.clone(), Some(auth), Some(refused.clone()))
+                .connect_with(info.url.clone(), Some(auth), Some(refused.clone()))
                 .await
             {
                 Ok(id) => id,
                 Err(error) => return Err(self.sandbox_stream_error(error, &refused).await),
             };
-            let info = ConnectionInfo {
-                connection_id: id,
-                url: args.url,
-                state: "Connecting".to_string(),
-                key_source: Some("sandbox"),
-                sandbox_refusal: None,
-            };
-            return Ok(CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string(&info).unwrap_or_default(),
-            )]));
+            return Ok(connected(info, id));
         }
         let resolved = credentials::resolve(args.api_key, &args.url)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let info = connecting(args.url, resolved.source.as_str())?;
 
         let id = match self
             .connections
-            .connect(args.url.clone(), resolved.key)
+            .connect(info.url.clone(), resolved.key)
             .await
         {
             Ok(id) => id,
             Err(error) => return Err(self.direct_stream_error(error, &refused).await),
         };
-
-        let info = ConnectionInfo {
-            connection_id: id,
-            url: args.url,
-            state: "Connecting".to_string(),
-            key_source: Some(resolved.source.as_str()),
-            sandbox_refusal: None,
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&info).unwrap_or_default(),
-        )]))
+        Ok(connected(info, id))
     }
 
     #[tool(description = "Close an open Arete connection by id. \
@@ -4360,9 +4343,34 @@ impl AreteMcp {
     ) -> Result<CallToolResult, McpError> {
         validate_view_name(&args.view)?;
 
-        let conn = self.connections.get(&args.connection_id).ok_or_else(|| {
+        // The reply repeats the arguments, so it is built, and refused if
+        // it is over the tool-result cap, before anything is subscribed:
+        // refused afterwards, the subscription would exist and its id be
+        // lost with the reply.
+        let subscription_id = self.subscriptions.next_id();
+        let mut repeated = vec![
+            ("connection_id", args.connection_id.len()),
+            ("view", args.view.len()),
+        ];
+        repeated.extend(args.key.as_ref().map(|key| ("key", key.len())));
+        let response = subscribe_response(SubscriptionInfo {
+            subscription_id: subscription_id.clone(),
+            connection_id: args.connection_id,
+            view: args.view,
+            key: args.key,
+        });
+        let reply = fitting_reply(&response).map_err(|bytes| {
+            repeats_too_much(
+                &repeated,
+                bytes,
+                "Nothing was subscribed; call again with shorter arguments.",
+            )
+        })?;
+        let info = response.info;
+
+        let conn = self.connections.get(&info.connection_id).ok_or_else(|| {
             McpError::invalid_params(
-                format!("unknown connection_id: {}", args.connection_id),
+                format!("unknown connection_id: {}", info.connection_id),
                 None,
             )
         })?;
@@ -4381,15 +4389,14 @@ impl AreteMcp {
             return Err(McpError::invalid_params(
                 format!(
                     "connection {} was disconnected concurrently; subscription not created",
-                    args.connection_id
+                    info.connection_id
                 ),
                 None,
             ));
         }
 
-        let subscription_id = self.subscriptions.next_id();
-        let mut query = SubscriptionQuery::new(&args.view);
-        query.key = args.key.clone();
+        let mut query = SubscriptionQuery::new(&info.view);
+        query.key = info.key.clone();
         let mut sub = Subscription::new(&subscription_id, query);
         if let Some(snap) = args.with_snapshot {
             sub = sub.with_snapshot(snap);
@@ -4397,26 +4404,18 @@ impl AreteMcp {
         let lease = conn.manager.subscribe(sub).await.map_err(|error| {
             McpError::internal_error(format!("failed to subscribe: {error}"), None)
         })?;
-        let entry = self.subscriptions.insert(
+        self.subscriptions.insert(
             subscription_id,
-            args.connection_id.clone(),
-            args.view.clone(),
-            args.key.clone(),
+            info.connection_id,
+            info.view,
+            info.key,
             lease,
         );
         // Guard explicitly dropped at end of scope; keeping it named ensures
         // the compiler won't reorder it before the dispatch.
         drop(alive_guard);
 
-        let info = SubscriptionInfo {
-            subscription_id: entry.id.clone(),
-            connection_id: entry.connection_id.clone(),
-            view: entry.view.clone(),
-            key: entry.key.clone(),
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            serde_json::to_string(&subscribe_response(info)).unwrap_or_default(),
-        )]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(reply)]))
     }
 
     #[tool(description = "Cancel a subscription by id.")]
@@ -5654,8 +5653,9 @@ fn narrow_for(tool: &str) -> &'static str {
             "Filter by `connection_id`, or `unsubscribe` what is no longer needed."
         }
         "list_connections" => "`disconnect` the connections that are no longer needed.",
-        // What is left repeats the call's arguments (`connect`, `subscribe`,
-        // an argument of the wrong type) or is short.
+        // What is left is short, or is what rmcp answers an argument of
+        // the wrong type with. `connect` and `subscribe` repeat their
+        // arguments too, and refuse them before they change anything.
         _ => {
             "This tool has no narrower form: a result that repeats the call's arguments is \
               shorter with shorter arguments."
@@ -5681,6 +5681,75 @@ fn held_to_cap(
         }
     }
     result
+}
+
+/// The text of `reply`, if it fits the 512 KiB tool-result cap; else how
+/// long it is. For a tool whose reply repeats its arguments and whose call
+/// opens or registers something: it checks the reply with this before it
+/// does, as `held_to_cap` would refuse the reply only afterwards, when
+/// what the call made exists and the reply that names it is lost.
+fn fitting_reply(reply: &impl Serialize) -> Result<String, usize> {
+    let mut text = Capped::default();
+    // `Capped` takes every write.
+    drop(serde_json::to_writer(&mut text, reply));
+    if text.bytes > MAX_RESPONSE_BYTES {
+        return Err(text.bytes);
+    }
+    Ok(String::from_utf8(text.kept).unwrap_or_default())
+}
+
+/// The refusal of a call whose reply would repeat `arguments` (each with
+/// its length) at `bytes` in all, over the tool-result cap. `unchanged`
+/// says that the call did nothing, and what to do.
+fn repeats_too_much(arguments: &[(&str, usize)], bytes: usize, unchanged: &str) -> McpError {
+    let arguments: Vec<String> = arguments
+        .iter()
+        .map(|(name, bytes)| format!("`{name}` ({bytes} bytes)"))
+        .collect();
+    McpError::invalid_params(
+        format!(
+            "the reply repeats {} and would be {bytes} bytes as JSON, over the \
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result. {unchanged}",
+            arguments.join(", ")
+        ),
+        None,
+    )
+}
+
+/// A connection id as `ConnectionRegistry` makes them: the 32 hex digits
+/// of a UUID. It stands for the id in the reply `connecting` measures.
+const CONNECTION_ID_SHAPE: &str = "00000000000000000000000000000000";
+
+/// The reply to a `connect` to `url`, but for the connection's id, if it
+/// fits the tool-result cap. The reply repeats `url`, so `connect` asks
+/// this before it opens the connection: refused afterwards, the
+/// connection would be open and its id lost with the reply.
+fn connecting(url: String, key_source: &'static str) -> Result<ConnectionInfo, McpError> {
+    let info = ConnectionInfo {
+        connection_id: CONNECTION_ID_SHAPE.to_string(),
+        url,
+        state: "Connecting".to_string(),
+        key_source: Some(key_source),
+        sandbox_refusal: None,
+    };
+    match fitting_reply(&info) {
+        Ok(_) => Ok(info),
+        Err(bytes) => Err(repeats_too_much(
+            &[("url", info.url.len())],
+            bytes,
+            "No connection was opened; call again with a shorter `url`.",
+        )),
+    }
+}
+
+/// The `connect` result for the connection `id`: `info`, which
+/// `connecting` found to fit, with the id in its place.
+fn connected(mut info: ConnectionInfo, id: String) -> CallToolResult {
+    debug_assert_eq!(id.len(), CONNECTION_ID_SHAPE.len());
+    info.connection_id = id;
+    CallToolResult::success(vec![ContentBlock::text(
+        serde_json::to_string(&info).unwrap_or_default(),
+    )])
 }
 
 /// What the cap counts of a tool result: the bytes of its text, as the
@@ -5965,6 +6034,152 @@ mod tool_result_cap_tests {
         let info = serde_json::to_vec(&server.get_info()).unwrap().len();
         assert!(tools < MAX_RESPONSE_BYTES / 2, "{tools}");
         assert!(info < 1024, "{info}");
+    }
+
+    /// The server a `connect` or `subscribe` is refused by, with no
+    /// sandbox to read through.
+    fn server() -> AreteMcp {
+        AreteMcp::with_agents(
+            crate::protocol_agent::ProtocolAgent::new(None),
+            crate::sandbox::SandboxClient::from_values(None, None, None),
+        )
+    }
+
+    fn subscribe_args(key: String) -> Parameters<SubscribeArgs> {
+        Parameters(SubscribeArgs {
+            connection_id: "nowhere".into(),
+            view: "Thing/list".into(),
+            key: Some(key),
+            with_snapshot: None,
+        })
+    }
+
+    // A subscription is made only against a live WebSocket, so the check
+    // is driven with no connection: it comes before the connection is
+    // looked up, which comes before the lease is taken.
+    #[tokio::test]
+    async fn subscribe_refuses_arguments_its_reply_cannot_repeat_before_it_subscribes() {
+        let server = server();
+        // What the reply takes around the key: the id is always as long.
+        let around = fitting_reply(&subscribe_response(SubscriptionInfo {
+            subscription_id: server.subscriptions.next_id(),
+            connection_id: "nowhere".into(),
+            view: "Thing/list".into(),
+            key: Some(String::new()),
+        }))
+        .unwrap()
+        .len();
+
+        let key = "k".repeat(MAX_RESPONSE_BYTES - around + 1);
+        let error = server.subscribe(subscribe_args(key)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            format!(
+                "the reply repeats `connection_id` (7 bytes), `view` (10 bytes), `key` ({} \
+                 bytes) and would be {} bytes as JSON, over the {MAX_RESPONSE_BYTES} byte limit \
+                 for a single tool result. Nothing was subscribed; call again with shorter \
+                 arguments.",
+                MAX_RESPONSE_BYTES - around + 1,
+                MAX_RESPONSE_BYTES + 1
+            )
+        );
+        assert!(server.subscriptions.list(None).is_empty());
+
+        // The bound is on the reply's JSON: a key half as long that takes
+        // two bytes a character there is refused as well.
+        let quotes = "\"".repeat(MAX_RESPONSE_BYTES / 2);
+        let error = server.subscribe(subscribe_args(quotes)).await.unwrap_err();
+        assert!(
+            error.message.contains("Nothing was subscribed"),
+            "{error:?}"
+        );
+        assert!(server.subscriptions.list(None).is_empty());
+
+        // One byte less passes the check: the call goes on to look its
+        // connection up, as a call with a short key does.
+        for key in ["k".repeat(MAX_RESPONSE_BYTES - around), "k".into()] {
+            let error = server.subscribe(subscribe_args(key)).await.unwrap_err();
+            assert_eq!(error.message, "unknown connection_id: nowhere");
+        }
+        assert!(server.subscriptions.list(None).is_empty());
+    }
+
+    #[test]
+    fn the_reply_checked_before_a_call_changes_anything_is_the_reply_sent() {
+        let response = || {
+            subscribe_response(SubscriptionInfo {
+                subscription_id: "sub_9".into(),
+                connection_id: "conn_1".into(),
+                view: "OreRound/latest".into(),
+                key: Some("7".into()),
+            })
+        };
+        assert_eq!(
+            fitting_reply(&response()).unwrap(),
+            serde_json::to_string(&response()).unwrap()
+        );
+
+        let info = connecting("wss://ore.stack.arete.run".into(), "none").unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let result = connected(info, id.into());
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            format!(
+                r#"{{"connection_id":"{id}","url":"wss://ore.stack.arete.run","state":"Connecting","key_source":"none"}}"#
+            )
+        );
+    }
+
+    // A connection is opened only against a live WebSocket, so what is
+    // driven is the refusal, which comes before one is opened.
+    #[tokio::test]
+    async fn connect_refuses_a_url_its_reply_cannot_repeat_before_it_connects() {
+        let connect = |server: AreteMcp, url: String| async move {
+            let args = ConnectArgs {
+                url,
+                // A key of the call's own: nothing is looked up for it.
+                api_key: Some("a4_sk_test".into()),
+                sandbox: None,
+            };
+            let result = server.connect(Parameters(args)).await;
+            assert!(server.connections.list().is_empty());
+            result
+        };
+        // What the reply takes around the URL.
+        let around = fitting_reply(&connecting(String::new(), "explicit_argument").unwrap())
+            .unwrap()
+            .len();
+        let url = |bytes: usize| {
+            let start = "ws://127.0.0.1:1/";
+            format!("{start}{}", "x".repeat(bytes - start.len()))
+        };
+
+        let error = connect(server(), url(MAX_RESPONSE_BYTES - around + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            format!(
+                "the reply repeats `url` ({} bytes) and would be {} bytes as JSON, over the \
+                 {MAX_RESPONSE_BYTES} byte limit for a single tool result. No connection was \
+                 opened; call again with a shorter `url`.",
+                MAX_RESPONSE_BYTES - around + 1,
+                MAX_RESPONSE_BYTES + 1
+            )
+        );
+
+        // The bound is on the reply's JSON, and one byte less fits it.
+        let quotes = format!("ws://127.0.0.1:1/{}", "\"".repeat(MAX_RESPONSE_BYTES / 2));
+        let error = connect(server(), quotes).await.unwrap_err();
+        assert!(
+            error.message.contains("No connection was opened"),
+            "{error:?}"
+        );
+        let fits = connecting(url(MAX_RESPONSE_BYTES - around), "explicit_argument").unwrap();
+        let result = connected(fits, CONNECTION_ID_SHAPE.into());
+        assert_eq!(tool_result_bytes(&result), MAX_RESPONSE_BYTES);
     }
 }
 

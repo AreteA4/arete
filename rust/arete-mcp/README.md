@@ -379,7 +379,9 @@ program — read it instead of reading SDK source for method names. CLI mirror:
   Returns `{ connection_id, url, state, key_source }`. `api_key` is an
   **optional override** — the server resolves it automatically via the
   precedence described in [Authentication](#authentication) below. Prefer
-  omitting it in agent calls.
+  omitting it in agent calls. The reply repeats `url`: one too long for the
+  reply to fit the 512 KiB tool-result cap is refused before the connection
+  is opened.
 - `disconnect({ connection_id })` — close a connection. Also drops every
   subscription bound to it.
 - `list_connections()` — id, URL, current connection state.
@@ -420,7 +422,10 @@ The key itself is never included in responses or log output.
   to a single entity. Returns a `subscription_id`. The subscription is
   multiplexed over the existing WebSocket — no extra connections are opened.
   The response also carries `next: { tool: "get_recent", arguments: {
-  subscription_id, n } }`, the call that reads the new subscription.
+  subscription_id, n } }`, the call that reads the new subscription. The
+  reply repeats `connection_id`, `view` and `key`: arguments too long for it
+  to fit the 512 KiB tool-result cap are refused before anything is
+  subscribed.
 - `unsubscribe({ subscription_id })` — cancel.
 - `list_subscriptions({ connection_id? })` — list active subscriptions,
   optionally filtered by connection.
