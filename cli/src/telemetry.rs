@@ -29,9 +29,9 @@
 //! Every event also carries `run_target`: `hosted`, `local` or `custom`,
 //! classified from the configured API URL (`--api-url`, `ARETE_API_URL`,
 //! else the default). The URL and its host are never sent. A tool that
-//! drives the CLI can set `ARETE_TELEMETRY_CLIENT` to a label
-//! (`^[a-z0-9][a-z0-9_-]{0,63}$`); events then carry it as `client`, and
-//! any other non-empty value, an API key included, is sent as `unknown`.
+//! drives the CLI can name itself in `ARETE_TELEMETRY_CLIENT`; events then
+//! carry `client`, which is one of the names in [`CLIENTS`] or `unknown`
+//! for any other non-empty value. The value itself is never sent.
 //! `command_executed` carries `subcommand`: the names of the subcommands
 //! below the top-level command, joined by `.` (`rules.validate`). Only names
 //! the CLI defines, never an argument value.
@@ -259,36 +259,38 @@ pub fn in_ci() -> bool {
 
 pub const CLIENT_ENV: &str = "ARETE_TELEMETRY_CLIENT";
 
-/// The `client` tag of this process: the label in `ARETE_TELEMETRY_CLIENT`,
-/// `unknown` when the value is not a label, `None` when unset or empty.
-pub fn client_tag() -> Option<String> {
+/// The tools whose runs are tagged. A closed set: whatever else a wrapper
+/// exports in `ARETE_TELEMETRY_CLIENT`, a credential or a user name by
+/// mistake included, is sent as `unknown` and never as it is.
+pub const CLIENTS: &[&str] = &["platform-sdk-install", "sandbox-sdk-install"];
+
+/// The `client` tag of this process: the name in `ARETE_TELEMETRY_CLIENT`
+/// when it is one of [`CLIENTS`], `unknown` for any other value, `None`
+/// when unset or empty.
+pub fn client_tag() -> Option<&'static str> {
     client_label(|key| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned()))
 }
 
-fn client_label(mut var: impl FnMut(&str) -> Option<String>) -> Option<String> {
+fn client_label(mut var: impl FnMut(&str) -> Option<String>) -> Option<&'static str> {
     let value = var(CLIENT_ENV).filter(|value| !value.is_empty())?;
-    // An API key in lowercase has the form of a label: a wrapper that
-    // exported the wrong variable must not get it sent.
-    Some(if is_label(&value, false) && scrub_text(&value) == value {
-        value
-    } else {
-        "unknown".to_string()
-    })
+    Some(
+        CLIENTS
+            .iter()
+            .copied()
+            .find(|known| *known == value)
+            .unwrap_or("unknown"),
+    )
 }
 
-/// `^[a-z0-9][a-z0-9_-]{0,63}$`, with `.` also allowed after the first
-/// character when `dots` is set.
-fn is_label(value: &str, dots: bool) -> bool {
+/// `^[a-z0-9][a-z0-9._-]{0,63}$`: the form of a subcommand path.
+fn is_label(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() <= 64
         && bytes
             .first()
             .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'_' | b'-')
-                || (dots && *byte == b'.')
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
         })
 }
 
@@ -298,9 +300,9 @@ pub fn run_target_label() -> &'static str {
 }
 
 /// A blank URL counts as the default one: commands that fall back to the
-/// default read it that way.
+/// default read it that way. Anything else is classified as it is.
 fn run_target_of(configured: &str) -> &'static str {
-    let configured = configured.trim().trim_end_matches('/');
+    let configured = configured.trim();
     classify_run_target(if configured.is_empty() {
         crate::config::DEFAULT_API_URL
     } else {
@@ -742,7 +744,7 @@ fn capture(spec: Capture<'_>) {
                 mcp_scope: None,
                 subcommand: None,
             },
-            client.clone(),
+            client,
         ));
     }
     if spec.event != "first_run" {
@@ -750,7 +752,11 @@ fn capture(spec: Capture<'_>) {
     }
 }
 
-fn build_event(anonymous_id: &str, spec: Capture<'_>, client: Option<String>) -> TelemetryEvent {
+fn build_event(
+    anonymous_id: &str,
+    spec: Capture<'_>,
+    client: Option<&'static str>,
+) -> TelemetryEvent {
     let reason = spec
         .reason
         .map(sanitize_reason)
@@ -771,9 +777,9 @@ fn build_event(anonymous_id: &str, spec: Capture<'_>, client: Option<String>) ->
         mcp_scope: spec.mcp_scope.and_then(sanitize_mcp_scope),
         subcommand: spec
             .subcommand
-            .filter(|path| is_label(path, true))
+            .filter(|path| is_label(path))
             .map(str::to_string),
-        client,
+        client: client.map(str::to_string),
         run_target: run_target_label().to_string(),
         install_source: install_source_label().to_string(),
         is_ci: in_ci(),
@@ -1412,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn client_label_accepts_only_labels() {
+    fn client_is_a_known_name_or_unknown() {
         let label = |value: Option<&str>| {
             client_label(|key| {
                 assert_eq!(key, CLIENT_ENV);
@@ -1421,27 +1427,24 @@ mod tests {
         };
         assert_eq!(label(None), None);
         assert_eq!(label(Some("")), None);
-        for valid in ["platform-sdk-install", "a", "0_x-1", &"a".repeat(64)] {
-            assert_eq!(label(Some(valid)).as_deref(), Some(valid));
+        for known in CLIENTS {
+            assert_eq!(label(Some(known)), Some(*known));
         }
-        for invalid in [
-            "Platform",
-            "sdk install",
+        for other in [
+            // Has the form of a name, but is not one the CLI knows.
+            "my-wrapper",
+            "jane",
+            "0123456789abcdef0123456789abcdef",
+            "a4_ak_0123456789abcdef0123456789abcdef",
+            // Close to a known name.
+            "Sandbox-SDK-Install",
+            " sandbox-sdk-install",
+            "sandbox-sdk-install-2",
             "jane@example.com",
             "/home/jane/tool",
-            "a.b",
-            "-lead",
             " ",
-            &"a".repeat(65),
-            // Keys that have the form of a label.
-            "a4_ak_0123456789abcdef0123456789abcdef",
-            "hsk_0123456789abcdef0123456789abcdef",
         ] {
-            assert_eq!(
-                label(Some(invalid)).as_deref(),
-                Some("unknown"),
-                "{invalid}"
-            );
+            assert_eq!(label(Some(other)), Some("unknown"), "{other}");
         }
     }
 
@@ -1486,10 +1489,14 @@ mod tests {
     #[test]
     fn a_blank_api_url_counts_as_the_default() {
         let default = classify_run_target(crate::config::DEFAULT_API_URL);
-        for blank in ["", "  ", "/", " / "] {
+        for blank in ["", "  ", "\t\n"] {
             assert_eq!(run_target_of(blank), default, "{blank:?}");
         }
-        assert_eq!(run_target_of("http://127.0.0.1:3000/"), "local");
+        // A slash is not blank: it is an override that does not parse.
+        for malformed in ["/", " / ", "//"] {
+            assert_eq!(run_target_of(malformed), "custom", "{malformed:?}");
+        }
+        assert_eq!(run_target_of(" http://127.0.0.1:3000/ "), "local");
         assert_eq!(run_target_of("https://example.com"), "custom");
     }
 
@@ -1513,7 +1520,7 @@ mod tests {
         let tagged = json(build_event(
             "id",
             spec("command_executed", Some("rules.validate")),
-            Some("platform-sdk-install".to_string()),
+            Some("platform-sdk-install"),
         ));
         assert_eq!(tagged["command"], "sandbox");
         assert_eq!(tagged["subcommand"], "rules.validate");
@@ -1523,6 +1530,17 @@ mod tests {
         assert!(targets.contains(&tagged["run_target"].as_str().unwrap()));
         assert_eq!(tagged["install_source"], install_source_label());
         assert!(tagged["is_ci"].is_boolean());
+
+        // A token or a user name exported by mistake never reaches the event.
+        for exported in ["0123456789abcdef0123456789abcdef", "jane"] {
+            let event = json(build_event(
+                "id",
+                spec("command_executed", None),
+                client_label(|_| Some(exported.to_string())),
+            ));
+            assert_eq!(event["client"], "unknown", "{exported}");
+            assert!(!event.to_string().contains(exported), "{exported}");
+        }
 
         let plain = json(build_event(
             "id",

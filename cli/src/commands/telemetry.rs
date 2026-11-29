@@ -57,19 +57,18 @@ pub fn status() -> Result<()> {
     );
     println!("  Run target: {}", telemetry::run_target_label().dimmed());
     if let Some(client) = telemetry::client_tag() {
-        let raw = std::env::var(telemetry::CLIENT_ENV).ok();
-        if raw.as_deref() == Some(client.as_str()) {
-            println!("  Client: {}", client.dimmed());
-        } else {
+        if client == "unknown" {
             println!(
                 "  Client: {} {}",
                 client.dimmed(),
                 format!(
-                    "({} is not a valid label; sent as unknown)",
+                    "({} is not a client the CLI knows; sent as unknown)",
                     telemetry::CLIENT_ENV
                 )
                 .yellow()
             );
+        } else {
+            println!("  Client: {}", client.dimmed());
         }
     }
 
