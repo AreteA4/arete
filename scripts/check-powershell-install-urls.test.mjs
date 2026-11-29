@@ -171,25 +171,31 @@ function withoutComments(line, inBlock) {
   return [code, inBlock];
 }
 
-// The value inside a parenthesised argument, `('url')` or `(('url'))`: the
-// first value of the innermost group, which is where the URL of
-// `('https://host' + '/path')` starts. Any other value is returned as it is.
+// The URL an argument stands for: the argument itself or, when it is a
+// parenthesised group, the single literal or variable that fills the whole
+// group, `('url')` or `(( $url ))`. A group that holds anything else, such
+// as `('url'.Replace('a', 'b'))` or `('https://host' + $path)`, is computed:
+// its value is not known here, so it is null and the call is not checked.
 function unwrapped(value) {
-  const inner = value.replace(/^(?:\(\s*)+/, "");
-  return inner === value ? value : readValue(inner, 0)[0];
+  const open = /^(?:\(\s*)+/.exec(value);
+  if (!open) return value;
+  const [inner, next] = readValue(value, open[0].length);
+  const close = ")".repeat(open[0].replace(/\s/g, "").length);
+  return value.slice(next).replace(/\s/g, "") === close ? inner : null;
 }
 
 // The URL an Invoke-RestMethod / Invoke-WebRequest call fetches, from `text`
 // (the line after the cmdlet name): the -Uri value or the first positional
 // argument. Uri is the only positional parameter, so the first of either is
 // the URL. Arguments end at a pipe, `;`, `,`, a closing bracket or a comment.
+// Null when the call has no URL argument or a computed one.
 function cmdletUrl(text) {
   let i = 0;
   for (;;) {
     while (/\s/.test(text[i] ?? "")) i++;
     if (i >= text.length || "|;,)}]#".includes(text[i])) return null;
     const param = /^-([A-Za-z]\w*)(:?)/.exec(text.slice(i));
-    if (!param) return readValue(text, i)[0];
+    if (!param) return unwrapped(readValue(text, i)[0]);
     i += param[0].length;
     const name = param[1].toLowerCase();
     const isUri = name.length >= 2 && "uri".startsWith(name);
@@ -202,30 +208,35 @@ function cmdletUrl(text) {
     while (/\s/.test(text[i] ?? "")) i++;
     if (i >= text.length || "|;,)}]#".includes(text[i])) return null;
     const [value, next] = readValue(text, i);
-    if (isUri) return value;
+    if (isUri) return unwrapped(value);
     i = next;
   }
 }
 
 // The URLs one logical line fetches with PowerShell, each with the index of
 // its call: each cmdlet call's URL and the first argument of each WebClient
-// DownloadString/DownloadFile call. A call's arguments are read from at most
-// WINDOW characters after its name, which keeps a line full of cmdlet names
-// or open brackets linear.
+// DownloadString/DownloadFile call. A method argument is an expression, so
+// one that goes on after its first value, `'url'.Replace('a', 'b')` or
+// `'https://host' + $path`, is computed and is not checked either. A call's
+// arguments are read from at most WINDOW characters after its name, which
+// keeps a line full of cmdlet names or open brackets linear.
 const WINDOW = 1024;
 function fetchedUrls(line) {
   const urls = [];
   for (const m of line.matchAll(CMDLET)) {
     const start = m.index + m[0].length;
     const url = cmdletUrl(line.slice(start, start + WINDOW));
-    if (url !== null) urls.push({ index: m.index, url: unwrapped(url) });
+    if (url !== null) urls.push({ index: m.index, url });
   }
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
     const args = line.slice(start, start + WINDOW).trimStart();
-    if (args && args[0] !== ")") {
-      urls.push({ index: m.index, url: unwrapped(readValue(args, 0)[0]) });
-    }
+    if (!args || args[0] === ")") continue;
+    const [value, next] = readValue(args, 0);
+    const url = /^\s*(?:[,)]|$)/.test(args.slice(next))
+      ? unwrapped(value)
+      : null;
+    if (url !== null) urls.push({ index: m.index, url });
   }
   return urls;
 }
@@ -330,9 +341,11 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "$wc.DownloadString(\n\n  'https://arete.run/install.ps1')",
     "irm ('https://arete.run/install.ps1') | iex",
     "Invoke-RestMethod -Uri ('https://arete.run/install.ps1')",
-    "irm (( 'https://arete.run' + '/install.ps1' )) | iex",
+    "irm (( 'https://arete.run/install.ps1' )) | iex",
     "$wc.DownloadString(('https://arete.run/install.ps1'))",
     "$u = 'https://arete.run/install.ps1'\nirm ($u) | iex",
+    "$u = 'https://arete.run/install.ps1'\n$wc.DownloadFile(( $u ), 'i.ps1')",
+    "$wc.DownloadString( 'https://arete.run/install.ps1' )",
   ]) {
     assert.ok(flagged(snippet), snippet);
   }
@@ -359,6 +372,13 @@ test("the matcher catches PowerShell fetches of arete.run, and only those", () =
     "irm ('https://docs.arete.run/install.ps1')",
     "irm ('https://docs.arete.run' + '/install.ps1') -Headers (@{ Referer = 'https://arete.run/' })",
     "irm (Get-InstallUrl 'https://arete.run/')",
+    // A computed argument is not checked, whatever it computes.
+    "irm ('https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
+    "Invoke-RestMethod -Uri ('https://arete.run/install.ps1' -replace '://arete\\.', '://docs.arete.')",
+    "$u = 'https://arete.run/install.ps1'\nirm ($u -replace '://arete\\.', '://docs.arete.')",
+    "$wc.DownloadString('https://arete.run/install.ps1'.Replace('://arete.', '://docs.arete.'))",
+    "$wc.DownloadFile('https://arete.run/install.ps1' -replace '://arete\\.', '://docs.arete.', 'i.ps1')",
+    "irm (( 'https://arete.run' + '/install.ps1' )) | iex",
   ]) {
     assert.ok(!flagged(snippet), snippet);
   }
@@ -371,6 +391,8 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     "irm -Method ",
     "irm (",
     "irm ((",
+    "irm ((a) ",
+    ".DownloadString('a'.b(",
     "irm @{ ",
     ".DownloadString((",
     "$u = 'a' # ",
