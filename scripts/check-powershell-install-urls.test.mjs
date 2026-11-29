@@ -64,9 +64,43 @@ function textOf(bytes) {
 // (`//! ```powershell`). No PowerShell statement starts like one.
 const FENCE = /^[^\w`~]*(?:`{3}|~{3})/;
 
-// A line that ends inside the parentheses of a WebClient call, before its
-// first argument.
-const OPEN_CALL = /\.Download(?:String|File)\s*\(\s*$/i;
+// Skips the whitespace and PowerShell comments (`#` to the end of the line,
+// `<# ... #>` blocks) from index `i` of `text`, which starts inside a block
+// when `inBlock`. Returns the index after the last comment, or the length of
+// `text` when nothing but whitespace and comments is left, and whether
+// `text` ends inside a block.
+function skipComments(text, i, inBlock) {
+  for (;;) {
+    if (inBlock) {
+      const end = text.indexOf("#>", i);
+      if (end < 0) return [text.length, true];
+      i = end + 2;
+    }
+    let j = i;
+    while (/\s/.test(text[j] ?? "")) j++;
+    inBlock = text.startsWith("<#", j);
+    if (!inBlock) {
+      return [j === text.length || text[j] === "#" ? text.length : i, false];
+    }
+    i = j + 2;
+  }
+}
+
+// The WebClient call `line` ends inside, before its first argument: nothing
+// but whitespace and comments follows its open parenthesis. Returns the index
+// after that parenthesis and whether the line ends inside a `<# ... #>`
+// block, or null when the line ends inside no such call.
+function openCall(line) {
+  let from = 0;
+  for (const m of line.matchAll(WEBCLIENT)) {
+    if (m.index < from) continue; // inside a comment that was skipped
+    const paren = m.index + m[0].length;
+    const [at, inBlock] = skipComments(line, paren, false);
+    if (at === line.length) return [paren, inBlock];
+    from = at;
+  }
+  return null;
+}
 
 // Joins PowerShell line continuations into logical lines, each with the
 // number of its first physical line. A continuation is a backtick after
@@ -74,33 +108,44 @@ const OPEN_CALL = /\.Download(?:String|File)\s*\(\s*$/i;
 // tabs. The backtick must follow whitespace so that markdown inline code that
 // closes at the end of a line (`irm`) is not joined to the next line. A
 // WebClient call whose open parenthesis ends a line also continues, without a
-// backtick, through any blank lines to the line holding its first argument.
+// backtick, to the line holding its first argument: the blank lines and the
+// comments between the parenthesis and that argument are left out.
 // A code fence line is never joined to another line and is marked `fence`:
 // it ends one snippet and starts the next.
 function logicalLines(text) {
   const lines = [];
   let pending = null;
-  let open = false;
-  text.split(/\r?\n/).forEach((line, i) => {
-    if (FENCE.test(line)) {
+  // While a WebClient call waits for its first argument, whether a
+  // `<# ... #>` block is open; null otherwise.
+  let waiting = null;
+  text.split(/\r?\n/).forEach((physical, i) => {
+    if (FENCE.test(physical)) {
       if (pending) lines.push(pending);
-      lines.push({ line: i + 1, text: line, fence: true });
+      lines.push({ line: i + 1, text: physical, fence: true });
       pending = null;
-      open = false;
+      waiting = null;
       return;
     }
     pending ??= { line: i + 1, text: "" };
+    let line = physical;
+    if (waiting !== null) {
+      const [at, inBlock] = skipComments(physical, 0, waiting);
+      line = physical.slice(at);
+      waiting = line ? null : inBlock;
+      if (!line) return;
+    }
     const continued = /(^|\s)`[ \t]*$/.exec(line);
     if (continued) {
       pending.text += line.slice(0, continued.index) + " ";
       return;
     }
-    pending.text += line;
-    open = OPEN_CALL.test(line) || (open && !line.trim());
-    if (open) {
-      pending.text += " ";
+    const call = openCall(line);
+    if (call) {
+      pending.text += line.slice(0, call[0]) + " ";
+      waiting = call[1];
       return;
     }
+    pending.text += line;
     lines.push(pending);
     pending = null;
   });
@@ -230,7 +275,8 @@ function fetchedUrls(line) {
   }
   for (const m of line.matchAll(WEBCLIENT)) {
     const start = m.index + m[0].length;
-    const args = line.slice(start, start + WINDOW).trimStart();
+    const rest = line.slice(start, start + WINDOW);
+    const args = rest.slice(skipComments(rest, 0, false)[0]).trimStart();
     if (!args || args[0] === ")") continue;
     const [value, next] = readValue(args, 0);
     const url = /^\s*(?:[,)]|$)/.test(args.slice(next))
@@ -395,6 +441,9 @@ test("a line full of cmdlet names or open brackets is scanned in linear time", (
     ".DownloadString('a'.b(",
     "irm @{ ",
     ".DownloadString((",
+    ".DownloadString( # ",
+    ".DownloadString(<# ",
+    ".DownloadString(<# #> a) ",
     "$u = 'a' # ",
     "<# $u = 'a' #> ",
     "<# $u = 'a' ",
@@ -499,6 +548,45 @@ test("a WebClient call that continues past its open parenthesis is reported at i
       "a.ps1:4: irm https://arete.run/x",
     ],
   );
+  // Comments between the open parenthesis and the first argument are skipped.
+  for (const [text, offenders] of [
+    [
+      "$wc = New-Object Net.WebClient\n$wc.DownloadString( # Windows installer\n  'https://arete.run/install.ps1')\n",
+      ["a.ps1:2: $wc.DownloadString(   'https://arete.run/install.ps1')"],
+    ],
+    [
+      "$wc.DownloadFile( # Windows installer\r\n  # from the site\r\n\r\n  'https://arete.run/install.ps1',\r\n  'i.ps1')\r\n",
+      ["a.ps1:1: $wc.DownloadFile(   'https://arete.run/install.ps1',"],
+    ],
+    [
+      "$wc.DownloadString( <# Windows installer #>\n  'https://arete.run/install.ps1')\n",
+      ["a.ps1:1: $wc.DownloadString(   'https://arete.run/install.ps1')"],
+    ],
+    [
+      "$wc.DownloadString( <# Windows\n  installer #> 'https://arete.run/install.ps1')\n",
+      ["a.ps1:1: $wc.DownloadString(  'https://arete.run/install.ps1')"],
+    ],
+    [
+      "$wc.DownloadString(<# installer #> 'https://arete.run/install.ps1')\n",
+      [
+        "a.ps1:1: $wc.DownloadString(<# installer #> 'https://arete.run/install.ps1')",
+      ],
+    ],
+    [
+      "$wc.DownloadString( # Windows installer\n  'https://docs.arete.run/install.ps1')\n",
+      [],
+    ],
+    [
+      "$wc.DownloadString( # not 'https://arete.run/install.ps1'\n  'https://docs.arete.run/install.ps1')\n",
+      [],
+    ],
+    [
+      "$wc.DownloadString( <# not 'https://arete.run/install.ps1'\n  any more #>\n  'https://docs.arete.run/install.ps1')\n",
+      [],
+    ],
+  ]) {
+    assert.deepEqual(offendersIn("a.ps1", text), offenders, text);
+  }
 });
 
 test("changelogs are not scanned, other files are", () => {
