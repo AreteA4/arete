@@ -3965,8 +3965,11 @@ async fn a_call_by_id_goes_back_to_the_dev_target_of_its_execution() {
     assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
     agent.intent(&by_id, "e-2").await.unwrap();
     assert_eq!(took(&seen_a), [mint("d-x"), read("e-2")]);
+    // A submit for an execution this session already sent reads it first,
+    // and sends again only while that read shows it still `prepared`.
+    seen_a.lock().unwrap().intent_answer = Some((200, json!({ "state": "prepared" })));
     submit(&by_id, "e-2").await.unwrap();
-    assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
+    assert_eq!(took(&seen_a), [mint("d-x"), read("e-2"), send("e-2")]);
     assert_eq!(took(&seen_b), [""; 0]);
 
     // Submitted with a deployment only: the process's project B, and that
