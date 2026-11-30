@@ -26,7 +26,7 @@ MCP configuration for the detected host) and runs `a4 doctor`. Signup comes
 first so `a4 init` installs only the account's skills. To do it by hand:
 
 ```bash
-curl -fsSL https://arete.run/install.sh | sh     # Windows: irm https://arete.run/install.ps1 | iex
+curl -fsSL https://arete.run/install.sh | sh     # Windows: irm https://docs.arete.run/install.ps1 | iex
 a4 --profile agent auth signup --if-missing --json
 a4 init -y
 a4 doctor --summary --json
@@ -37,14 +37,26 @@ a4 doctor --summary --json
 [Grant the agent's account](/sandboxes/agents/#grants) on the sandbox's page.
 That's all the setup the agent needs: no sandbox id goes into its
 configuration. The MCP server lists the `sandbox_*` tools whenever it has the
-agent's key, and asks Arete which sandboxes the agent has been granted.
+agent's key and, when the API reports a command-group list for the account,
+that list names `sandboxes` (the default); when startup cannot obtain a list,
+the key alone lists them. It then asks Arete which sandboxes the agent has
+been granted.
 
 Restart the host if it was running before setup, so it starts the `arete` MCP
 server that `a4 init` configured. Where each host keeps its configuration
 (Claude Code, Cursor, VS Code, Codex, OpenCode, Gemini CLI) is in the
-[MCP reference](/agent-skills/mcp/#configure-your-agent-1). `ARETE_API_KEY`
-set to the agent account's secret key replaces the stored login, for hosts
-without one.
+[MCP reference](/agent-skills/mcp/#configure-your-agent-1). That
+configuration runs `a4 --profile agent mcp`, which reads only the `agent`
+profile's login and ignores `ARETE_API_KEY`; on a host without the login,
+store the agent's key with `a4 --profile agent auth login --key <a4_ak_...>`.
+That is the command for a generated configuration using the default API. The
+server still inherits `ARETE_API_URL` from its host, and a login is saved for
+the API of the terminal it is run in: when the server's API differs, pass it
+explicitly with
+`a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`.
+A server launched with a profile of another name reads that profile's login
+instead, so log in under that name. The `human` profile takes no agent key:
+launch the server with `agent` and log in under it.
 
 ## 3. Choose the sandbox
 
@@ -83,9 +95,22 @@ using, the wallet's balance, the actions you are granted and the programs you
 may use.
 </CopyPrompt>
 
-`sandbox_status` reports which sandbox it used (`selection`). If the
-tools are missing, the server has no agent key: run
-`a4 --profile agent auth status`.
+`sandbox_status` reports which sandbox it used (`selection`). If the tools are
+missing, check two things for the profile and API the host's server uses (the
+commands below are for a generated configuration; add
+`--api-url <the server's API>` when it is not your terminal's):
+
+1. The login. `a4 --profile agent auth status` shows the target API, the
+   profile and whether a key is stored for them.
+2. The account's command groups. With a login, the tools are still hidden when
+   the API reports a command-group list (`commandGroups` on
+   `GET /api/auth/me`) that leaves out `sandboxes`. `a4 --profile agent --help`
+   then does not list `sandbox`, and `a4 --profile agent sandbox list` is
+   refused for want of the `sandboxes` command group; ask the Arete team for
+   access.
+
+The server decides what to list when it starts, so restart the host after
+either changes.
 
 ## MCP tools
 
