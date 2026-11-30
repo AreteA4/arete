@@ -1116,8 +1116,8 @@ async fn submit_reports_a_status_body_that_breaks_off() {
 }
 
 /// A submit of an execution prepared outside this session remembers the
-/// target it was sent to, hosted or dev, so `protocol_intent` with only
-/// the id reads it; it never replaces what a prepare here remembered.
+/// target it was sent to, so `protocol_intent` with only the id reads it;
+/// it never replaces what a prepare here remembered.
 #[tokio::test]
 async fn a_submit_remembers_its_target_for_the_read_that_follows() {
     let (origin, state) = mock_api();
@@ -1161,34 +1161,119 @@ async fn a_submit_remembers_its_target_for_the_read_that_follows() {
     let kept = agent.executions.get("e-2").unwrap().clone();
     assert_eq!(kept.deployment, "d-1");
     assert_eq!(kept.step.as_deref(), Some("tip"));
+}
 
-    // A dev target is remembered by its project.
-    let dir = tempfile::tempdir().unwrap();
-    let env = "denv_01hzx3k8m9q2r4s5t6v7w8x9yz";
-    let selection = crate::dev_env::EnvSelection::new(env, "app", &origin);
-    let env_api = crate::dev_env::EnvApi::new(reqwest::Client::new(), &origin, "a4_sk_local");
-    let target = Target {
-        api: ProtocolApi::new(
-            reqwest::Client::new(),
-            &format!("{origin}/api"),
-            &format!("{origin}/ws/sessions"),
-            "a4_sk_local",
-        ),
-        cluster: "dev",
-        rpc_url: None,
-        dev: Some(DevClient::new(
-            DevProject::new(dir.path()),
-            crate::dev::DevSession::offline(&selection),
-            crate::dev_env::EnvRpc::new(env_api.unwrap(), env).unwrap(),
-        )),
+/// A dev project on disk as `a4 dev up` leaves it: an environment on the
+/// API at `origin`, with `deployment` deployed in it.
+fn dev_project(dir: &Path, origin: &str, deployment: &str) {
+    const ENV: &str = "denv_01hzx3k8m9q2r4s5t6v7w8x9yz";
+    let project = DevProject::new(dir);
+    std::fs::create_dir_all(project.dev_dir()).unwrap();
+    let selection = crate::dev_env::EnvSelection::new(ENV, "app", origin);
+    std::fs::write(
+        project.environment_path(),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
+    let deployed = json!({ "environment": ENV, "deploymentId": deployment });
+    std::fs::write(project.deploy_state_path(), deployed.to_string()).unwrap();
+}
+
+/// The requests the mock saw since the last call, each as `METHOD path`,
+/// a session mint followed by the deployment it was for.
+fn took(state: &Shared) -> Vec<String> {
+    std::mem::take(&mut state.lock().unwrap().seen)
+        .into_iter()
+        .map(|seen| match seen.body["targetId"].as_str() {
+            Some(deployment) => format!("{} {} {deployment}", seen.method, seen.path),
+            None => format!("{} {}", seen.method, seen.path),
+        })
+        .collect()
+}
+
+/// A read or submit by id alone goes back to the dev project and the
+/// deployment the execution was resolved to, not to the project the
+/// process selects (`ARETE_ENVIRONMENT=dev` in another project) or to that
+/// project's own deployment. A target named on the call still decides.
+#[tokio::test]
+async fn a_call_by_id_goes_back_to_the_dev_target_of_its_execution() {
+    let (hosted_api, hosted_seen) = mock_api();
+    let (api_a, seen_a) = mock_api();
+    let (api_b, seen_b) = mock_api();
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    dev_project(a.path(), &api_a, "d-a");
+    dev_project(b.path(), &api_b, "d-b");
+    // The process is in project B with ARETE_ENVIRONMENT=dev.
+    let agent = ProtocolAgent::new(None)
+        .with_api(&hosted_api, "a4_sk_test")
+        .with_dev("a4_sk_dev", Some(b.path()));
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+    let at = |project: Option<&Path>, deployment: Option<&str>| TargetArgs {
+        project: project.map(|dir| dir.display().to_string()),
+        deployment: deployment.map(str::to_string),
+        ..TargetArgs::default()
     };
+    let by_id = at(None, None);
+    let mint = |deployment: &str| format!("POST /ws/sessions {deployment}");
+    let send = |id: &str| format!("POST /api/execution-intents/{id}/submit");
+    let read = |id: &str| format!("GET /api/execution-intents/{id}");
+
+    // Submitted to project A: read through A, for A's deployment.
+    let (to_a, to_a_x) = (at(Some(a.path()), None), at(Some(a.path()), Some("d-x")));
+    let submit = |args, id| agent.submit(args, id, &signed, Some(false), None);
+    submit(&to_a, "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-a"), send("e-1")]);
+    let kept = agent.executions.get("e-1").unwrap().clone();
+    assert_eq!(kept.dev_project, Some(a.path().canonicalize().unwrap()));
+    agent.intent(&by_id, "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-a"), read("e-1")]);
+
+    // Submitted to A for a deployment that is not A's own: read, and
+    // submitted again, for that deployment.
+    submit(&to_a_x, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
+    agent.intent(&by_id, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), read("e-2")]);
+    submit(&by_id, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
+    assert_eq!(took(&seen_b), [""; 0]);
+
+    // Submitted with a deployment only: the process's project B, and that
+    // deployment again on the read.
+    let to_y = at(None, Some("d-y"));
+    submit(&to_y, "e-3").await.unwrap();
+    assert_eq!(took(&seen_b), [mint("d-y"), send("e-3")]);
+    agent.intent(&by_id, "e-3").await.unwrap();
+    assert_eq!(took(&seen_b), [mint("d-y"), read("e-3")]);
+
+    // A target on the read decides: another project is read with its own
+    // deployment, and a deployment alone keeps the remembered project.
     agent
-        .submit_and_wait(&target, "d-dev", "e-3", &signed, None, Some(false), None)
+        .intent(&at(Some(b.path()), None), "e-1")
         .await
         .unwrap();
-    let kept = agent.executions.get("e-3").unwrap().clone();
-    assert_eq!(kept.dev_project.as_deref(), Some(dir.path()));
-    assert_eq!(kept.deployment, "d-dev");
+    assert_eq!(took(&seen_b), [mint("d-b"), read("e-1")]);
+    agent.intent(&at(None, Some("d-z")), "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-z"), read("e-1")]);
+    assert_eq!(took(&hosted_seen), [""; 0]);
+
+    // With the variable unset too, the read keeps the submit's deployment.
+    let agent = ProtocolAgent::new(None)
+        .with_api(&hosted_api, "a4_sk_test")
+        .with_dev("a4_sk_dev", None);
+    let submit = agent.submit(&to_a_x, "e-4", &signed, Some(false), None);
+    submit.await.unwrap();
+    agent.intent(&by_id, "e-4").await.unwrap();
+    assert_eq!(
+        took(&seen_a),
+        [mint("d-x"), send("e-4"), mint("d-x"), read("e-4")]
+    );
+    assert_eq!(took(&hosted_seen), [""; 0]);
 }
 
 /// `protocol_execute`, called over the stdio transport with a signer, does
