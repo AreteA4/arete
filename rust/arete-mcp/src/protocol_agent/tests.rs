@@ -3576,6 +3576,105 @@ async fn a_direct_submit_retry_with_an_unreadable_intent_names_the_way_on() {
     }
 }
 
+/// An unknown submit for a call that named an `a4 dev` project carries
+/// that project, and after a restart (a fresh agent, which remembers no
+/// project) it decides where a resend and a status read go: with the
+/// error's `project` they reach the dev project's API, with only the
+/// execution and its deployment they go to the hosted API.
+#[tokio::test]
+async fn an_unknown_submit_in_a_dev_project_names_the_project_to_pass_after_a_restart() {
+    let (hosted_origin, hosted_state) = mock_api();
+    let (dev_origin, dev_state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    crate::dev_env::EnvSelection::new("denv_01hzx3k8m9q2r4s5t6v7w8x9yz", "app", &dev_origin)
+        .save(&DevProject::new(dir.path()).environment_path())
+        .unwrap();
+    crate::dev::TEST_OPEN_KEY.with(|key| *key.borrow_mut() = Some("a4_sk_local".into()));
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let restarted = || ProtocolAgent::new(None).with_api(&hosted_origin, "a4_sk_test");
+    // Session mints at the dev project's API and at the hosted API.
+    let mints = || {
+        let at = |state: &Shared| {
+            seen(state)
+                .iter()
+                .filter(|seen| seen.path == "/ws/sessions")
+                .count()
+        };
+        (at(&dev_state), at(&hosted_state))
+    };
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+
+    // The original call names the project; its submit's outcome is unknown.
+    {
+        let mut guard = dev_state.lock().unwrap();
+        guard.submit_answer = Some((404, json!({ "message": "Not Found" })));
+        guard.intent_answer = Some((502, json!("<html>bad gateway</html>")));
+    }
+    let original = TargetArgs {
+        project: Some(dir.path().display().to_string()),
+        deployment: Some("d-dev".into()),
+        ..TargetArgs::default()
+    };
+    let error = restarted()
+        .submit(&original, "e-1", &signed, None, None)
+        .await
+        .unwrap_err();
+    let unknown = error
+        .downcast_ref::<MaybeSubmitted>()
+        .unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(unknown.project.as_deref(), Some(root.as_path()));
+    assert_eq!(unknown.deployment_id.as_deref(), Some("d-dev"));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("pass `project: \"{}\"`", root.display())),
+        "{error}"
+    );
+    assert_eq!(mints(), (1, 0));
+    {
+        let mut guard = dev_state.lock().unwrap();
+        guard.submit_answer = None;
+        guard.intent_answer = None;
+    }
+
+    // What the error carries, as a caller passes it back, and the same
+    // call without the project.
+    let with_project = TargetArgs {
+        project: unknown
+            .project
+            .as_ref()
+            .map(|root| root.display().to_string()),
+        deployment: unknown.deployment_id.clone(),
+        ..TargetArgs::default()
+    };
+    let without = hosted(unknown.deployment_id.as_deref());
+
+    let resent = restarted()
+        .submit(&with_project, "e-1", &signed, Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(resent["executionId"], "e-1", "{resent}");
+    assert_eq!(mints(), (2, 0));
+    assert_eq!(sent(&dev_state, "POST", "/e-1/submit").len(), 2);
+    restarted().intent(&with_project, "e-1").await.unwrap();
+    assert_eq!(mints(), (3, 0));
+
+    restarted()
+        .submit(&without, "e-1", &signed, Some(false), None)
+        .await
+        .unwrap();
+    assert_eq!(mints(), (3, 1));
+    assert_eq!(sent(&dev_state, "POST", "/e-1/submit").len(), 2);
+    assert_eq!(sent(&hosted_state, "POST", "/e-1/submit").len(), 1);
+    restarted().intent(&without, "e-1").await.unwrap();
+    assert_eq!(mints(), (3, 2));
+}
+
 /// A protocol_execute dropped mid-call (a host cancelled it) frees its
 /// step while nothing is signed, and leaves it unsettled once signed, so
 /// the next run answers for that execution with the same bytes.

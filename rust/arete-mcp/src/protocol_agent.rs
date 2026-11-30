@@ -112,6 +112,10 @@ pub struct MaybeSubmitted {
     /// The deployment it was submitted to, for protocol_submit after a
     /// restart.
     pub deployment_id: Option<String>,
+    /// The `a4 dev` project the execution is in, when it is in one. A
+    /// restart forgets it, so this is the `project` to pass on every call
+    /// about the execution afterwards.
+    pub project: Option<PathBuf>,
     /// The signed transactions, when the agent did not pass them itself
     /// (`protocol_execute` signed them).
     pub signed: Option<Vec<String>>,
@@ -154,6 +158,7 @@ impl std::fmt::Display for MaybeSubmitted {
              signed transactions again (they cannot land twice), restart a4 mcp, then resend \
              them with protocol_submit."
         )?;
+        f.write_str(&dev_selector(self.project.as_deref()))?;
         if self.signed.is_some() {
             write!(
                 f,
@@ -166,6 +171,23 @@ impl std::fmt::Display for MaybeSubmitted {
             )?;
         }
         Ok(())
+    }
+}
+
+/// What to pass after a restart to reach an execution in an `a4 dev`
+/// project (`project`, the project's root). The server remembers the
+/// project only until it restarts; a later call that names just the
+/// execution and its deployment no longer goes to that project.
+fn dev_selector(project: Option<&Path>) -> String {
+    match project {
+        Some(root) => format!(
+            " This execution is in the a4 dev project at {root}, which a restart of a4 mcp \
+             forgets: after one, pass `project: \"{root}\"` (or `dev: true`, if the original \
+             call did) on every call about it (protocol_intent, protocol_submit, \
+             protocol_execute).",
+            root = root.display()
+        ),
+        None => String::new(),
     }
 }
 
@@ -1368,14 +1390,18 @@ impl ProtocolAgent {
         }
     }
 
-    /// [`MaybeSubmitted`] for `execution_id`, with its deployment and, when
-    /// this server prepared it, its `expiresAt`.
+    /// [`MaybeSubmitted`] for `execution_id`, with its deployment, its dev
+    /// project when it is in one and, when this server prepared it, its
+    /// `expiresAt`.
     fn maybe_submitted(&self, execution_id: &str, cause: &anyhow::Error) -> anyhow::Error {
         let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
         anyhow!(MaybeSubmitted {
             execution_id: execution_id.to_string(),
             cause: format!("{cause:#}"),
             deployment_id: remembered.as_ref().map(|entry| entry.deployment.clone()),
+            project: remembered
+                .as_ref()
+                .and_then(|entry| entry.dev_project.clone()),
             expires_at: remembered.and_then(|entry| entry.expires_at),
             signed: None,
             idempotency_key: None,
@@ -1729,8 +1755,11 @@ impl ProtocolAgent {
                              fails: check its transactions' signatures on chain; to run the \
                              step again, only if none landed and none can still land \
                              (`expired` alone does not show that), restart a4 mcp, then run \
-                             it.",
-                            call.step, run.args, run.key
+                             it.{}",
+                            call.step,
+                            run.args,
+                            run.key,
+                            dev_selector(target.dev.as_ref().map(|dev| dev.project.root.as_path()))
                         ),
                         execution_id,
                     }));

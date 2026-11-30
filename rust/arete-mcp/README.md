@@ -382,7 +382,8 @@ within one `a4 mcp` session.
    it still `prepared`, fails, is a 404 or answers for another execution)
    the outcome is unknown, the step stays reserved, and it
    fails with `{"code": "submit-outcome-unknown", "retryable": false,
-   "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, and from
+   "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, for an
+   execution in an `a4 dev` project also its `project`, and from
    `protocol_execute` also the `signedTransactions` it signed and the
    `idempotencyKey`. A read that shows the execution `prepared` does not
    rule out that it was taken, so do not prepare and sign the step again.
@@ -393,7 +394,8 @@ within one `a4 mcp` session.
    show that. An answer that says `"submissionState": "not_submitted"` is
    no exception: it speaks for one request, and a retried copy of the POST
    can be answered that way while the original is taken. The error's
-   message names the execution and its deployment
+   message names the execution, its deployment and, when it is in one,
+   its `a4 dev` project
    too. `protocol_submit` called again for
    an execution this server sent reads it first: taken, the call waits on
    it and sends nothing; unreadable, nothing is sent; only while it is
@@ -411,15 +413,19 @@ within one `a4 mcp` session.
   restart, follow what the last answer or error said: for an unsettled or
   unknown execution, resend the same signed transactions with
   `protocol_submit` (the error's `deploymentId` names where), which is
-  always safe. Run the step again only after checking that the earlier
-  execution's transactions did not land.
+  always safe. The server also forgets which `a4 dev` project an execution
+  is in: for one, pass the same `dev` or `project` as the original call
+  (the error's `project`) on every read and resend, or the call no longer
+  goes to that project. Run the step again only after checking that the
+  earlier execution's transactions did not land.
 
 **Limits.**
 
 - The signed transactions of an unknown submit travel in the JSON-RPC
   error's `data`. A host may show the model only the error's message,
-  which names the execution and its deployment but not the bytes; without
-  them, recovery after a restart is the chain check above.
+  which names the execution, its deployment and, when it is in one, its
+  `a4 dev` project, but not the bytes; without them, recovery after a
+  restart is the chain check above.
 - After a hold ends the run is forgotten, and a matching call, with or
   without its key, runs the step again.
 - A run whose execution can no longer be read stays unsettled, since no
@@ -431,7 +437,9 @@ within one `a4 mcp` session.
   (`expired` alone does not show that), restart `a4 mcp`, then run it. To
   send the same signed transactions again instead, if you have them (they
   cannot land twice): restart `a4 mcp`, then resend them with
-  `protocol_submit`. Reads are matched by deployment id and execution id, the
+  `protocol_submit`, with the same `dev` or `project` as the original call
+  when the execution is in an `a4 dev` project (a restart forgets it).
+  Reads are matched by deployment id and execution id, the
   answer's own `executionId` included.
 - A submit the API refused is an unknown outcome like any other, whatever
   its answer says (`"submissionState": "not_submitted"` included): the run

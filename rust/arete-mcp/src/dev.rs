@@ -1183,10 +1183,22 @@ pub struct DevClient {
     http: reqwest::Client,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The API key [`DevClient::open`] uses on a test's thread, in place of
+    /// the a4 login: a test must not read the machine's credentials.
+    pub(crate) static TEST_OPEN_KEY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl DevClient {
     /// The project's environment, with the API key the a4 login (or
     /// `ARETE_API_KEY`) holds for its API.
     pub fn open(project: DevProject) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(key) = TEST_OPEN_KEY.with(|key| key.borrow().clone()) {
+            return Self::open_with_key(project, Some(&key));
+        }
         Self::open_with_key(project, None)
     }
 

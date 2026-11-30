@@ -715,6 +715,9 @@ fn protocol_error(error: anyhow::Error) -> McpError {
             "expiresAt": unknown.expires_at,
             "deploymentId": unknown.deployment_id,
         });
+        if let Some(project) = &unknown.project {
+            data["project"] = json!(project.display().to_string());
+        }
         if let Some(signed) = &unknown.signed {
             data["signedTransactions"] = json!(signed);
         }
@@ -3629,7 +3632,8 @@ impl AreteMcp {
                           state for this execution) and that one read cannot show taken \
                           fails with \
                           code `submit-outcome-unknown`, the `executionId`, its `deploymentId` \
-                          and `expiresAt`. An answer that says `submissionState: \
+                          and `expiresAt`, and its `project` when it is in an a4 dev \
+                          project. An answer that says `submissionState: \
                           \"not_submitted\"` is no exception: it speaks for one request, and a \
                           retried copy of the POST can be answered that way while the original \
                           is taken. A read showing it `prepared` does not rule out that it \
@@ -3642,7 +3646,10 @@ impl AreteMcp {
                           reads it before sending anything, and sends nothing when that read \
                           fails: then check the transactions' signatures on chain and, to \
                           send the same signed transactions again, restart a4 mcp and resend \
-                          them here. A result over the 512 KiB \
+                          them here. A restart forgets which a4 dev project an execution is \
+                          in: after one, pass the same `dev` or `project` as the original \
+                          call (the error's `project`) on every read and resend. A result \
+                          over the 512 KiB \
                           tool-result cap keeps only `executionId`, `state`, `settled`, \
                           `pollError`, `next` and a `note` (`state` and `pollError` only \
                           when at most 1 KiB each); protocol_intent returns the \
@@ -3681,7 +3688,9 @@ impl AreteMcp {
                           describes, and the step is free for other calls. A read that fails \
                           settles nothing: a 404 never frees the step. An answer that names \
                           no intent state for this execution (a proxy's page, an unknown \
-                          `state`, another execution's state) is a failed read. An intent over the \
+                          `state`, another execution's state) is a failed read. After a \
+                          restart of a4 mcp, reading an execution in an a4 dev project needs \
+                          the same `dev` or `project` as the call that made it. An intent over the \
                           512 KiB tool-result cap keeps its fields that are not lists or \
                           objects, each transaction's `index`, `state` and `signature`, and \
                           a `note`. A value over 1 KiB and the transactions after the \
@@ -3799,7 +3808,10 @@ impl AreteMcp {
                           names a run with other `args` is refused with \
                           `idempotency-key-reused`. A restart forgets all of this: after one, \
                           resend the `signedTransactions` with protocol_submit, which is \
-                          always safe, before anything else."
+                          always safe, before anything else. A restart also forgets which \
+                          a4 dev project an execution is in: after one, pass the same `dev` \
+                          or `project` as the original call (the `submit-outcome-unknown` \
+                          error's `project`) on every read, resend and new run."
     )]
     async fn protocol_execute(
         &self,
@@ -9661,6 +9673,46 @@ pub(crate) mod deadline_tests {
             .filter(|request| request.starts_with("POST /api/execution-intents/e-gw/submit "))
             .count();
         assert_eq!(submits, 1);
+    }
+
+    /// An unknown submit for an execution in an `a4 dev` project carries
+    /// the project, in a form to pass straight back as `project`: a
+    /// restart forgets it, and a read or resend that names only the
+    /// execution and its deployment would go to the hosted API.
+    #[tokio::test]
+    async fn an_unknown_submit_in_a_dev_project_carries_the_project() {
+        let (base, _) = protocol_api();
+        let dir = tempfile::tempdir().unwrap();
+        crate::dev_env::EnvSelection::new("denv_01hzx3k8m9q2r4s5t6v7w8x9yz", "app", &base)
+            .save(&crate::dev::DevProject::new(dir.path()).environment_path())
+            .unwrap();
+        crate::dev::TEST_OPEN_KEY.with(|key| *key.borrow_mut() = Some("a4_sk_local".into()));
+        let root = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let mut call: Value = serde_json::from_str(&submit_call(16, "e-gw")).unwrap();
+        call["params"]["arguments"]["project"] = json!(dir.path());
+
+        let mut session = Session::open(protocol_server(&base)).await;
+        session.send(&call.to_string()).await;
+        let answer = session.reply(16).await;
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"code": "submit-outcome-unknown", "retryable": false, "executionId": "e-gw",
+                "expiresAt": null, "deploymentId": "d-1", "project": root}),
+            "{answer}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with(&format!(
+                " This execution is in the a4 dev project at {root}, which a restart of a4 mcp \
+                 forgets: after one, pass `project: \"{root}\"` (or `dev: true`, if the \
+                 original call did) on every call about it (protocol_intent, protocol_submit, \
+                 protocol_execute)."
+            )),
+            "{message}"
+        );
     }
 
     /// Once a submit is acknowledged, the tool-result cap never costs the
