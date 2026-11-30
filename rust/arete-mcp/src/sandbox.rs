@@ -13,8 +13,9 @@
 //! then the one chosen with `sandbox_select` (saved per project), then
 //! `ARETE_SANDBOX_ID`, then the only active grant.
 //!
-//! Auth: the agent's own API key (`ARETE_API_KEY` or its a4 login) lists
-//! the grants and mints a short-lived token for the chosen sandbox at
+//! Auth: the agent's own API key (the selected profile's a4 login; without
+//! a profile, `ARETE_API_KEY`, else the a4 login) lists the grants and
+//! mints a short-lived token for the chosen sandbox at
 //! `POST /ws/sessions` (`targetKind: "sandbox"`). The mint succeeds only
 //! while the sandbox's owner grants this agent access, and the token carries
 //! one `sandbox:<action>` scope per granted action: the API refuses an
@@ -495,7 +496,7 @@ fn hint_for(
             "This Arete API cannot list the sandboxes granted to this agent. Pass `sandbox` with the sandbox id, or set ARETE_SANDBOX_ID to it."
         }
         "sandbox-agent-key-required" => {
-            "A sandbox token is minted with the agent account's secret API key: set ARETE_API_KEY to it (or log in as the agent)."
+            "A sandbox token is minted with the agent account's secret API key: log in with it under the same profile and for the same API as this MCP server (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. For a server launched with a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): for a server launched with `human`, or with no profile, select `agent` for both the login and the server's launch (`a4 --profile agent mcp`). A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it."
         }
         "sandbox-session-invalid" | "sandbox-session-revoked" | "sandbox-session-expired" => {
             "The sandbox token no longer works and could not be renewed. Ask the owner whether this agent's access was revoked."
@@ -828,8 +829,9 @@ type CachedRead = (ReadSession, u64);
 
 impl SandboxClient {
     /// From `ARETE_SANDBOX_ID`, `ARETE_API_URL`, the account key the rest
-    /// of this server uses (`ARETE_API_KEY`, else the a4 login for that
-    /// API) and the sandbox saved for the working directory.
+    /// of this server uses (the selected profile's a4 login for that API;
+    /// without a profile, `ARETE_API_KEY`, else the a4 login) and the
+    /// sandbox saved for the working directory.
     pub fn from_env() -> Self {
         if std::env::var(ENV_VAR_RETIRED_SANDBOX_KEY).is_ok_and(|key| !key.trim().is_empty()) {
             tracing::warn!(
@@ -984,7 +986,7 @@ impl SandboxClient {
         self.api_key.as_deref().ok_or_else(|| {
             SandboxRefusal::local(
                 "sandbox-agent-key-required",
-                "No API key: set ARETE_API_KEY to the agent account's secret key (or log in as the agent) to use a sandbox",
+                "No API key: to use a sandbox, log in with the agent's key under the same profile and for the same API as this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL). For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`. Under a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): under `human`, or with no profile selected, select `agent` for both the login and the server's launch or the command. A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`. ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it.",
             )
         })
     }
@@ -3015,7 +3017,42 @@ pub(crate) mod tests {
         )]);
         let shown = agent(&base).list().await.unwrap_err().to_json();
         assert_eq!(shown["code"], "sandbox-agent-key-required");
-        assert!(shown["hint"].as_str().unwrap().contains("ARETE_API_KEY"));
+        // Followed literally under the generated `a4 --profile agent mcp`
+        // config, "set ARETE_API_KEY" does nothing: the hint leads with the
+        // login and qualifies the environment key. The login that counts
+        // is the one under the profile and for the API the server uses, so
+        // the hint says that, and gives the `agent` command only as the
+        // example for a generated config using the default API. A generated
+        // config selects `agent` but still inherits `ARETE_API_URL` from
+        // its host, and a login is saved for the API of the terminal it is
+        // run in: the hint says to pass the server's API when the two
+        // differ, and never equates a generated config with the default
+        // API. `a4 auth login` refuses an agent key under `human`, so for
+        // that profile the hint moves the login and the launch to `agent`.
+        let hint = shown["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("log in with it under the same profile and for the same API as this MCP server (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("For a server launched with a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): for a server launched with `human`, or with no profile, select `agent` for both the login and the server's launch (`a4 --profile agent mcp`)."),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`"),
+            "{hint}"
+        );
+        assert!(!hint.contains("against the default API"), "{hint}");
+        assert!(!hint.contains("log in as the agent"), "{hint}");
+        assert!(
+            hint.contains("ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it."),
+            "{hint}"
+        );
+        assert!(!hint.contains("set ARETE_API_KEY"), "{hint}");
 
         let (base, _) = stub(vec![("GET", GRANTS_PATH, 401, Value::Null)]);
         let shown = agent(&base).list().await.unwrap_err().to_json();
@@ -3025,6 +3062,34 @@ pub(crate) mod tests {
         let client = SandboxClient::from_values(None, None, Some(base));
         let shown = client.list().await.unwrap_err().to_json();
         assert_eq!(shown["code"], "sandbox-agent-key-required");
+        // The refusal made here, before anything is sent, says the same,
+        // except for its subject: `a4 sandbox list` prints it too, so it
+        // names the profile and API in use by either.
+        let error = shown["error"].as_str().unwrap();
+        assert!(
+            error.contains("log in with the agent's key under the same profile and for the same API as this MCP server or `a4` command (`--profile`, else the `agent` default of a project `a4 init` set up, else ARETE_PROFILE; `--api-url` / ARETE_API_URL)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("Under a profile of another name, put that name in place of `agent`. The `human` profile takes no agent key (`a4 auth login` refuses one there): under `human`, or with no profile selected, select `agent` for both the login and the server's launch or the command."),
+            "{error}"
+        );
+        assert!(!error.contains("this MCP server uses"), "{error}");
+        assert!(
+            error.contains("For a generated config (`a4 --profile agent mcp`, as `a4 init` writes it) using the default API: `a4 --profile agent auth login --key <a4_ak_...>`"),
+            "{error}"
+        );
+        assert!(
+            error.contains("A generated config still inherits ARETE_API_URL from the MCP host, and a login is saved for the API of the terminal it is run in: when the server's API differs, pass it explicitly, `a4 --profile agent --api-url <the server's API> auth login --key <a4_ak_...>`"),
+            "{error}"
+        );
+        assert!(!error.contains("against the default API"), "{error}");
+        assert!(!error.contains("log in as the agent"), "{error}");
+        assert!(
+            error.contains("ARETE_API_KEY counts only when no profile is selected (so not under a generated config), and is then read before any login, so set it to the agent's key or unset it."),
+            "{error}"
+        );
+        assert!(!error.contains("set ARETE_API_KEY"), "{error}");
         assert!(requests(&seen).is_empty());
     }
 
@@ -4479,7 +4544,12 @@ pub(crate) mod tests {
     /// an origin with nothing listening).
     #[tokio::test]
     async fn pdas_are_derived_locally_without_the_api() {
-        let api = client("http://127.0.0.1:9");
+        // No key and no reachable API: a PDA needs neither.
+        let api = SandboxClient::from_values(
+            Some(SANDBOX.into()),
+            None,
+            Some("http://127.0.0.1:9".into()),
+        );
         let derive = |args: Value| {
             let args: SandboxDeriveArgs = serde_json::from_value(args).unwrap();
             let api = api.clone();
@@ -4528,8 +4598,16 @@ pub(crate) mod tests {
             mixed,
             json!({ "address": "3QhyWoQ3n7GZ1xYunPYTi1orfEPqwndDuJVdgBw1creX", "bump": 255 })
         );
-        // An ATA still needs the API, which is not there.
+        // An ATA still needs the key, and with one the API, which is not
+        // there.
         let ata = derive(json!({ "kind": "ata", "mint": USDC }))
+            .await
+            .unwrap_err();
+        assert_eq!(ata.body["code"], "sandbox-agent-key-required");
+        let args: SandboxDeriveArgs =
+            serde_json::from_value(json!({ "kind": "ata", "mint": USDC })).unwrap();
+        let ata = client("http://127.0.0.1:9")
+            .derive(&args)
             .await
             .unwrap_err();
         assert_eq!(ata.body["code"], "sandbox-api-unreachable");
