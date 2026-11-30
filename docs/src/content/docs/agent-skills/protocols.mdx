@@ -221,8 +221,8 @@ is in. After a restart follow the last answer's guidance: resend the signed
 transactions with `protocol_submit`, which is always safe, and run the step
 again only after checking that the earlier execution's transactions did not
 land. For an execution in an `a4 dev` project, pass the same `dev` or `project`
-as the original call (the error's `project`) on every read and resend, or the
-call no longer goes to that project. The signed transactions are in the error's
+as the original call (the error's `project`) on every read and resend. The
+signed transactions are in the error's
 `data`, which a host may not show; its message names the execution, its
 deployment and, when it is in one, its `a4 dev` project.
 

@@ -9677,8 +9677,8 @@ pub(crate) mod deadline_tests {
 
     /// An unknown submit for an execution in an `a4 dev` project carries
     /// the project, in a form to pass straight back as `project`: a
-    /// restart forgets it, and a read or resend that names only the
-    /// execution and its deployment would go to the hosted API.
+    /// restart forgets it, and a read or resend by id alone is then no
+    /// longer sent back to that project.
     #[tokio::test]
     async fn an_unknown_submit_in_a_dev_project_carries_the_project() {
         let (base, _) = protocol_api();
@@ -9686,7 +9686,6 @@ pub(crate) mod deadline_tests {
         crate::dev_env::EnvSelection::new("denv_01hzx3k8m9q2r4s5t6v7w8x9yz", "app", &base)
             .save(&crate::dev::DevProject::new(dir.path()).environment_path())
             .unwrap();
-        crate::dev::TEST_OPEN_KEY.with(|key| *key.borrow_mut() = Some("a4_sk_local".into()));
         let root = std::fs::canonicalize(dir.path())
             .unwrap()
             .display()
@@ -9694,7 +9693,16 @@ pub(crate) mod deadline_tests {
         let mut call: Value = serde_json::from_str(&submit_call(16, "e-gw")).unwrap();
         call["params"]["arguments"]["project"] = json!(dir.path());
 
-        let mut session = Session::open(protocol_server(&base)).await;
+        let server = AreteMcp {
+            tool_call_timeout: Some(SHORT),
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None)
+                    .with_api(&base, "a4_sk_do_not_print")
+                    .with_dev("a4_sk_do_not_print", None),
+                crate::sandbox::SandboxClient::from_values(None, None, None),
+            )
+        };
+        let mut session = Session::open(server).await;
         session.send(&call.to_string()).await;
         let answer = session.reply(16).await;
         assert_eq!(

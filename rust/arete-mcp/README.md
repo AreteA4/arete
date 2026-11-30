@@ -415,8 +415,8 @@ within one `a4 mcp` session.
   `protocol_submit` (the error's `deploymentId` names where), which is
   always safe. The server also forgets which `a4 dev` project an execution
   is in: for one, pass the same `dev` or `project` as the original call
-  (the error's `project`) on every read and resend, or the call no longer
-  goes to that project. Run the step again only after checking that the
+  (the error's `project`) on every read and resend. Run the step again
+  only after checking that the
   earlier execution's transactions did not land.
 
 **Limits.**

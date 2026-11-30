@@ -3583,24 +3583,15 @@ async fn a_direct_submit_retry_with_an_unreadable_intent_names_the_way_on() {
 /// execution and its deployment they go to the hosted API.
 #[tokio::test]
 async fn an_unknown_submit_in_a_dev_project_names_the_project_to_pass_after_a_restart() {
-    let (hosted_origin, hosted_state) = mock_api();
-    let (dev_origin, dev_state) = mock_api();
+    let (hosted_api, hosted_seen) = mock_api();
+    let (dev_api, dev_seen) = mock_api();
     let dir = tempfile::tempdir().unwrap();
-    crate::dev_env::EnvSelection::new("denv_01hzx3k8m9q2r4s5t6v7w8x9yz", "app", &dev_origin)
-        .save(&DevProject::new(dir.path()).environment_path())
-        .unwrap();
-    crate::dev::TEST_OPEN_KEY.with(|key| *key.borrow_mut() = Some("a4_sk_local".into()));
-    let root = std::fs::canonicalize(dir.path()).unwrap();
-    let restarted = || ProtocolAgent::new(None).with_api(&hosted_origin, "a4_sk_test");
-    // Session mints at the dev project's API and at the hosted API.
-    let mints = || {
-        let at = |state: &Shared| {
-            seen(state)
-                .iter()
-                .filter(|seen| seen.path == "/ws/sessions")
-                .count()
-        };
-        (at(&dev_state), at(&hosted_state))
+    dev_project(dir.path(), &dev_api, "d-dev");
+    let root = dir.path().canonicalize().unwrap();
+    let restarted = || {
+        ProtocolAgent::new(None)
+            .with_api(&hosted_api, "a4_sk_test")
+            .with_dev("a4_sk_dev", None)
     };
     let signed = [b64(&legacy_transaction(
         &[[9; 32]],
@@ -3608,16 +3599,18 @@ async fn an_unknown_submit_in_a_dev_project_names_the_project_to_pass_after_a_re
         &[],
         &[PROGRAM],
     ))];
+    let mint = "POST /ws/sessions d-dev".to_string();
+    let send = "POST /api/execution-intents/e-1/submit".to_string();
+    let read = "GET /api/execution-intents/e-1".to_string();
 
     // The original call names the project; its submit's outcome is unknown.
     {
-        let mut guard = dev_state.lock().unwrap();
+        let mut guard = dev_seen.lock().unwrap();
         guard.submit_answer = Some((404, json!({ "message": "Not Found" })));
         guard.intent_answer = Some((502, json!("<html>bad gateway</html>")));
     }
     let original = TargetArgs {
         project: Some(dir.path().display().to_string()),
-        deployment: Some("d-dev".into()),
         ..TargetArgs::default()
     };
     let error = restarted()
@@ -3635,9 +3628,9 @@ async fn an_unknown_submit_in_a_dev_project_names_the_project_to_pass_after_a_re
             .contains(&format!("pass `project: \"{}\"`", root.display())),
         "{error}"
     );
-    assert_eq!(mints(), (1, 0));
+    assert_eq!(took(&dev_seen), [mint.clone(), send.clone(), read.clone()]);
     {
-        let mut guard = dev_state.lock().unwrap();
+        let mut guard = dev_seen.lock().unwrap();
         guard.submit_answer = None;
         guard.intent_answer = None;
     }
@@ -3659,20 +3652,19 @@ async fn an_unknown_submit_in_a_dev_project_names_the_project_to_pass_after_a_re
         .await
         .unwrap();
     assert_eq!(resent["executionId"], "e-1", "{resent}");
-    assert_eq!(mints(), (2, 0));
-    assert_eq!(sent(&dev_state, "POST", "/e-1/submit").len(), 2);
+    assert_eq!(took(&dev_seen), [mint.clone(), send.clone()]);
     restarted().intent(&with_project, "e-1").await.unwrap();
-    assert_eq!(mints(), (3, 0));
+    assert_eq!(took(&dev_seen), [mint.clone(), read.clone()]);
+    assert_eq!(took(&hosted_seen), [""; 0]);
 
     restarted()
         .submit(&without, "e-1", &signed, Some(false), None)
         .await
         .unwrap();
-    assert_eq!(mints(), (3, 1));
-    assert_eq!(sent(&dev_state, "POST", "/e-1/submit").len(), 2);
-    assert_eq!(sent(&hosted_state, "POST", "/e-1/submit").len(), 1);
+    assert_eq!(took(&hosted_seen), [mint.clone(), send]);
     restarted().intent(&without, "e-1").await.unwrap();
-    assert_eq!(mints(), (3, 2));
+    assert_eq!(took(&hosted_seen), [mint, read]);
+    assert_eq!(took(&dev_seen), [""; 0]);
 }
 
 /// A protocol_execute dropped mid-call (a host cancelled it) frees its

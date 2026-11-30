@@ -175,9 +175,9 @@ impl std::fmt::Display for MaybeSubmitted {
 }
 
 /// What to pass after a restart to reach an execution in an `a4 dev`
-/// project (`project`, the project's root). The server remembers the
-/// project only until it restarts; a later call that names just the
-/// execution and its deployment no longer goes to that project.
+/// project (`project`, the project's root). Within a session a call by id
+/// goes back to the project its execution was resolved to; a restart
+/// forgets that, so the call has to name the project again.
 fn dev_selector(project: Option<&Path>) -> String {
     match project {
         Some(root) => format!(
