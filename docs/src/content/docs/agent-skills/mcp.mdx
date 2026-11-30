@@ -92,7 +92,7 @@ The server is built into the `a4` binary; there is nothing separate to install:
 a4 mcp
 ```
 
-It speaks MCP over stdio and writes logs to stderr only. Requests awaiting a reply are capped, and so are the request handlers running at once, cancelled requests' included until their handler finishes (a cancelled call is not stopped, only its reply dropped); a request past either cap is answered with a `Server busy` error (`-32000`), so no client can pile up running handlers (see [`a4 mcp`](/cli/commands/#a4-mcp)). Install `a4` with `curl -fsSL https://arete.run/install.sh | sh` (see [Installation](/cli/commands/#installation)). `a4 init` writes the config for the selected agents, using the absolute binary path so GUI hosts that do not inherit your shell PATH still find it. The npm package `@usearete/mcp` is deprecated; replace `npx -y @usearete/mcp` with `a4 mcp` in any existing config.
+It speaks MCP over stdio and writes logs to stderr only. Requests awaiting a reply are capped, and requests are capped a second way too: each keeps its place until its handler finishes, cancelled or not (a cancelled call is not stopped, only its reply dropped), and until its reply is written to stdout or, once cancelled, dropped. A request past either cap is answered with a `Server busy` error (`-32000`), so no client can pile up running handlers (see [`a4 mcp`](/cli/commands/#a4-mcp)). Install `a4` with `curl -fsSL https://arete.run/install.sh | sh` (see [Installation](/cli/commands/#installation)). `a4 init` writes the config for the selected agents, using the absolute binary path so GUI hosts that do not inherit your shell PATH still find it. The npm package `@usearete/mcp` is deprecated; replace `npx -y @usearete/mcp` with `a4 mcp` in any existing config.
 
 ### Discovery tools
 
@@ -398,10 +398,13 @@ installed.
 
 ### Sandbox tools
 
-Listed when the server has an API key (or `ARETE_SANDBOX_ID` is set), for a
-[sandbox](/sandboxes/overview/) (alpha) whose owner granted this agent
-access. When the account's command groups (`commandGroups` on
-`GET /api/auth/me`) include `sandboxes`, `a4 mcp` also lists the live-view
+Listed when the server has an API key (see [Authentication](#authentication);
+the generated `a4 --profile agent mcp` config reads only the `agent` profile's
+login) or `ARETE_SANDBOX_ID` is set to a sandbox id, unless the account's
+command groups (`commandGroups` on `GET /api/auth/me`) are reported without
+`sandboxes`. They are for a [sandbox](/sandboxes/overview/) (alpha) whose owner
+granted this agent access. When the account's command groups include
+`sandboxes`, `a4 mcp` also lists the live-view
 and program-read tools (`connect`, `read_view`, `subscribe`, the cache tools
 such as `get_entity` and `query_entities`, and `program_read_account`), even
 without `streams`: a sandbox reads the programs in its rules through them
@@ -671,7 +674,9 @@ Do not pass `api_key` in tool calls. The server resolves credentials in this ord
 
 1. Explicit `api_key` argument on `connect` (override — avoid in agent calls;
    it must match the selected built-in profile)
-2. When `ARETE_PROFILE` is selected, that named profile of the `a4` login
+2. When a profile is selected (`a4 --profile`, else the project's `agent`
+   default, else `ARETE_PROFILE`), that named profile of the `a4` login;
+   `ARETE_API_KEY` is not read
 3. Without a selected profile, `ARETE_API_KEY`, then an unambiguous profile or
    legacy entry of the `a4` login
 
