@@ -136,7 +136,9 @@ An `amount` is `{ "ui": "1.5" }` in whole units of its `units` token,
 decimal string such as `"0.1"` is refused. A function listed without `input`
 (an older server) is described only by its summary. `a4 sandbox rules show`
 prints each function as a signature, such as
-`transactions.obligation.withdraw(mint?: pubkey, reserve?: pubkey, amount: amount | "max", payer?: pubkey)`.
+`transactions.obligation.withdraw(mint?: pubkey, amount: amount | "max", payer?: pubkey)`.
+The signature leaves out every field with a `fill`, `resolve` fields such
+as `reserve` included; `a4 sandbox rules show --json` has the full `input`.
 
 A function the rules do not allow is refused with
 `sandbox-function-not-allowlisted`; its `allowedFunctions` lists the ones
@@ -384,7 +386,9 @@ A preview the guard passes can still carry `warnings[]`, each with a `code`:
 | `sandbox-signer-policy-unknown`      | Arete can't tell whether the signing policy would allow it                                                    |
 
 A preview with any warning answers `pass: false`. `pass` is true only when
-the guard passed the transaction and the signer would sign it.
+the guard passed the transaction and the signer would sign it. The default
+`a4 sandbox preview` output leaves `warnings[]` out; add `--json` to see
+each warning's code and policy fields.
 
 A passing preview also says what the transaction does with rent:
 
