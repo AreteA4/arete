@@ -15,16 +15,17 @@ can do anything the machine allows, and nothing it doesn't.
 
 You, the owner, create the sandbox, fund it, decide which programs it may use
 and sign those rules once. The agent asks Arete to run actions. Arete builds
-each transaction, checks it against your rules, signs it and sends it.
+each transaction, checks it against your rules, requests a signature from
+Privy and sends it.
 
 ## The four parts
 
-| Part        | What it is                                                                                                    |
-| ----------- | ------------------------------------------------------------------------------------------------------------- |
-| **Wallet**  | A Solana wallet Arete holds the key for. You fund it; the agent spends from it.                               |
-| **Rules**   | A document you sign: the programs the agent may use, their instructions, spend limits and where funds may go. |
-| **Reads**   | What the agent can see: the sandbox's state, plus program reads and live views for the programs in its rules. |
-| **History** | Every action the agent asked for, landed or refused, with decoded instructions, events and balance changes.   |
+| Part        | What it is                                                                                                                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Wallet**  | A Privy server wallet: its signing key is held in Privy's wallet infrastructure, and it also has a Privy-side signer policy. You fund it; the agent spends from it. |
+| **Rules**   | A document you sign: the programs the agent may use, their instructions, spend limits and where funds may go.                                                       |
+| **Reads**   | What the agent can see: the sandbox's state, plus program reads and live views for the programs in its rules.                                                       |
+| **History** | Every action the agent asked for, landed or refused, with decoded instructions, events and balance changes.                                                         |
 
 ## The boundary is the wallet
 
