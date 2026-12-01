@@ -92,7 +92,8 @@ pub async fn serve_stdio_with(
 
 /// Serve `server` on a byte stream pair until the input ends: over the
 /// stdio transport, with the requests being handled or answered capped,
-/// cancelled requests' included until their handler finishes; see
+/// cancelled requests' included until their handler finishes, and the
+/// results returned and not yet written held to a budget in bytes; see
 /// [`handler_budget`].
 async fn serve_streams<S, R, W>(server: S, read: R, write: W) -> anyhow::Result<()>
 where
