@@ -17,7 +17,8 @@ The loop is: **discover → preview → invoke.**
 2. `sandbox_derive`, when the action needs an address: a PDA (computed
    locally, with no network call) or an associated token account. To find
    the account an action starts from (a pool, a pair, a reserve) by the
-   addresses it holds, use `sandbox_find_accounts`.
+   addresses it holds, use `sandbox_find_accounts`. Many functions find it
+   for you from the mints you give (see [Function inputs](#function-inputs)).
 3. `sandbox_preview`: a dry run. Returns `pass` with what the wallet would
    lose and the transaction it built, or the refusal.
 4. `sandbox_invoke`: runs it.
@@ -49,16 +50,31 @@ hand-assembling an `invoke`: a Kamino Lend deposit, for example, needs
 reserve, obligation and farm refreshes in exact positions, and the function
 gets them right.
 
+Many functions start from a mint and an amount. Arete finds the account the
+function starts from (here, the reserve) from the mint:
+
 ```json
 {
   "action": "call",
   "args": {
-    "program": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+    "program": "klend",
     "function": "transactions.obligation.deposit",
-    "input": { "reserve": "<reserve>", "amount": { "ui": "0.1" } }
+    "input": { "mint": "<mint>", "amount": { "ui": "0.1" } }
   }
 }
 ```
+
+Giving the reserve yourself still works:
+`"input": { "reserve": "<reserve>", "amount": { "ui": "0.1" } }`.
+
+Read each function's `input` for what it takes. For example, the Kamino
+Lend obligation functions (`deposit`, `withdraw`, `borrow`, `repay`) take
+`mint`, with `market` and `reserve` optional (left out, Arete picks the
+deepest reserve in the main market first); the Kamino Vault functions take
+`mint`, with `vault` optional (the largest vault first); Kamino Farms
+`transactions.rewards.harvest` takes nothing (every farm of the wallet's
+main-market obligation) or a `mint`; and the DEX swap functions take the two
+mints and an amount.
 
 ### Function inputs
 
@@ -73,8 +89,10 @@ have to guess it:
     "fields": [
       { "name": "owner", "type": "pubkey", "required": false, "fill": "wallet",
         "description": "The obligation owner; signs" },
-      { "name": "reserve", "type": "pubkey", "required": true,
-        "description": "The reserve to withdraw from" },
+      { "name": "mint", "type": "pubkey", "required": false,
+        "description": "The token to withdraw" },
+      { "name": "reserve", "type": "pubkey", "required": false, "fill": "resolve",
+        "description": "The reserve to withdraw from; left out, found from mint" },
       { "name": "amount", "type": "amount", "required": true,
         "units": "the reserve's liquidity mint",
         "values": [{ "value": "max", "meaning": "the whole deposit" }],
@@ -92,7 +110,7 @@ have to guess it:
 | `name`          | The field, as `input` names it                                                                            |
 | `type`          | `pubkey`, `amount`, `bool`, `string`, an integer width (`u8`, `i32`, `i64`), or `enum`                    |
 | `required`      | Whether the call needs it                                                                                 |
-| `fill`          | `wallet`: the sandbox wallet. Leave it out; any other address there is refused                            |
+| `fill`          | `wallet`: the sandbox wallet. Leave it out; any other address there is refused. `resolve`: see below      |
 | `description`   | What the field is, and its default when the default depends on other fields                               |
 | `units`         | For an `amount`: the token a `ui` amount is in                                                            |
 | `default`       | The value used when the field is left out                                                                 |
@@ -100,12 +118,25 @@ have to guess it:
 | `variants`      | For an `enum`: the strings it takes                                                                       |
 | `unknownFields` | `refused` (a field the schema does not list is an error) or `ignored`                                     |
 
+A field with `fill: "resolve"` is an account Arete can find for you: a pool,
+market, reserve, bank, vault, farm or launch. Its `description` says what it
+finds. Leave it out and Arete searches the function's program for one that
+holds the mints the input gives. It picks the deepest liquidity first (some
+functions pick the newest or the largest instead) and puts pools with zero
+liquidity last. Give it and Arete uses it as it is, after checking that it
+exists, belongs to the program, is the right account type and holds the mints
+given. Either way, the plan says what it used in `plan.resolved.<field>`:
+`{ address, kind, source, why }`, where `source` is `agent` (you gave it) or
+`auto` (Arete found it). Passing previews and calls carry it, and so do
+refusals at later stages. A search that fails is refused at plan; see
+[Plan checks](/sandboxes/errors/#plan-checks).
+
 An `amount` is `{ "ui": "1.5" }` in whole units of its `units` token,
 `{ "raw": "1500000" }` in base units, or a bare integer (base units). A bare
 decimal string such as `"0.1"` is refused. A function listed without `input`
 (an older server) is described only by its summary. `a4 sandbox rules show`
 prints each function as a signature, such as
-`transactions.obligation.withdraw(reserve: pubkey, amount: amount | "max", payer?: pubkey)`.
+`transactions.obligation.withdraw(mint?: pubkey, reserve?: pubkey, amount: amount | "max", payer?: pubkey)`.
 
 A function the rules do not allow is refused with
 `sandbox-function-not-allowlisted`; its `allowedFunctions` lists the ones
@@ -149,12 +180,14 @@ from the wallet and answers it in `plan.resolved`. Its refusals are
 | `computeUnitPriceMicroLamports` | Optional priority fee, per compute unit                      |
 | `transactionFormat`             | `"v1"` (default) or `"v0"`                                   |
 
-`program`, here and in an `invoke`'s `instructions[].program`, is the
-base58 program id or a name the program goes by: its display name
-(`Kamino Lend`), its IDL name (`kamino_lending`, `pump_amm`) or a baseline
-program's name (`SPL Token`, `system`). Matching ignores case, spaces, `-`
-and `_`. An unknown or ambiguous name is refused with
-`sandbox-intent-invalid` and `candidates`, each `{ programId, names }`.
+`program`, here, in an `invoke`'s `instructions[].program` and in
+`sandbox_find_accounts`, is the base58 program id or a name the program goes
+by: its display name (`Kamino Lend`, `Raydium CPMM`), its registry alias
+(`klend`, `raydium-cp-swap`), its IDL name (`kamino_lending`, `pump_amm`) or
+a baseline program's name (`SPL Token`, `system`). Matching ignores case,
+spaces, `-` and `_`. An unknown or ambiguous name is refused with
+`sandbox-intent-invalid` and `candidates`, each `{ programId, names }`; for
+an unknown name the message suggests close matches ("Did you mean …?").
 
 The result has the same shape as an `invoke` result, plus `plan`: the
 `function`, `program`, `extension`, `pinnedSlot` and `fees` it was built
@@ -215,8 +248,9 @@ it passes the same rules, limits and checks as any other action:
 2. **Prefer a `call`.** When `sandbox_rules` lists a swap function under the
    venue's program (`functions`) without `missingInstructions`, run it as a
    `call`: Arete plans the whole instruction sequence, wrapping SOL and
-   account setup included. A function with `missingInstructions` is refused
-   before planning (see [call](#call)), so it does not count.
+   account setup included. Swap functions take the two mints and an amount,
+   and find the pool themselves. A function with `missingInstructions` is
+   refused before planning (see [call](#call)), so it does not count.
 3. **When no swap function is callable** and the rules allow the venue's
    own instructions, write the `invoke` of them: for example PumpSwap
    (pump-amm) `buy` and `sell` for a coin that has left its Pump.fun
@@ -229,6 +263,33 @@ it passes the same rules, limits and checks as any other action:
    wrapping SOL is baseline plumbing: put it in the same action, in order.
 4. **`sandbox_preview`** with the same `action` and `args` until it passes,
    then **`sandbox_invoke`**.
+
+Jupiter lists two swap functions, `transactions.swap.exactIn` and
+`transactions.swap.exactOut`:
+
+```json
+{
+  "action": "call",
+  "args": {
+    "program": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+    "function": "transactions.swap.exactIn",
+    "input": {
+      "inputMint": "So11111111111111111111111111111111111111112",
+      "outputMint": "<mint>",
+      "amount": { "ui": "0.1" }
+    }
+  }
+}
+```
+
+`amount` is in the input mint for `exactIn` and in the output mint for
+`exactOut`. `slippageBps` is optional (default 50). Arete fetches the route
+from Jupiter itself and limits it to the venues your rules allow; you never
+pass venues or a route. When Arete can't get a route from Jupiter, the call
+is refused at plan with `sandbox-plan-jupiter-unavailable`, which is
+retryable.
+
+When no function fits, an `invoke` of the venue's own instructions:
 
 ```json
 {
@@ -313,6 +374,17 @@ instructions, events, balance changes) is in the
 [Errors and refusals](/sandboxes/errors/).
 
 ### Preview results
+
+A preview the guard passes can still carry `warnings[]`, each with a `code`:
+
+| Code                                 | Meaning                                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `sandbox-signer-policy-would-refuse` | The signing policy would refuse it; the same fields as [`sandbox-signer-refused`](/sandboxes/errors/#signing) |
+| `sandbox-signer-removed`             | The owner has removed Arete as the wallet's signer                                                            |
+| `sandbox-signer-policy-unknown`      | Arete can't tell whether the signing policy would allow it                                                    |
+
+A preview with any warning answers `pass: false`. `pass` is true only when
+the guard passed the transaction and the signer would sign it.
 
 A passing preview also says what the transaction does with rent:
 

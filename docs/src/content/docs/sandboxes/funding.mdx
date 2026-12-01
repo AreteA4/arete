@@ -46,7 +46,9 @@ other action. Because the destination is fixed, granting `withdraw` lets an
 agent return funds to you but never send them anywhere else.
 
 Tokens the sandbox holds can be sold back to SOL by the agent at any time:
-exits are always allowed.
+exits are always allowed. The one exception is a resolved MetaDAO proposal,
+whose winning side needs redeem turned on; see
+[Allow the way out](/sandboxes/rules/#allow-the-way-out).
 
 A position in a protocol, such as a Kamino Lending deposit, is not a token to
 sell: it is unwound with that program's own exit instruction, which the rules
