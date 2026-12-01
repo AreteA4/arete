@@ -13,10 +13,11 @@ allowed. This page sets out exactly where that line is.
   lost, within the rules. Nothing outside it is reachable.
 - **Your wallet signs the rules.** You sign the rules with your wallet in the
   dashboard, and Arete enforces only rules you signed, nothing looser.
-- **Signing is bound by your rules.** The sandbox wallet is a Privy server
-  wallet: its signing key is held in Privy's wallet infrastructure. Arete
-  requests a signature only for transactions that pass the rules you signed.
-  The agent never receives a key, a transaction to sign or an RPC URL.
+- **Arete checks agent actions before they are signed.** The sandbox wallet
+  is a Privy server wallet: its signing key is held in Privy's wallet
+  infrastructure. For an agent action, Arete checks the transaction against
+  the rules you signed before requesting a signature from Privy. The agent
+  never receives a key, a transaction to sign or an RPC URL.
 - **Owner operations are out of the agent's reach.** Rules, grants, pause and
   revoke are done in the dashboard; no agent tool can call them.
 
