@@ -71,8 +71,11 @@ pub async fn serve_stdio_with(
 
     tracing::info!("starting arete mcp stdio server");
     // List only the account's entitlement groups. Without a key, or when the
-    // API can't be reached or reports no groups, every tool is listed and
-    // the API refuses what the account may not use.
+    // API can't be reached or reports no `commandGroups` list, the group
+    // filter leaves every otherwise eligible tool listed: sandbox tools
+    // still need a key or a valid `ARETE_SANDBOX_ID`, and tools only the
+    // `install` group grants still need the API to report it. The API
+    // refuses what the account may not use.
     let api_url = std::env::var("ARETE_API_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -89,7 +92,8 @@ pub async fn serve_stdio_with(
 
 /// Serve `server` on a byte stream pair until the input ends: over the
 /// stdio transport, with the requests being handled or answered capped,
-/// cancelled requests' included until their handler finishes; see
+/// cancelled requests' included until their handler finishes, and the
+/// results returned and not yet written held to a budget in bytes; see
 /// [`handler_budget`].
 async fn serve_streams<S, R, W>(server: S, read: R, write: W) -> anyhow::Result<()>
 where

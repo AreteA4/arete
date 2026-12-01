@@ -52,6 +52,10 @@ An account with no `fill` is yours to give. In `sandbox_rules` it has a
 Usually you give only the account an action starts from: a pool, a pair or
 a reserve. Ways to find it:
 
+- **Let the function find it.** A `call` whose function marks the account
+  `fill: "resolve"` finds it from the mints you give, and says what it chose
+  in `plan.resolved`. See [Function inputs](/sandboxes/actions/#function-inputs).
+
 - **From what you already know.** You found the pool in a quote, an API
   response, an earlier transaction or an account you read. Read accounts
   with `program_read_account` to follow their fields.
@@ -78,13 +82,19 @@ A search ranks its matches and says how in `sortedBy`:
   (`sortedBy.by: "largest"`). Kamino vaults, for example, rank by assets
   under management, not by what sits in their token vault.
 
-Raydium CLMM and CPMM pools, Jurassic launches (by `token_mint` or
+Raydium CLMM and CPMM pools, Meteora DAMM v1 pools, Jurassic launches (by `token_mint` or
 `payment_mint`) and MetaDAO DAOs can be searched too. A search by a field
 the type lacks but a related type has is refused with `details.via`, which
 names the path: for a MetaDAO `Proposal` by `baseMint`, find the `Dao` by
 `baseMint`, then the `Proposal` by `dao`. A search that matches too many
 accounts is refused with `sandbox-accounts-too-broad`; `details.fields`
-lists the fields to add.
+lists the fields to add. A match too large for the search is refused with
+`sandbox-accounts-match-too-large` (400, `details.address`), and a search
+that couldn't finish with `sandbox-accounts-search-exhausted` (503,
+retryable).
+
+`program` takes the program id or any name it goes by, such as `pump_amm`,
+`klend` or `Raydium CPMM`; see [call](/sandboxes/actions/#call).
 
 Token accounts of yours that Arete can't pair with a mint (`user_token_in`
 on a two-sided pool) are usually your associated token accounts. Derive

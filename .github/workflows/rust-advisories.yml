@@ -3,7 +3,8 @@ name: Rust advisories
 # Fails when a Cargo.lock resolves a crate with a RustSec advisory that
 # deny.toml does not explicitly accept. Checks the root workspace and the
 # separate ORE workspaces, all against the root deny.toml. Runs when
-# dependencies change, and weekly so new advisories against an unchanged
+# dependencies, a pinned toolchain, a cargo config, a shell script or a
+# workflow change, and weekly so new advisories against an unchanged
 # lockfile still surface.
 on:
   pull_request:
@@ -11,7 +12,10 @@ on:
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - "deny.toml"
-      - ".github/workflows/rust-advisories.yml"
+      - "**/rust-toolchain*"
+      - "**/.cargo/config*"
+      - "**/*.sh"
+      - ".github/workflows/**"
   push:
     branches:
       - main
@@ -19,7 +23,10 @@ on:
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - "deny.toml"
-      - ".github/workflows/rust-advisories.yml"
+      - "**/rust-toolchain*"
+      - "**/.cargo/config*"
+      - "**/*.sh"
+      - ".github/workflows/**"
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -76,3 +83,16 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+
+      # deny.toml accepts one advisory for a single reviewed configuration.
+      # This fails when that configuration changes or its review date has
+      # passed, and runs even when the step above failed.
+      - name: Check the curve25519-dalek exception still applies
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-curve25519-exception.sh
+
+      # The release builds run this on their own compiler. Here it checks
+      # the pinned toolchain this job installed, and that the script runs.
+      - name: Check this job's compiler for the curve25519-dalek exception
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-curve25519-compiler.sh
