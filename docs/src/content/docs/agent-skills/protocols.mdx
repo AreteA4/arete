@@ -156,7 +156,75 @@ waits up to 60 seconds (`timeoutSeconds`, at most 120; `wait: false` returns
 at once). The result has `state` (`completed`, `chain_failed`, `expired`,
 `rejected`, or a pending state), `settled`, `instanceId` (a create step's new
 instance) and each transaction's signature. If it has not settled, read it
-later with `protocol_intent`. Do not submit it again.
+later with `protocol_intent`. Do not submit it again. When reading its state
+failed after the submit, `pollError` says why; the transactions were still
+submitted.
+
+When the submit's own answer was lost (it failed in transit, was answered with
+anything but a 2xx, a 4xx included, or was a 2xx whose body broke off or named no
+state for that execution) and one read cannot show the API took it, the error
+has code `submit-outcome-unknown`, the
+`executionId`, its `deploymentId` and its `expiresAt`; for an execution in an
+`a4 dev` project its `project`; from `protocol_execute`
+also the `signedTransactions` it signed and its `idempotencyKey`. A read that
+shows it `prepared` does not mean it was not taken, so never prepare and sign
+the step again. Resending the same signed transactions with `protocol_submit`
+is always safe (the chain takes a signed transaction once). Running the step
+again needs a new `idempotencyKey`, and only after checking that the earlier
+execution's transactions did not land: `expired` alone does not show that. Once
+the signed transactions were sent in a POST, only an answer that shows the
+execution final frees the step. An answer that says
+`"submissionState": "not_submitted"` is no exception: it speaks for one
+request, and a retried copy of the POST can be answered that way while the
+original is taken.
+
+### Running a step again
+
+Within one `a4 mcp` session, calling `protocol_execute` again does not send a
+step a second time while its run is in flight, unsettled or held:
+
+- Every answer carries an `idempotencyKey`: yours (1-128 characters), or one
+  generated when you pass none. A call matches an earlier run when it passes
+  that run's key, or passes no key and the same `args`.
+- While a run is in flight, another call for the same step (deployment,
+  instance, step, signer) is refused with `step-in-flight`. A host that gives
+  up on a call does not stop it, and its answer is lost: read the execution
+  with `protocol_intent`.
+- While a run is unsettled (`settled: false`, or `submit-outcome-unknown`), a
+  matching call answers for that execution and any other is refused with
+  `step-unsettled`, until that answer, `protocol_intent` or `protocol_submit`
+  shows the execution final. A read that fails settles nothing, and a 404
+  never frees the step. While the execution cannot be read, `protocol_submit`
+  for an execution that session sent sends nothing, so check its
+  transactions' signatures on chain. To run the step again: only if none
+  landed and none can still land (`expired` alone does not show that),
+  restart `a4 mcp`, then run it. To send the same signed transactions again
+  instead, if you have them (they cannot land twice): restart `a4 mcp`, then
+  resend them with `protocol_submit`. After a restart, pass the same `dev` or
+  `project` as the original call on every read, resend and new run of an
+  execution in an `a4 dev` project.
+- A finished run is held until its `expiresAt`, for at least 10 minutes and at
+  most 1 hour. A matching call gets its answer again with `replayed: true`,
+  `finishedAt` and `heldUntil`, and nothing is sent. This covers a run that
+  `completed`, and one that ended `chain_failed`, `expired` or `rejected`
+  unless its final status reports every transaction it signed failed on
+  chain. Nothing another call does ends a hold.
+- After the hold a matching call runs the step again, so read the execution
+  with `protocol_intent` first.
+- To run the step again on purpose, pass a new `idempotencyKey`; for a run that
+  did not complete, only after checking that its transactions did not land. A
+  key that already names a run with other `args` is refused with
+  `idempotency-key-reused`.
+
+A restarted server forgets all of this, and which `a4 dev` project an execution
+is in. After a restart follow the last answer's guidance: resend the signed
+transactions with `protocol_submit`, which is always safe, and run the step
+again only after checking that the earlier execution's transactions did not
+land. For an execution in an `a4 dev` project, pass the same `dev` or `project`
+as the original call (the error's `project`) on every read and resend. The
+signed transactions are in the error's
+`data`, which a host may not show; its message names the execution, its
+deployment and, when it is in one, its `a4 dev` project.
 
 ## Receipts
 

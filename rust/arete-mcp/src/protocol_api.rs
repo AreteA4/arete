@@ -24,6 +24,56 @@ pub const TRANSACTION_SCOPES: [&str; 3] =
     ["protocol:read", "protocol:submit", "protocol:prepare:*"];
 /// Intent states after which nothing changes.
 pub const FINAL_INTENT_STATES: [&str; 4] = ["completed", "chain_failed", "expired", "rejected"];
+/// Every intent state, as the TypeScript client's `ProtocolIntentStatus`
+/// union lists them (`typescript/core/src/protocol/types.ts`). Any other
+/// `state` in an answer is not an intent's state at all.
+pub const INTENT_STATES: [&str; 8] = [
+    "prepared",
+    "submitting",
+    "partially_completed",
+    "completed",
+    "chain_failed",
+    "submitted_unknown",
+    "expired",
+    "rejected",
+];
+
+/// The intent state `body` names, when it is one of [`INTENT_STATES`].
+fn intent_state(body: &Value) -> Option<&str> {
+    body["state"]
+        .as_str()
+        .filter(|state| INTENT_STATES.contains(state))
+}
+
+/// Why an answer is no evidence about `execution_id`: it says something
+/// about that execution only when its `executionId` is that id, exactly
+/// (every intent state the API and the dev runtime answer names its own).
+fn other_execution(body: &Value, execution_id: &str) -> Option<String> {
+    match body["executionId"].as_str() {
+        Some(named) if named == execution_id => None,
+        Some(named) => Some(format!(
+            "it names execution {}",
+            crate::registry::truncate_for_error(named)
+        )),
+        None => Some("it names no execution".to_string()),
+    }
+}
+
+/// Why a 2xx status answer is no state of `execution_id`: it names no
+/// `state`, one that is no intent state (a JSON error page has its own),
+/// or an intent state that is not this execution's. `None` when it names
+/// that execution's intent state.
+fn no_state_of(body: &Value, execution_id: &str) -> Option<String> {
+    if !body["state"].is_string() {
+        return Some("no state".to_string());
+    }
+    if intent_state(body).is_none() {
+        return Some("a state that is no intent state".to_string());
+    }
+    other_execution(body, execution_id)
+        .map(|why| format!("a state that is not this execution's ({why})"))
+}
+
 /// The access rejection codes a session mint or a prepare may answer with.
 const ACCESS_CODES: [&str; 3] = [
     "step_requires_secret_key",
@@ -66,6 +116,10 @@ pub struct Settled {
     pub state: Value,
     /// False when the wait ended before the intent reached a final state.
     pub settled: bool,
+    /// Why the intent is unsettled when reading its state failed: the read
+    /// failed, timed out or was refused (its status and a bounded body).
+    /// `state` is the last one read.
+    pub poll_error: Option<String>,
 }
 
 /// One prepare request.
@@ -141,7 +195,9 @@ impl ProtocolApi {
             .ok_or_else(|| anyhow!("The session endpoint returned no token"))
     }
 
-    /// One call to `<api_base><path>` with `token`.
+    /// One call to `<api_base><path>` with `token`. An answer whose body
+    /// cannot be read to its end is an error, not an empty body: after the
+    /// headers of a submit the API may already have taken the transactions.
     pub async fn api_json(
         &self,
         method: reqwest::Method,
@@ -159,7 +215,9 @@ impl ProtocolApi {
             .await
             .with_context(|| format!("The protocol API is unreachable at {url}"))?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = response.text().await.with_context(|| {
+            format!("The protocol API's answer ({status}) from {url} could not be read to its end")
+        })?;
         let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
         Ok((status, value))
     }
@@ -340,7 +398,17 @@ impl ProtocolApi {
         Ok(Prepared::Intent(prepared))
     }
 
-    /// Submit the signed transactions of a prepared intent.
+    /// Submit the signed transactions of a prepared intent. Any answer
+    /// that is not a 2xx is [`SubmitUnknown`] whatever its status and
+    /// body, a 4xx and a `code` included: a gateway, a retry of the POST
+    /// that met the first one, or an API that failed after taking the
+    /// transactions, may have answered, so the caller settles it with one
+    /// read. A body that says `submissionState: "not_submitted"` is no
+    /// exception: it speaks for the request it answers, and a retried copy
+    /// of the POST can be answered that way while the original is taken. A
+    /// 2xx whose body names no intent state (a proxy's page, a truncated
+    /// answer), or names one for another execution or for none, is
+    /// [`SubmitUnknown`] too: it does not show the API took them.
     pub async fn submit(
         &self,
         token: &str,
@@ -356,12 +424,32 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            bail!("Submit of execution {execution_id} failed ({status}): {submitted}");
+            return Err(anyhow!(SubmitUnknown {
+                status,
+                body: bounded_body(&submitted),
+            }));
+        }
+        // Only an intent state other than `prepared`, for this execution,
+        // shows the API took the transactions: `prepared`, a string that
+        // is no intent state (a JSON error page), no state at all or
+        // another execution's state shows nothing.
+        if !intent_state(&submitted).is_some_and(|state| state != "prepared")
+            || other_execution(&submitted, execution_id).is_some()
+        {
+            return Err(anyhow!(SubmitUnknown {
+                status,
+                body: bounded_body(&submitted),
+            }));
         }
         Ok(submitted)
     }
 
-    /// The execution intent's current state.
+    /// The execution intent's current state. Only a 2xx that names an
+    /// intent state for `execution_id` is one: its `executionId` must be
+    /// that id, exactly. An answer with no state (a proxy's page), with a
+    /// state that is no intent state, or with a state for another
+    /// execution or for none is an error, so that nothing is reconciled or
+    /// reported from it.
     pub async fn intent(&self, token: &str, execution_id: &str) -> Result<Value> {
         let (status, body) = self
             .api_json(
@@ -372,12 +460,83 @@ impl ProtocolApi {
             )
             .await?;
         if !status.is_success() {
-            bail!("Reading execution {execution_id} failed ({status}): {body}");
+            bail!(
+                "Reading execution {execution_id} failed ({status}): {}",
+                bounded_body(&body)
+            );
+        }
+        if let Some(why) = no_state_of(&body, execution_id) {
+            bail!(
+                "Reading execution {execution_id} returned {why}: {}",
+                bounded_body(&body)
+            );
         }
         Ok(body)
     }
 
-    /// Poll the intent from `state` until it settles or `timeout` passes.
+    /// One read after a submit whose outcome is unknown: the intent's state
+    /// when the API took the transactions (an intent state other than
+    /// `prepared`), `None` while it is still `prepared`. A read that names
+    /// no intent state for this execution is an error, as in
+    /// [`Self::intent`]: it shows neither.
+    pub async fn taken_state(&self, token: &str, execution_id: &str) -> Result<Option<Value>> {
+        let state = self.intent(token, execution_id).await?;
+        Ok((intent_state(&state) != Some("prepared")).then_some(state))
+    }
+
+    /// One status read for [`Self::wait_intent`], bounded by `left` (the
+    /// time left of the wait) in two phases, so a failure after the headers
+    /// still names the status. Unlike [`Self::api_json`], an answer whose
+    /// body cannot be read to its end (cut off, past the client timeout, or
+    /// stalled until `left` ran out) is an error that names its status, not
+    /// an empty body. The exception is a status the wait reads again
+    /// ([`retried_status`]): its body says nothing the wait needs, so it is
+    /// returned with an empty body whether or not the body arrived whole.
+    async fn poll_json(
+        &self,
+        path: &str,
+        token: &str,
+        left: Duration,
+    ) -> Result<(reqwest::StatusCode, Value)> {
+        let url = format!("{}{path}", self.api_base);
+        let started = Instant::now();
+        let response = crate::deadline::within(left, &url, async {
+            self.http
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .with_context(|| format!("The protocol API is unreachable at {url}"))
+        })
+        .await?;
+        let status = response.status();
+        let left = left.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(left, response.text()).await {
+            Ok(Ok(text)) => text,
+            _ if retried_status(status) => String::new(),
+            Ok(Err(error)) => {
+                return Err(anyhow!(error).context(format!(
+                    "The protocol API's answer ({status}) from {url} could not be read to its end"
+                )))
+            }
+            Err(_) => {
+                bail!("The protocol API's answer ({status}) from {url} stalled before its end")
+            }
+        };
+        let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, value))
+    }
+
+    /// Poll the intent from `state` until it settles or `timeout` passes;
+    /// each read gets only the time left. The transactions are already
+    /// submitted, so a read that fails, times out, is refused or whose body
+    /// cannot be read to its end ends the wait with the last state read and
+    /// the failure in `poll_error` instead of an error that would lose the
+    /// execution id. A 5xx, 408 or 429 (whether or not its body arrives
+    /// whole), or a complete 2xx that names no intent state for this
+    /// execution (a proxy's page, a state that is no intent state, another
+    /// execution's state), is read again until the wait ends, keeping the
+    /// last state and noting the read in `poll_error`.
     pub async fn wait_intent(
         &self,
         token: &str,
@@ -385,35 +544,107 @@ impl ProtocolApi {
         mut state: Value,
         timeout: Duration,
     ) -> Result<Settled> {
+        let path = format!("/execution-intents/{}", path_segment(execution_id)?);
         let deadline = Instant::now() + timeout;
+        let mut poll_error = None;
         loop {
             if is_final(&state) {
                 return Ok(Settled {
                     state,
                     settled: true,
+                    poll_error: None,
                 });
             }
-            if Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(Settled {
                     state,
                     settled: false,
+                    poll_error,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let (status, body) = self
-                .api_json(
-                    reqwest::Method::GET,
-                    &format!("/execution-intents/{}", path_segment(execution_id)?),
-                    token,
-                    None,
-                )
-                .await?;
-            if status.is_success() {
-                state = body;
+            tokio::time::sleep(POLL_INTERVAL.min(left)).await;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                continue;
+            }
+            match self.poll_json(&path, token, left).await {
+                Ok((status, body)) if status.is_success() => {
+                    match no_state_of(&body, execution_id) {
+                        None => {
+                            state = body;
+                            poll_error = None;
+                        }
+                        Some(why) => {
+                            poll_error = Some(format!(
+                                "Reading execution {execution_id} returned {why} ({status}): {}",
+                                bounded_body(&body)
+                            ));
+                        }
+                    }
+                }
+                Ok((status, body)) => {
+                    let error = format!(
+                        "Reading execution {execution_id} failed ({status}): {}",
+                        bounded_body(&body)
+                    );
+                    if !retried_status(status) {
+                        return Ok(Settled {
+                            state,
+                            settled: false,
+                            poll_error: Some(error),
+                        });
+                    }
+                    poll_error = Some(error);
+                }
+                Err(error) => {
+                    return Ok(Settled {
+                        state,
+                        settled: false,
+                        poll_error: Some(format!("{error:#}")),
+                    })
+                }
             }
         }
     }
 }
+
+/// How often [`ProtocolApi::wait_intent`] reads the intent.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// A status that says nothing about the request itself: a gateway or the
+/// API was busy, slow or down.
+fn retried_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// An answer body for an error message, cut to a few hundred bytes.
+fn bounded_body(body: &Value) -> String {
+    crate::registry::truncate_for_error(&match body {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// A submit answered with anything but a 2xx, or with a 2xx that names no
+/// intent state for its execution: a gateway, or an API that failed after
+/// taking the transactions, may have answered, so the transactions may
+/// have been taken whatever the body says.
+#[derive(Debug)]
+pub struct SubmitUnknown {
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for SubmitUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The submit was answered {} ({})", self.status, self.body)
+    }
+}
+
+impl std::error::Error for SubmitUnknown {}
 
 /// The Squads onboarding routes of a deployment
 /// (`/protocol-deployments/{d}/squads/*`), read with a read-only session.
@@ -797,5 +1028,224 @@ mod tests {
             .contains("participant"));
         assert_eq!(state_rejection_hint("deadline_passed"), None);
         assert_eq!(state_rejection_hint("step_requires_secret_key"), None);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::deadline::{blackhole, watchdog};
+
+    /// An API at `<origin>/api` that answers every request with `status`
+    /// and `body`.
+    fn answering(status: u16, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        origin
+    }
+
+    /// An API at `<origin>/api` that answers request number `n` (from 0)
+    /// with the raw response `answer(n)` returns, then closes the
+    /// connection, or holds it open when the flag is set.
+    fn scripted(answer: impl Fn(usize) -> (&'static str, bool) + Send + 'static) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (n, mut stream) in listener.incoming().flatten().enumerate() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let (response, hold) = answer(n);
+                let _ = stream.write_all(response.as_bytes());
+                if hold {
+                    held.push(stream);
+                }
+            }
+        });
+        origin
+    }
+
+    /// A 200 that announces more body than it sends.
+    const SHORT_200: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\nconnection: close\r\n\r\n{\"state\": \"comp";
+    /// A 503 that announces more body than it sends.
+    const SHORT_503: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 400\r\nconnection: close\r\n\r\n<html>upstr";
+    const COMPLETED: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 41\r\nconnection: close\r\n\r\n{\"executionId\":\"e-1\",\"state\":\"completed\"}";
+
+    fn api(origin: &str) -> ProtocolApi {
+        // No client timeout: only the wait bounds a read.
+        ProtocolApi::new(
+            reqwest::Client::new(),
+            &format!("{origin}/api"),
+            "unused",
+            "a4_sk_do_not_print",
+        )
+    }
+
+    async fn wait(origin: &str, timeout: Duration) -> (Settled, Duration) {
+        let started = Instant::now();
+        let settled = watchdog(
+            Duration::from_secs(10),
+            api(origin).wait_intent(
+                "session-secret",
+                "e-1",
+                json!({ "state": "submitting" }),
+                timeout,
+            ),
+        )
+        .await
+        .unwrap();
+        (settled, started.elapsed())
+    }
+
+    /// A stalled status read gets only the time left of the wait, so a
+    /// short `timeoutSeconds` answers on time, and a read cut off by it is
+    /// reported in `poll_error`.
+    #[tokio::test]
+    async fn a_stalled_poll_never_outlasts_the_wait() {
+        let base = blackhole();
+        let (settled, took) = wait(&base, Duration::from_millis(100)).await;
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(!settled.settled);
+        assert_eq!(settled.state["state"], "submitting");
+
+        let (settled, took) = wait(&base, Duration::from_secs(1)).await;
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(!settled.settled);
+        let error = settled.poll_error.unwrap();
+        assert!(
+            error.starts_with(&format!("request to {base} timed out after")),
+            "{error}"
+        );
+    }
+
+    /// A status read whose body stalls after its headers ends the wait at
+    /// the wait's own deadline, and `poll_error` still names the status the
+    /// headers carried.
+    #[tokio::test]
+    async fn a_body_that_stalls_past_the_wait_keeps_its_status() {
+        let origin = scripted(|_| (SHORT_200, true));
+        let (settled, took) = wait(&origin, Duration::from_secs(1)).await;
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(!settled.settled);
+        assert_eq!(settled.state, json!({ "state": "submitting" }));
+        assert_eq!(
+            settled.poll_error.unwrap(),
+            format!(
+                "The protocol API's answer (200 OK) from {origin}/api/execution-intents/e-1 \
+                 stalled before its end"
+            )
+        );
+    }
+
+    /// A 503 is read again whether or not its body arrives whole: after one
+    /// whose body breaks off, the next read settles the wait; when every
+    /// read is one, or one whose body stalls, the wait runs to its deadline
+    /// and reports the 503.
+    #[tokio::test]
+    async fn a_gateway_error_with_a_cut_body_is_read_again() {
+        let origin = scripted(|n| match n {
+            0 => (SHORT_503, false),
+            _ => (COMPLETED, false),
+        });
+        let (settled, took) = wait(&origin, Duration::from_secs(5)).await;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(settled.settled, "{:?}", settled.poll_error);
+        assert_eq!(
+            settled.state,
+            json!({ "executionId": "e-1", "state": "completed" })
+        );
+        assert_eq!(settled.poll_error, None);
+
+        for hold in [false, true] {
+            let origin = scripted(move |_| (SHORT_503, hold));
+            let (settled, took) = wait(&origin, Duration::from_millis(1200)).await;
+            assert!(took >= Duration::from_millis(1200), "read again: {took:?}");
+            assert!(took < Duration::from_millis(1700), "{took:?}");
+            assert!(!settled.settled);
+            assert_eq!(settled.state, json!({ "state": "submitting" }));
+            let error = settled.poll_error.unwrap();
+            assert!(
+                error.starts_with("Reading execution e-1 failed (503 Service Unavailable)"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A refused status read ends the wait at once with its status and
+    /// body; a gateway error is read again until the wait ends, and is
+    /// still reported. Neither names the key or the session token.
+    #[tokio::test]
+    async fn a_refused_poll_is_reported_with_its_status() {
+        let origin = answering(401, r#"{"error":"session expired","code":"token-expired"}"#);
+        let (settled, took) = wait(&origin, Duration::from_secs(5)).await;
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(!settled.settled);
+        let error = settled.poll_error.unwrap();
+        assert!(
+            error.starts_with("Reading execution e-1 failed (401 Unauthorized): "),
+            "{error}"
+        );
+        assert!(error.contains("session expired"), "{error}");
+
+        let origin = answering(503, "<html>upstream unavailable</html>");
+        let (settled, took) = wait(&origin, Duration::from_millis(1200)).await;
+        assert!(took >= Duration::from_secs(1), "read again: {took:?}");
+        let error = settled.poll_error.unwrap();
+        assert!(error.contains("(503 Service Unavailable)"), "{error}");
+        for shown in [&error, &settled.state.to_string()] {
+            assert!(!shown.contains("a4_sk_"), "{shown}");
+            assert!(!shown.contains("session-secret"), "{shown}");
+        }
+    }
+
+    /// A 2xx read that names no state (a proxy's page) keeps the last
+    /// state, is reported in `poll_error`, and is read again until the wait
+    /// ends.
+    #[tokio::test]
+    async fn a_poll_without_a_state_keeps_the_last_one() {
+        let origin = answering(200, "<html>sign in to the proxy</html>");
+        let (settled, took) = wait(&origin, Duration::from_millis(1200)).await;
+        assert!(took >= Duration::from_secs(1), "read again: {took:?}");
+        assert!(!settled.settled);
+        assert_eq!(settled.state, json!({ "state": "submitting" }));
+        assert_eq!(
+            settled.poll_error.as_deref(),
+            Some(
+                "Reading execution e-1 returned no state (200 OK): \
+                 <html>sign in to the proxy</html>"
+            )
+        );
+    }
+
+    /// A long error body is cut before it reaches `poll_error`.
+    #[tokio::test]
+    async fn a_poll_error_body_is_bounded() {
+        const LONG: &str = concat!(
+            "\"",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "\""
+        );
+        let origin = answering(404, LONG);
+        let (settled, _) = wait(&origin, Duration::from_secs(5)).await;
+        let error = settled.poll_error.unwrap();
+        assert!(error.len() < 400, "{} bytes", error.len());
+        assert!(error.ends_with('…'), "{error}");
     }
 }

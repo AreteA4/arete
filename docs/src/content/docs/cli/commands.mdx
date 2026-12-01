@@ -462,7 +462,7 @@ Removes the binary, the receipt, and the PATH lines `self install` added. Leaves
 
 ### a4 mcp
 
-Run the Arete stream MCP server over stdio (registry discovery, knowledge layer, live entity reads). It reads JSON-RPC messages from stdin in either of two framings, detected per message: newline-delimited JSON, one message per line, as the MCP stdio transport specifies; or LSP-style `Content-Length` framing, a block of `Name: value` header lines holding `Content-Length: <bytes>`, a blank line, then that many bytes of JSON. Each reply uses the framing of the request it answers; a message the server starts uses the framing last seen from the client (newline-delimited before the first). Input that is not JSON gets a `Parse error` (`-32700`) and JSON that is not a JSON-RPC message an `Invalid request` (`-32600`), both without an id. A header block that cannot be used (over 8 KiB, a header line that starts with whitespace, a line that is not a header, or a `Content-Length` that is missing, repeated or not a byte count) gets a `Parse error` and the stream is closed. A line (newline included) or framed body over 16 MiB is dropped without a reply and logged. At most 1024 requests may await a reply, with 64 KiB of string ids between them; a request past either limit gets a `Server busy` error (`-32000`) with its id, in its framing. A request that repeats the id of one awaiting a reply gets a `Duplicate request id` error (`-32600`) and takes no room in the budget. A cancelled request (`notifications/cancelled`) gives back its place among those 1024 at once, but its handler is not stopped: it runs to its end and its reply is dropped. So requests are capped a second way too, at 1024: each keeps its place until its handler finishes, cancelled or not, and until its reply is written or, once cancelled, dropped. A request past that cap is answered with the same `Server busy` error without being run, before more input is read; cancelling calls to a slow tool so never piles up running handlers, or the tasks and memory they hold, and refusals wait on a stalled stdout rather than pile up. An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped, and a request repeating it is answered with `Duplicate request id` until then. A handler that panics is answered with an `Internal error` (`-32603`) and gives its place back. Once stdin ends, replies the client leaves unread on stdout are given up after a few seconds and the server exits. Nothing but MCP frames is written to stdout; logs go to stderr.
+Run the Arete stream MCP server over stdio (registry discovery, knowledge layer, live entity reads). It reads JSON-RPC messages from stdin in either of two framings, detected per message: newline-delimited JSON, one message per line, as the MCP stdio transport specifies; or LSP-style `Content-Length` framing, a block of `Name: value` header lines holding `Content-Length: <bytes>`, a blank line, then that many bytes of JSON. Each reply uses the framing of the request it answers; a message the server starts uses the framing last seen from the client (newline-delimited before the first). Input that is not JSON gets a `Parse error` (`-32700`) and JSON that is not a JSON-RPC message an `Invalid request` (`-32600`), both without an id. A header block that cannot be used (over 8 KiB, a header line that starts with whitespace, a line that is not a header, or a `Content-Length` that is missing, repeated or not a byte count), so that where the message ends is unknown, gets a `Parse error` and the stream is closed. A line (newline included) or framed body over 16 MiB is dropped without a reply and logged. A request that repeats the id of one awaiting a reply is answered with a `Duplicate request id` error (`-32600`), and one that takes the string ids of the requests awaiting a reply past 64 KiB between them with a `Server busy` error (`-32000`), each with its id and in its own framing; the repeat takes no room among those ids. A client that does not read stdout is held back rather than buffered for: at most 32 requests are passed on whose reply is not yet written; the next ones wait, neither refused nor run, until a reply is written or a request cancelled. That limits the requests in flight for a client that does read, too: with 32 slow calls in flight the next request, a `ping` included, waits until one of them is answered or cancelled. While they wait the server still reads stdin, so a cancellation, or any other message of up to 64 KiB that is not a request, is acted on at once, and a request cancelled while it waits is dropped unanswered; once 64 KiB of requests wait it decodes no more, reads 64 KiB further ahead and leaves the rest in the pipe. With all 32 places taken, no more than 64 KiB of a message is read until a place is free, so a long request is never read whole only to wait. What then waits on stdout is one encoded reply and the results behind it: those the calls have returned are held to 32 MiB between them, counted as JSON, until each is written or dropped, and a call whose result does not fit finishes only once there is room, keeping its place among the 32 meanwhile. So what waits for room is at most one reply for each of those 32 requests, none over 512 KiB: a tool result past that is refused (counted as its text), an error past it is cut down to the start of its message (counted as JSON), and the other results are of fixed size, the largest `tools/list` at about 130 KiB with every tool listed. The client's own writes block until it reads again. A reply over the 16 MiB limit on a message, which the newline that ends a line counts toward, is not sent: its request is answered with an `Internal error` (`-32603`) instead. A cancelled request (`notifications/cancelled`) gives its place among those 32 back at once, but its handler is not stopped: it runs to its end and its reply is dropped; a result it had already returned stays counted toward the 32 MiB until then. So request handlers are capped as well, at 1024: each request keeps a place under that cap until its handler finishes, cancelled or not, and until its reply is written or, once cancelled, dropped. A request past that cap is answered with the same `Server busy` error without being run, before more input is decoded; cancelling calls to a slow tool so never piles up running handlers, or the tasks and memory they hold, and refusals wait on a stalled stdout rather than pile up. An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped, and a request repeating it is answered with `Duplicate request id` until then. A handler that panics is answered with an `Internal error` (`-32603`) and gives its place back. Once stdin ends, the server goes on passing on the requests it holds for as long as stdout takes bytes; when stdout has taken none for 5 seconds, whether the client is not reading or no call has finished in that time, it drops the requests it still holds and ends the session, as it does once all of the input is passed on, and replies still to come or left unread on stdout are then given up after a few seconds and the server exits. Nothing but MCP frames is written to stdout; logs go to stderr.
 
 The `sandbox_*` tools appear in `tools/list` under two visibility conditions. First, an account API key that resolves for the configured API (`--api-url` / `ARETE_API_URL`, default `https://api.arete.run`), or `ARETE_SANDBOX_ID` set to a sandbox id (a UUID; any other non-blank value is ignored with a warning on stderr). With a profile selected (`--profile`, else the project's `agent` default, else `ARETE_PROFILE`) the key is only that profile's a4 login for that API and `ARETE_API_KEY` is not read: the generated `a4 --profile agent mcp` config uses the `agent` profile's login, and a key set only in `ARETE_API_KEY` does not count there. `ARETE_API_KEY` applies only without a selected profile, before the a4 login for that API. A sandbox chosen earlier with `sandbox_select` or `a4 sandbox use` (saved for the project) does not list them. Second, their group is `sandboxes`: when `GET /api/auth/me` reports a `commandGroups` list, they are listed only if it names `sandboxes` (an empty list hides them); with no list (no key, a lookup that fails or times out after 3 seconds, or an answer without one) the first condition decides on its own.
 
@@ -487,6 +487,109 @@ Generated MCP config explicitly selects the `agent` profile. That profile's key
 is read from `~/.arete/credentials.toml` and an ambient `ARETE_API_KEY` is
 ignored, so a human key cannot accidentally override it. The npm package `@usearete/mcp` is
 deprecated in favour of this command. Tools and per-host shapes: [MCP Server](/agent-skills/mcp/).
+
+No tool call waits on the network forever, so a stalled API or stack is
+answered with an error and the request gives back its place under the cap.
+Each registry, catalog, knowledge or account request, and opening a stack
+connection with `connect`, fails after 30 s (the CLI's default), connecting,
+TLS, headers and body counted together, with a JSON-RPC error that reads
+`request to <origin> timed out after 30s` (for `connect`,
+`opening the connection to <origin> did not finish within 30s`) and carries
+`{"code": "request-timeout", "retryable": true}`, except the account writes
+`rename_agent` and `create_claim_link`: they may have been applied before the
+reply stalled, so theirs carries `"retryable": false` and says what to check
+with `account_status` before running them again. A claim link a read tool mints
+when the API asks for one gets 2 s. Each tool call as a whole fails after 60 s
+with `<tool> did not finish within 60s` and
+`{"code": "tool-timeout", "retryable": true}` (`false` for tools that change
+something, below), except tools whose own waits are longer: `read_view` 90 s;
+`sandbox_preview` 300 s; `protocol_prepare` 240 s; `squads_attach` 150 s; other
+`sandbox_*`, `protocol_*` and `squads_*` 120 s; `dev_*` 300 s; `dev_capture` and
+`dev_scenario` 15 minutes. For some tools that bound is a backstop that can cut
+off requests made in a row (a read that pages or runs again through a sandbox, a
+dev environment request that waits for a wake). Tools that sign or send a
+transaction (`sandbox_invoke`, `protocol_submit`, `protocol_execute`,
+`dev_step`) are never cut off mid-action, and each of their requests and waits
+is bounded. `sandbox_invoke` returns its idempotency key and says to look a
+timed-out action, or one a gateway answered, up with `sandbox_action` and retry
+it only under that key. A `protocol_submit` or `protocol_execute` submit whose
+answer is lost (it fails in transit, times out, is answered with anything but a
+2xx, a 4xx included, with a `code` or without, or is a 2xx whose body breaks off
+or names no state for that execution) is settled with one read: if the API took
+it, the call goes on as submitted;
+otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
+the `executionId`, its `deploymentId` and `expiresAt`, its `project` when it is
+in an `a4 dev` project, and, from
+`protocol_execute`, the `signedTransactions` and `idempotencyKey`. An answer
+that says `"submissionState": "not_submitted"` is no exception: it speaks for
+one request, and a retried copy of the POST can be answered that way while the
+original is taken. A `prepared`
+read does not rule out that it was taken: resending the same signed transactions
+with `protocol_submit` is always safe, since they cannot land twice, but never
+prepare and sign the step again without checking that the earlier execution's
+transactions did not land (`expired` alone does not show that), and then with a
+new `idempotencyKey`. Within one `a4 mcp` session (a restart forgets it),
+`protocol_submit` run again reads the execution first and sends it again only
+while it is still `prepared`, and a `protocol_execute` retry does not send a
+step again while its run is in flight, unsettled or held. A call
+matches an earlier run when it passes that run's `idempotencyKey` (every answer
+carries one, generated when none is passed) or no key and the same args. One run
+per step is in flight (another call gets `step-in-flight`) or unsettled (a
+matching call answers for it and any other gets `step-unsettled`, until that
+answer, `protocol_intent` or `protocol_submit` shows it final; a 404 never
+frees the step, and while the execution cannot be read `protocol_submit` for an
+execution that session sent sends nothing, so check its transactions'
+signatures on chain; to run the step again, only if none landed and none can
+still land, restart `a4 mcp`, then run it; to send the same signed
+transactions again instead, if you have them (they cannot land twice), restart
+`a4 mcp`, then resend them with `protocol_submit`; a restart also forgets which
+`a4 dev` project an execution is in, so after one pass the same `dev` or
+`project` as the original call on every read, resend and new run). A
+finished run
+that completed, or whose final status does not report every transaction it
+signed failed on chain, is held until its `expiresAt`, for at least 10
+minutes and at most 1 hour: a matching call gets its answer again with
+`replayed: true`, whatever other calls did in between. After the hold a
+matching call runs the step again, so read the execution with `protocol_intent`
+first. Only a new `idempotencyKey` runs the step
+again, and a key reused with other args is refused with
+`idempotency-key-reused`. A host that gives up on a call (its own timeout, or
+`notifications/cancelled`) does not stop it, and its answer is lost: read the
+execution with `protocol_intent` before running the step again. Once
+`protocol_submit` or
+`protocol_execute` has submitted, each status read gets only the time left of
+`timeoutSeconds`; one that fails, times out, is refused, or whose body breaks off
+or stalls after the headers (`pollError` then names the HTTP status) returns
+`executionId`, `settled: false`, the last state read and `pollError`, with a
+`next` that says to read it with `protocol_intent` and not resubmit; a 5xx, 408
+or 429 read, whether or not its body arrives whole, or a complete 2xx without a
+state, is read again until the wait ends, keeping the last state. A result for a submitted
+execution that is over the 512 KiB tool-result cap keeps `executionId`, `state`,
+`settled`, `pollError`, `next` and a `note`; `protocol_intent` then returns its
+state and each transaction's index, state and signature. A `protocol_intent` or
+`dev_step` result over the cap keeps its fields that are not lists or objects,
+each transaction's `index`, `state` and `signature`, and a `note`. In these
+compact answers a value over 1 KiB and the transactions after the first 256 KiB
+of rows are left out, as the `note` says; an answer still over the cap keeps
+only `executionId` (and `settled`) and a `note`.
+`dev_step` settles a submit whose answer is lost the same way (a 4xx, a 2xx
+whose body breaks off and a request that fails in transit included); when the
+read does
+not settle it, its error says why and to check the outcome of the execution's
+transactions before running the step again, since only a read that shows every
+one of them failed makes a new run safe. It
+reports a failed status read
+after its
+submit with the execution id and "do not resubmit", but a submit request it
+loses in transit only as `Submit of '<step>' failed`, so check the
+environment's state before running
+that step again. Of the other tools that change something, the bound can cut
+off the `dev_*` tools that change an environment, with their change in flight;
+that timeout carries `"retryable": false` and says to check the state before
+running them again. `protocol_prepare`, `squads_attach`, `rename_agent` and
+`create_claim_link` are answered before their bound, by their own request
+timeouts: the two account writes with the `request-timeout` error above, the
+other two with the error of the request that stalled.
 
 ### a4 config validate
 

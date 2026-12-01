@@ -24,8 +24,10 @@ An agent that trades tokens on one venue from a research loop.
   `call` of a swap function it lists without `missingInstructions`, or else
   an `invoke` of its own instructions (see [Swaps](/sandboxes/actions/#swaps)).
 
-Exits stay allowed whatever the limits: the agent can always sell what it
-bought.
+The rules builder turns the venue's sell on with its buy, so the agent can
+sell what it bought whatever the limits, as long as the signed rules keep
+sell. MetaDAO redeem is the one exception; see
+[Allow the way out](/sandboxes/rules/#allow-the-way-out).
 
 ## Dollar-cost averaging
 

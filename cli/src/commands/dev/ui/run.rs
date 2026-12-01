@@ -409,16 +409,17 @@ struct SubmitBody {
     execution_id: String,
 }
 
-/// Whether `error`, from [`DevClient::submit_prepared`], came before the
-/// Arete API took the signed transactions: the prepared step can still
-/// be submitted, so it goes back to [`PendingSteps`].
+/// Whether `error`, from [`DevClient::submit_prepared`], left the signed
+/// transactions not known to be taken by the Arete API: the prepared step
+/// can still be submitted, so it goes back to [`PendingSteps`].
 pub(super) fn not_submitted(error: &anyhow::Error) -> bool {
     error.downcast_ref::<NotSubmitted>().is_some()
 }
 
 /// A prepared step stays prepared until it is submitted: every failure
-/// before the runtime takes it (no session yet, a signing error, a refused
-/// or unreachable submit) puts it back, so the UI can retry.
+/// that does not show the runtime took it (no session yet, a signing
+/// error, a submit that is not answered as taken and that a read does not
+/// show taken) puts it back, so the UI can retry.
 async fn submit(State(state): State<Arc<UiState>>, Json(body): Json<SubmitBody>) -> Response {
     let Some(pending) = state.pending.take(&body.execution_id, |signer| {
         matches!(signer, Signer::Dev(_))

@@ -144,27 +144,43 @@ enum Commands {
     /// whitespace, a line that is not a header, or a `Content-Length` that
     /// is missing, repeated or not a byte count) gets a `Parse error` and
     /// the stream is closed. A line (newline included)
-    /// or framed body over 16 MiB is dropped without a reply and logged.
-    /// At most 1024 requests may await a reply, with 64 KiB of string ids
-    /// between them; a request past either limit gets a `Server busy` error
-    /// (-32000) with its id, in its framing. A request that repeats the id
-    /// of one awaiting a reply gets a `Duplicate request id` error (-32600)
-    /// and takes no room in the budget. Requests are capped a second way
+    /// or framed body over 16 MiB is dropped without a reply and logged; a
+    /// reply over that limit is not sent, and its request gets an
+    /// `Internal error` (-32603) instead. A client that does not read stdout
+    /// is held back rather than buffered for: at most 32 requests are
+    /// passed on whose reply is not yet written, and the next ones, a
+    /// `ping` included, wait until a reply is written or a request
+    /// cancelled, however fast the client reads. A cancellation sent behind
+    /// them is still acted on; past 64 KiB of waiting requests the rest of
+    /// stdin is left to back up. The results calls have returned are held
+    /// to 32 MiB between them until they are written: a call whose result
+    /// does not fit finishes once there is room. What waits for room is at
+    /// most one reply for each of those 32 requests, none over 512 KiB: a
+    /// tool result past that is refused, an error past it is cut short,
+    /// and the other results are of fixed size (`tools/list`, the largest,
+    /// is about 130 KiB). Requests are capped a second way
     /// too, at 1024: each keeps its place until its handler finishes,
     /// cancelled or not (a cancelled call is not stopped, only its reply
     /// dropped), and until its reply is written to stdout or, once
     /// cancelled, dropped, so a finished handler whose reply waits on
-    /// stdout still holds a place. A request past that cap gets the same
-    /// `Server busy` error before more input is read, so no client can pile
-    /// up running handlers. An id is free again once its request is
-    /// answered; a
+    /// stdout still holds a place. A request past that cap gets a
+    /// `Server busy` error (-32000) with its id, in its framing, before
+    /// more input is decoded, so no client can pile up running handlers.
+    /// The string ids of the requests awaiting a reply are held to 64 KiB
+    /// between them: a request that takes them past that gets the same
+    /// error. A request that repeats the id of one awaiting a reply gets a
+    /// `Duplicate request id` error (-32600) and takes none of that room.
+    /// An id is free again once its request is answered; a
     /// cancelled request's id stays taken, and its bytes counted, until its
     /// handler's reply comes back and is dropped, and a request repeating
     /// it gets `Duplicate request id` until then. A handler that panics is
-    /// answered with an `Internal error` (-32603). Once stdin ends, replies
-    /// left unread on stdout are given up after a few seconds and the
-    /// server exits. Nothing but MCP frames is written to stdout; logs go
-    /// to stderr.
+    /// answered with an `Internal error` (-32603). Once stdin ends, the
+    /// requests still waiting are passed on for as long as stdout takes
+    /// bytes; when it has taken none for 5 seconds they are dropped and
+    /// the session ends, as it does once all of the input is passed on.
+    /// Replies still to come or left unread on stdout are then given up
+    /// after a few seconds and the server exits. Nothing but MCP frames is
+    /// written to stdout; logs go to stderr.
     ///
     /// The `sandbox_*` tools appear in `tools/list` under two visibility
     /// conditions. First, an account API key that resolves for the
@@ -2723,22 +2739,30 @@ mod tests {
             "`Invalid request` (-32600), both without an id",
             "a header line that starts with whitespace, a line that is not a header, or a `Content-Length` that is missing, repeated or not a byte count) gets a `Parse error` and the stream is closed",
             "over 16 MiB is dropped without a reply",
-            // The outstanding-request budget and duplicate ids.
-            "At most 1024 requests may await a reply, with 64 KiB of string ids",
-            "`Server busy` error (-32000) with its id, in its framing",
-            "`Duplicate request id` error (-32600)",
+            "a reply over that limit is not sent, and its request gets an `Internal error` (-32603) instead",
+            // A client that does not read is held back: past 32 requests
+            // whose reply is not written the next ones wait, not refused,
+            // and the results waiting to be written are bounded.
+            "at most 32 requests are passed on whose reply is not yet written, and the next ones, a `ping` included, wait until a reply is written or a request cancelled",
+            "past 64 KiB of waiting requests the rest of stdin is left to back up",
+            "held to 32 MiB between them until they are written",
+            "none over 512 KiB",
             // The second cap: a request holds its place until its handler
             // finishes and its reply is written or dropped, so a reply
             // waiting on stdout counts although its handler has finished.
             "Requests are capped a second way too, at 1024: each keeps its place until its handler finishes, cancelled or not (a cancelled call is not stopped, only its reply dropped), and until its reply is written to stdout or, once cancelled, dropped",
             "so a finished handler whose reply waits on stdout still holds a place",
-            "A request past that cap gets the same `Server busy` error before more input is read",
+            "A request past that cap gets a `Server busy` error (-32000) with its id, in its framing, before more input is decoded",
+            // The string-id budget and duplicate ids.
+            "The string ids of the requests awaiting a reply are held to 64 KiB between them: a request that takes them past that gets the same error",
+            "`Duplicate request id` error (-32600)",
             // `a4 mcp` serves under that cap, so a cancelled request's id
             // is held until its reply comes back.
             "An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped",
             "a request repeating it gets `Duplicate request id` until then",
             "A handler that panics is answered with an `Internal error` (-32603)",
-            "Once stdin ends, replies left unread on stdout are given up after a few seconds and the server exits",
+            "Once stdin ends, the requests still waiting are passed on for as long as stdout takes bytes; when it has taken none for 5 seconds they are dropped and the session ends",
+            "Replies still to come or left unread on stdout are then given up after a few seconds and the server exits",
             "Nothing but MCP frames is written to stdout; logs go to stderr",
             // Listing conditions: a key for the configured API or a
             // sandbox id (a UUID; else warned and ignored). A saved choice

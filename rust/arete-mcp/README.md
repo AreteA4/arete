@@ -14,36 +14,77 @@ transport specifies; or LSP-style `Content-Length` framing, a block of
 `Name: value` header lines holding `Content-Length: <bytes>`, a blank line,
 then that many bytes of JSON. Each reply uses the framing of the request it
 answers; a message the server starts uses the framing last seen from the
-client (newline-delimited before the first). Input that is not JSON gets a
-`Parse error` (`-32700`) and JSON that is not a JSON-RPC message an
-`Invalid request` (`-32600`), both without an id. A header block that
-cannot be used (over 8 KiB, a header line that starts with whitespace, a
-line that is not a header, or a `Content-Length` that is missing, repeated
-or not a byte count) gets a `Parse error` and the stream is closed. A line
-(newline included) or framed body over 16 MiB is dropped without a reply
-and logged. At most 1024
-requests may await a reply, with 64 KiB of string ids between them; a
-request past either limit gets a `Server busy` error (`-32000`) with its id,
-in its framing. A request that repeats the id of one awaiting a reply gets a
-`Duplicate request id` error (`-32600`) and takes no room in the budget. A
-cancelled request (`notifications/cancelled`) gives back its place among
-those 1024 at once, but its handler is not stopped: it runs to its end and
-its reply is dropped. So requests are capped a second way too, at 1024: each
-keeps its place until its handler finishes, cancelled or not, and until its
-reply is written or, once cancelled, dropped. A request past that cap is
-answered with the same `Server busy` error without being run, before more
-input is read. Cancelling calls to a slow tool so never piles up running
-handlers, or the tasks and memory they hold, and refusals wait on a stalled
-stdout rather than pile up. An id is free again once its request is
-answered; a cancelled request's id stays taken, and its bytes counted, until
-its handler's reply comes back and is dropped, and a request repeating it is
-answered with `Duplicate request id` until then. A handler that panics is
-answered with an `Internal error` (`-32603`) and gives its place back. Once
-stdin ends, replies the client leaves unread on stdout are given up after a
-few seconds and the server exits. stdout carries MCP frames only and logs go
-to stderr. This crate is a library
-(`arete_mcp::serve_stdio()`) that the `a4` binary links; you do not install
-it separately.
+client (newline-delimited before the first). stdout carries MCP frames only
+and logs go to stderr. Input that is not JSON gets a `Parse error`
+(`-32700`) and JSON that is not a JSON-RPC message an `Invalid request`
+(`-32600`), both without an id. A header block that cannot be used (over
+8 KiB, a header line that starts with whitespace, a line that is not a
+header, or a `Content-Length` that is missing, repeated or not a byte
+count), so that where the message ends is unknown, gets a `Parse error` and
+the stream is closed. A line (newline included) or framed body over 16 MiB
+is dropped without a reply and logged. A request that repeats the id of one
+awaiting a reply is answered with a `Duplicate request id` error
+(`-32600`), and one that takes the string ids of the requests awaiting a
+reply past 64 KiB between them with a `Server busy` error (`-32000`), each
+with its id and in its own framing; the repeat takes no room among those
+ids.
+
+A client that does not read stdout is held back rather than buffered for.
+At most 32 requests are passed on whose reply is not yet written: the next
+ones wait, neither refused nor run, until a reply is written or a request
+cancelled. That limits the requests in flight for a client that does read,
+too: with 32 slow calls in flight the next request, a `ping` included, waits
+until one of them is answered or cancelled. No tool call waits on the
+network forever (see [Deadlines](#deadlines)), so a stalled API or stack is
+answered with an error and the request gives back its place among those 32.
+While they wait the server
+still reads stdin, so a cancellation, or any other message of up to 64 KiB
+that is not a request, is acted on at once, and a request cancelled while
+it waits is dropped unanswered; once 64 KiB of requests wait it decodes no
+more, reads 64 KiB further ahead and leaves the rest in the pipe. With all
+32 places taken, no more than 64 KiB of a message is read until a place is
+free, so a long request is never read whole only to wait. What then waits
+on stdout is one encoded reply, as a reply is encoded only when it is its
+turn to be written, and the results behind it. Those the calls have
+returned are held to 32 MiB between them, counted as JSON, until each is
+written or dropped: a call whose result does not fit finishes only once
+there is room, keeping its place among the 32 meanwhile. So what waits for
+room is at most one reply for each of those 32 requests, none over 512 KiB:
+a tool result past that is refused (counted as its text), an error past it
+is cut down to the start of its message (counted as JSON), and the other
+results are of fixed size, the largest `tools/list` at about 130 KiB with
+every tool listed. The client's own writes block until it reads again. A
+reply over the 16 MiB limit on a message, which the newline that ends a
+line counts toward, is not sent: its request is answered with an `Internal
+error` (`-32603`) instead.
+
+A cancelled request (`notifications/cancelled`) gives its place among those
+32 back at once, but its handler is not stopped: it runs to its end and its
+reply is dropped; a result it had already returned stays counted toward the
+32 MiB until then. So request handlers are capped as well, at 1024: each
+request keeps a place under that cap until its handler finishes, cancelled
+or not, and until its reply is written or, once cancelled, dropped. A
+request past that cap is answered with the same `Server busy` error without
+being run, before more input is decoded. Cancelling calls to a slow tool so
+never piles up running handlers, or the tasks and memory they hold, and
+refusals wait on a stalled stdout rather than pile up. An id is free again
+once its request is answered; a cancelled request's id stays taken, and its
+bytes counted, until its handler's reply comes back and is dropped, and a
+request repeating it is answered with `Duplicate request id` until then. A
+handler that panics is answered with an `Internal error` (`-32603`) and
+gives its place back.
+
+Once stdin ends, the server goes on passing on the requests it holds for as
+long as stdout takes bytes. When stdout has taken none for 5 seconds,
+whether the client is not reading or no call has finished in that time, it
+drops the requests it still holds and ends the session, as it does once all
+of the input is passed on; replies still to come, or left unread on stdout,
+are then given up after a few seconds and the server exits. Stdin ending is
+only seen within what is read ahead: past that, it is seen once stdout
+moves.
+
+This crate is a library (`arete_mcp::serve_stdio()`) that the `a4` binary
+links; you do not install it separately.
 
 > **Removed:** the standalone `a4-mcp` binary no longer exists as of this
 > version, and the `@usearete/mcp` npm package is deprecated. Update any MCP
@@ -179,6 +220,297 @@ then `subscribe`, then queries the cache via `get_entity` / `list_entities` /
 | Account | `account_status`, `rename_agent`, `create_claim_link` | Agent key resolved automatically; sent only to Arete origins |
 | Health | `ping` | None |
 
+### Deadlines
+
+No tool call waits on the network forever. Two bounds apply:
+
+- **Each request.** A registry, catalog, knowledge or account request, and
+  opening a stack connection with `connect`, fails after 30 s (the CLI's
+  default), with connecting, TLS, headers and the whole body counted
+  together. The error is a JSON-RPC error whose message reads
+  `request to <origin> timed out after 30s`, or for `connect`
+  `opening the connection to <origin> did not finish within 30s`,
+  whichever step of opening it stalled (the origin only: no path, query or
+  key), and whose `data` is
+  `{"code": "request-timeout", "retryable": true}`. The account writes
+  `rename_agent` and `create_claim_link` may have been applied before
+  their reply stalled, so theirs carries `"retryable": false` and adds what
+  to check with `account_status` (`display_name`, `claimState`) before
+  running them again. Every other request these bounds cover is safe to
+  repeat: a read, or the short-lived stream token `connect` mints.
+  Lookups that only add context keep their 2 s bound, including the claim
+  link a read tool mints when the API asks for one. The other clients keep
+  their own: Program Read 30 s, sandbox reads 30 s and actions 90 s,
+  protocol API and RPC 60 s each (simulating a prepared step 60 s as a
+  whole), cloud dev environments 150 s, `read_view` its `timeout_secs`.
+- **Each tool call.** A call as a whole, however many requests it makes,
+  fails after its tool's bound (tools that sign or send have none, see
+  below) with `<tool> did not finish within <bound>` and
+  `{"code": "tool-timeout", "retryable": true}` (`false` for tools that
+  change something, see below). The bound is 60 s, except
+  where a tool's own waits are longer: `read_view` 90 s; `sandbox_preview`
+  300 s, `protocol_prepare` 240 s and `squads_attach` 150 s (each above the
+  requests it can make in a row); other `sandbox_*`, `protocol_*` and
+  `squads_*` tools 120 s; `dev_*` 300 s; `dev_capture` and `dev_scenario`
+  15 minutes (use `a4 dev capture` for larger captures). For some tools the
+  bound is only a backstop: a read that pages, or is tried again through a
+  sandbox, and a dev environment request that renews its token and waits
+  for the environment to wake can together outlast it, and are then cut
+  off by it.
+  Of the tools that change something, the bound can cut off the `dev_*`
+  tools that change an environment, with the change in flight: that
+  timeout reads `<tool> did not finish within <bound>; its change may have
+  been made, so check the state before running it again` and carries
+  `"retryable": false`. `protocol_prepare`, `squads_attach`, `rename_agent`
+  and `create_claim_link` are answered before their bound, by their own
+  request timeouts: the two account writes with the `request-timeout`
+  error above (`"retryable": false`), `protocol_prepare` and
+  `squads_attach` with the error of the request that stalled.
+- **Tools that sign or send.** `sandbox_invoke`, `protocol_submit`,
+  `protocol_execute` and `dev_step` have no tool bound, so an action in
+  flight is never cut off with a retryable error; each of their requests
+  and waits is bounded as above. `sandbox_invoke` answers with the
+  idempotency key it ran under (one is generated when the call gives
+  none); a timed-out action, or one a gateway answered with a 5xx, 408 or
+  429, is retryable only under that key, and says to look it up with
+  `sandbox_action` rather than run it under a new key.
+  What a `protocol_submit` or `protocol_execute` submit whose answer is
+  lost does, and what calling either again does, is in
+  [the next section](#protocol_execute-and-protocol_submit-idempotency-and-recovery). Once
+  `protocol_submit` or `protocol_execute` has submitted, the settle wait
+  (`timeoutSeconds`) gives each status read only the time left; a read
+  that fails, times out, is refused (its status and a short body) or whose
+  body breaks off or stalls after the headers (its status) ends the wait
+  with `executionId`, `settled: false`, the last state read, the failure in
+  `pollError` and a `next` that says to read it with `protocol_intent` and
+  not resubmit, while a 5xx, 408 or 429 (whether or not its body arrives
+  whole), or a complete 2xx that names no state (a proxy's page), is read
+  again until the wait ends, keeping the last state and noting it in
+  `pollError`.
+  A `protocol_submit` or `protocol_execute` result for a submitted
+  execution that is over the 512 KiB tool-result cap (a long transaction
+  list or simulation summary) is not refused for its size: it answers with
+  `executionId`, `state`, `settled`, `pollError` when the status read
+  failed, `next` and a `note` saying the rest was left out. `protocol_intent`
+  then returns the execution's state and each transaction's index, state
+  and signature: an intent over the cap, like a `dev_step` result over it,
+  keeps its fields that are not lists or objects (and `wallet`), each
+  transaction's `index`, `state` and `signature`, and a `note`, with the
+  other per-transaction details left out. The simulation summary is not
+  kept. In these compact answers a value that is itself over 1 KiB (a
+  `state`, say) is left out and the transactions are listed only up to
+  256 KiB of rows, as the `note` says; an answer still over the cap keeps
+  only `executionId`, `settled` for a submit, and a `note` that says not to
+  send the transactions again.
+  `dev_step` settles any answer to its submit that is not a 2xx (a 4xx
+  included), a 2xx that names no state for its execution or whose body
+  cannot be read to its end, and a submit request that fails in transit,
+  the same
+  way: taken, the step completes; otherwise its error says why the read
+  did not settle it and to check the outcome of the execution's
+  transactions before running the step again: only a read that shows every
+  one of them failed makes a new run safe (not `completed`, and not
+  `expired` alone).
+  It reports a failed status read after its submit with the execution id
+  and "do not resubmit"; a submit request it loses in transit is reported
+  as `Submit of '<step>' failed`, so check the environment's state before
+  running that step again.
+
+### protocol_execute and protocol_submit: idempotency and recovery
+
+This is the contract for when calling one of these tools again sends a
+second transaction. In short: while the server remembers a run (in flight,
+unsettled, or held for 10 minutes to 1 hour after it finished), a retry
+does not send the step again; only a call that says so, with a new
+`idempotencyKey`, does. After the hold a matching call runs the step
+again, so read the execution with `protocol_intent` first. It holds
+within one `a4 mcp` session.
+
+**Terms.**
+
+- A _step call_ is one (deployment, instance, step, signer).
+- An _operation_ is one intended run of a step call. Its identity is the
+  `idempotencyKey` the `protocol_execute` call passes (1-128 characters),
+  or, when it passes none, the step's `args`. Every `protocol_execute`
+  result, and its `submit-outcome-unknown` error, carries the
+  `idempotencyKey` the operation ran under: the caller's, or one generated
+  for a call that passed none.
+- _Matching._ A call with a key matches only the remembered run with that
+  key. A call without a key matches a remembered run with the same `args`,
+  whatever key that run had; when several do, the last one made. So leaving
+  the key out of a retry is safe while the run is remembered (it replays),
+  and until its hold ends only a deliberately new key sends the step
+  again. A key that already names a
+  run of the step call with other `args` is refused before anything is
+  prepared, with `{"code": "idempotency-key-reused", "retryable": false}`.
+
+**What the server remembers for a step call.**
+
+1. _Active: at most one run in flight or unsettled._ The step call is
+   reserved before anything is funded, prepared or signed.
+   - While a call is running it (_in flight_), a call that matches it, or
+     that matches no held run, is refused with `{"code": "step-in-flight",
+     "retryable": false, "executionId": ...}` (the running execution, once
+     prepared), and nothing is prepared or signed for it.
+   - Once that call has ended without a final state (`settled: false`, or
+     a `submit-outcome-unknown` error) the run is _unsettled_. A matching
+     call answers for its execution: it reads it, sends the same signed
+     transactions again only while it is still `prepared`, waits, and says
+     so in `note`. A call that matches neither it nor a held run is
+     refused with `{"code": "step-unsettled", "retryable": false,
+     "executionId": ...}`.
+   - A call that ends before it signs (a policy refusal, a guard
+     rejection, an error), and one whose signed transactions were never
+     sent in a POST (the session mint failed), leaves nothing active. Once
+     they were sent in a POST, only an answer that shows the execution
+     final frees the step: no other answer to that POST does, whatever
+     its status and body (point 4), and the run stays.
+2. _Held: finished runs, each until its hold ends._ They are kept apart
+   from the active run, one entry per finished execution. Nothing that
+   happens to another operation removes or shortens a held run: not a run
+   with other `args` that signs, ends as an unknown submit, fails at the session mint,
+   expires, is rejected, fails on chain or completes.
+   - A run is held when its execution ended `completed`. It is also held
+     when it ended `chain_failed`, `expired` or `rejected` and any of its
+     transactions is not reported failed on chain: a multi-transaction
+     step whose first transfer confirmed and whose second failed ends
+     `chain_failed`, and an `expired` execution can still land. Running
+     either again from a fresh prepare could repeat a transfer.
+   - A run is not held, so a matching call prepares and sends again, only
+     when the final status has exactly one row for each `index` prepare
+     gave the run's transactions, each reported failed on chain (a
+     transaction `state` of `failed` or `chain_failed`), and no other row.
+     The indices are the ones in the prepare answer, not positions in the
+     list. Nothing else counts: not `expired`, `unknown` or `sent`, not a
+     missing `signature`, not a transaction left out of the list, a row
+     repeated (even beside a complete list), a row with an `index` prepare
+     did not give, or a row without one.
+   - The hold lasts until the execution's `expiresAt`, but at least 10
+     minutes and at most 1 hour after the run finished. It is measured on
+     the monotonic clock; wall-clock times appear only in the answer.
+   - A matching call during the hold is answered from memory and nothing
+     is read, prepared, signed or sent. The answer is what the run
+     answered (`executionId`, `state`, the per-transaction `transactions`,
+     `summary`) plus `replayed: true`, `finishedAt`, `heldUntil` and a
+     `note` that says how to run the step again on purpose: pass a new
+     `idempotencyKey`. For a held run that did not complete, the `note`
+     names the transactions not reported failed on chain, says not to run
+     the step again as it is, and to pass a new key only after checking
+     that they did not land. After the hold a matching call runs the step
+     again, and the `note` says so.
+   - Held runs whose hold has ended are forgotten at the next
+     `protocol_execute`, `protocol_submit` or `protocol_intent` call, so
+     the server holds at most one entry per execution that finished within
+     the last hour.
+3. _One reconciliation._ `protocol_execute` (when it settles or answers
+   for an unsettled run), `protocol_submit` and `protocol_intent` all read
+   an execution's state, and the state each of them ends with is
+   reconciled the same way (the polls inside a settle wait are not). It
+   touches only the active run that signed that execution for that
+   deployment, and only on an answer whose `executionId` is exactly the
+   execution that was asked for. An answer that names another execution,
+   or a state and no execution, is evidence about nothing: as a submit's
+   answer it is an unknown outcome, as a poll it is read again, and
+   `protocol_intent` fails saying which execution the answer named. A
+   final state ends the run: it becomes held, or is cleared,
+   by the rule above, and the step call is free. Nothing else ends a run:
+   a read that fails says nothing about what the API took, and a `404`
+   never frees a run, whoever answers it and whenever. So after
+   `settled: false`, reading the execution with `protocol_intent` until it
+   is final frees the step for other `args`, and so does `protocol_submit`
+   with its signed transactions.
+4. _Unknown submit outcomes._ A submit that fails in transit, times out,
+   or is answered with anything but a 2xx whatever its body (a 4xx and a
+   `code` included: a gateway can answer a 404 for a POST the API took,
+   and a retry of that POST can meet a conflict),
+   or 2xx with a body that cannot be read to its end or names no intent
+   state for this execution, may still have been taken, with `wait: true` as with
+   `wait: false`. One read settles it: if the read shows the API took the
+   transactions, the call goes on as submitted; otherwise (the read shows
+   it still `prepared`, fails, is a 404 or answers for another execution)
+   the outcome is unknown, the step stays reserved, and it
+   fails with `{"code": "submit-outcome-unknown", "retryable": false,
+   "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, for an
+   execution in an `a4 dev` project also its `project`, and from
+   `protocol_execute` also the `signedTransactions` it signed and the
+   `idempotencyKey`. A read that shows the execution `prepared` does not
+   rule out that it was taken, so do not prepare and sign the step again.
+   Resending the same signed transactions with `protocol_submit` is always
+   safe (the chain takes a signed transaction once). Running the step
+   again needs a new `idempotencyKey`, and only after checking that the
+   earlier execution's transactions did not land: `expired` alone does not
+   show that. An answer that says `"submissionState": "not_submitted"` is
+   no exception: it speaks for one request, and a retried copy of the POST
+   can be answered that way while the original is taken. The error's
+   message names the execution, its deployment and, when it is in one,
+   its `a4 dev` project
+   too. `protocol_submit` called again for
+   an execution this server sent reads it first: taken, the call waits on
+   it and sends nothing; unreadable, nothing is sent; only while it is
+   still `prepared` are the transactions sent again.
+
+**What survives what.**
+
+- _A host that cancels a call or gives up on it_ (`notifications/cancelled`,
+  or its own timeout): everything. The call keeps running and its result
+  is remembered, though its answer is lost. A retry while it runs gets
+  `step-in-flight` with the execution to read; a retry after it finished
+  is answered from memory.
+- _A restart of `a4 mcp`_: nothing. The server then knows of no run, so a
+  `protocol_execute` would prepare and sign a new execution. After a
+  restart, follow what the last answer or error said: for an unsettled or
+  unknown execution, resend the same signed transactions with
+  `protocol_submit` (the error's `deploymentId` names where), which is
+  always safe. The server also forgets which `a4 dev` project an execution
+  is in: for one, pass the same `dev` or `project` as the original call
+  (the error's `project`) on every read and resend. Run the step again
+  only after checking that the
+  earlier execution's transactions did not land.
+
+**Limits.**
+
+- The signed transactions of an unknown submit travel in the JSON-RPC
+  error's `data`. A host may show the model only the error's message,
+  which names the execution, its deployment and, when it is in one, its
+  `a4 dev` project, but not the bytes; without them, recovery after a
+  restart is the chain check above.
+- After a hold ends the run is forgotten, and a matching call, with or
+  without its key, runs the step again.
+- A run whose execution can no longer be read stays unsettled, since no
+  `404` frees it: the API answers `404` for any execution the session may
+  not read, and a gateway can answer one too. While that read fails,
+  `protocol_submit` for an execution that session sent sends nothing
+  (point 4). To get out, check the transactions' signatures on chain. To
+  run the step again: only if none landed and none can still land
+  (`expired` alone does not show that), restart `a4 mcp`, then run it. To
+  send the same signed transactions again instead, if you have them (they
+  cannot land twice): restart `a4 mcp`, then resend them with
+  `protocol_submit`, with the same `dev` or `project` as the original call
+  when the execution is in an `a4 dev` project (a restart forgets it).
+  Reads are matched by deployment id and execution id, the
+  answer's own `executionId` included.
+- A submit the API refused is an unknown outcome like any other, whatever
+  its answer says (`"submissionState": "not_submitted"` included): the run
+  stays unsettled, and the error carries the status and a short body of
+  the answer, so a real refusal (a bad signature, say) keeps the step
+  reserved until a read shows the execution final, and then holds it
+  unless every transaction is reported failed. Pass a new
+  `idempotencyKey` once you know nothing landed.
+- An unsettled run stays until a read shows its execution final: one
+  entry per step call left `settled: false` and never read again. Only a
+  restart drops it otherwise.
+- Whether a failed run is freed rests on the final status listing exactly
+  one row reported failed on chain for every `index` prepare gave, and
+  nothing else; a status that leaves one out, repeats a row or lists one
+  without an `index` holds the run, and so does every final status of a
+  run whose prepare gave a transaction no `index` or two the same one.
+- A first call without a key, retried with a key once it has finished,
+  is a new operation and sends the step again.
+
+`dev_step` is outside this contract: it settles a submit whose answer is
+lost with one read, as above, but keeps no run and takes no
+`idempotencyKey`.
+
 ### Which tools are listed
 
 At startup `a4 mcp` asks the Arete API which command groups the account may
@@ -279,7 +611,9 @@ descriptor tools return the registry's sign-in error.
 Summaries, sections, views and operations are cut from the full descriptor on
 the client (`arete_mcp::descriptor`, shared with `a4 explore`). `full: true`
 bodies are the registry's JSON, passed through unchanged. Any tool result over
-512 KB is refused rather than truncated. Install descriptors are read up to
+512 KB is refused rather than truncated, except that of an execution
+`protocol_submit` or `protocol_execute` has submitted (see
+[Deadlines](#deadlines)). Install descriptors are read up to
 8 MB so the summary, views and WebSocket URL of a stack with large programs
 still come back; only `full: true` on such a descriptor is refused, with the
 arguments that return less. Past 8 MB, `explore_stack_schema` still lists the
@@ -356,7 +690,9 @@ program — read it instead of reading SDK source for method names. CLI mirror:
   Returns `{ connection_id, url, state, key_source }`. `api_key` is an
   **optional override** — the server resolves it automatically via the
   precedence described in [Authentication](#authentication) below. Prefer
-  omitting it in agent calls.
+  omitting it in agent calls. The reply repeats `url`: one too long for the
+  reply to fit the 512 KiB tool-result cap is refused before the connection
+  is opened.
 - `disconnect({ connection_id })` — close a connection. Also drops every
   subscription bound to it.
 - `list_connections()` — id, URL, current connection state.
@@ -398,7 +734,10 @@ The key itself is never included in responses or log output.
   to a single entity. Returns a `subscription_id`. The subscription is
   multiplexed over the existing WebSocket — no extra connections are opened.
   The response also carries `next: { tool: "get_recent", arguments: {
-  subscription_id, n } }`, the call that reads the new subscription.
+  subscription_id, n } }`, the call that reads the new subscription. The
+  reply repeats `connection_id`, `view` and `key`: arguments too long for it
+  to fit the 512 KiB tool-result cap are refused before anything is
+  subscribed.
 - `unsubscribe({ subscription_id })` — cancel.
 - `list_subscriptions({ connection_id? })` — list active subscriptions,
   optionally filtered by connection.
@@ -456,6 +795,20 @@ entities separate from protocol v2 query membership. Every query tool below
 reads the exact membership bound to its `subscription_id`, so keyed or
 windowed subscriptions cannot leak entities from another query on the same
 view. Equivalent subscriptions share one reference-counted wire subscription.
+Like every tool's result, what these four return is held to 512 KiB: a
+larger one is refused, with its size and how to make it smaller. That is
+`select`, a filter or a smaller `limit` for `query_entities`, a smaller `n`
+for `get_recent`, and `query_entities` in
+place of a `get_entity` (with `select`) or a `list_entities` (with a filter
+and a smaller `limit`) that is too large. They read the cache in place and
+copy only the rows they return, at most `limit` or `n` of them (a `limit`
+of 0 reads one). One whose rows pass 512 KiB is refused at that row and
+reports the size as "more than" the limit. A sorted subscription whose sort
+values are of one kind (numbers, strings, booleans, or arrays and objects;
+missing and `null` values go with any) is not sorted whole for a read: its
+membership is walked once, holding references to at most `limit` or `n`
+entities at a time. One whose sort values mix kinds is sorted whole for each
+read.
 
 - `get_entity({ subscription_id, key })` — fetch one entity by key.
 - `list_entities({ subscription_id })` — keys only (no values), to keep the
@@ -581,7 +934,11 @@ or a package reference `protocol`; `dev: true` targets the project's dev deploym
   `ARETE_MCP_SIGNER_CONFIG` names): prepares, checks the signer's policy
   (`deployments`, `maxSolPerTransaction`, optional `programs`,
   `maxTokenAmounts`, `clusters`), signs, submits and waits. A refusal names
-  the rule. The keypair never appears in output, errors or logs. The caps
+  the rule. While a run is in flight, unsettled or held, a retry does not
+  send the step again, and only a new
+  `idempotencyKey` runs it again, within one `a4 mcp` session (see
+  [idempotency and recovery](#protocol_execute-and-protocol_submit-idempotency-and-recovery)).
+  The keypair never appears in output, errors or logs. The caps
   hold per transaction and in total over the step; a transaction that uses
   an account an earlier transaction of the step writes is refused, since it
   is simulated against state from before that write. `programs` covers CPI

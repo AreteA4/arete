@@ -45,19 +45,22 @@ destination, so funds can always come back to you.
 
 ## 3. Build and sign the rules
 
-In the rules builder:
+The sandbox's rules page opens as the editor, with one switch per
+protocol:
 
 1. Review what is on. A sandbox with no signed rules opens with the default
-   set of programs on at safe defaults. Each program offers plain-word
-   actions, such as deposit, withdraw and repay, and each action carries its
+   set on. Turning a protocol on turns on its recommended actions, in plain
+   words such as deposit, withdraw and repay, and each action carries its
    way out. Riskier actions and some programs stay off until you turn them on.
-2. Turn off what the agent doesn't need, and optionally set a spend limit
-   (for example, at most 1 SOL per day through that program).
+2. Turn off what the agent doesn't need. Open a protocol to switch single
+   actions and, optionally, set a spend limit (for example, at most 1 SOL per
+   day per program). The limit applies to each of the protocol's programs
+   separately: each program has its own allowance.
 3. Add any other addresses funds may go to. Leave this empty unless you need
    it.
-4. Sign once with your wallet.
+4. Choose Review, check the changes, then sign once with your passkey.
 
-The builder generates a [Rules v3](/sandboxes/rules/) document. You can also
+The builder generates a [Rules v3](/sandboxes/rules/#build-and-sign) document. You can also
 write one by hand and check it with `a4 sandbox rules validate rules.json`.
 
 ## 4. Grant your agent
