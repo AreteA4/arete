@@ -47,6 +47,14 @@ struct MockState {
     /// Whether the simulated transaction hands the token account to
     /// another owner.
     handover: bool,
+    /// A request (method, path) the mock reads and never answers.
+    stall: Option<(&'static str, &'static str)>,
+    /// A request (method, path) the mock answers with 200 headers and a
+    /// body that breaks off before its announced length.
+    truncate: Option<(&'static str, &'static str)>,
+    /// Bytes of logs on the transaction a submit answers with (default:
+    /// the answer lists no transaction).
+    submitted_logs: usize,
 }
 
 type Shared = Arc<Mutex<MockState>>;
@@ -332,9 +340,13 @@ fn respond(state: &Shared, method: &str, path: &str, body: &Value) -> (u16, Valu
         );
     }
     if path_only.ends_with("/submit") {
+        let transactions = match guard.submitted_logs {
+            0 => json!([]),
+            bytes => json!([{ "index": 0, "state": "sent", "logs": "x".repeat(bytes) }]),
+        };
         return (
             200,
-            json!({ "executionId": "e-1", "state": "submitting", "transactions": [] }),
+            json!({ "executionId": "e-1", "state": "submitting", "transactions": transactions }),
         );
     }
     if path_only.starts_with("/api/execution-intents/") {
@@ -382,6 +394,8 @@ fn mock_api() -> (String, Shared) {
     let state: Shared = Arc::default();
     let shared = state.clone();
     std::thread::spawn(move || {
+        // Stalled requests' connections, open until the mock ends.
+        let mut held = Vec::new();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -408,6 +422,22 @@ fn mock_api() -> (String, Shared) {
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            {
+                let mut guard = shared.lock().unwrap();
+                if guard.stall == Some((method.as_str(), path.as_str())) {
+                    guard.seen.push(Seen { method, path, body });
+                    held.push(stream);
+                    continue;
+                }
+                if guard.truncate == Some((method.as_str(), path.as_str())) {
+                    guard.seen.push(Seen { method, path, body });
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\nConnection: close\r\n\r\n{\"executionId\": \"e-1\", \"sta",
+                    );
+                    continue;
+                }
+            }
             let (status, response) = respond(&shared, &method, &path, &body);
             let text = response.to_string();
             let _ = std::io::Write::write_all(
@@ -438,14 +468,18 @@ const SEED: u8 = 42;
 
 /// A signer whose keypair file is in `dir`, with `policy` (TOML lines).
 fn signer(dir: &Path, origin: &str, policy: &str) -> (LocalSigner, SigningKey) {
+    signer_with_rpc(dir, &format!("{origin}/rpc"), policy)
+}
+
+/// [`signer`] with its `rpcUrl` at `rpc`.
+fn signer_with_rpc(dir: &Path, rpc: &str, policy: &str) -> (LocalSigner, SigningKey) {
     let key = SigningKey::from_bytes(&[SEED; 32]);
     let mut bytes = vec![SEED; 32];
     bytes.extend_from_slice(key.verifying_key().as_bytes());
     let path = dir.join("agent.json");
     std::fs::write(&path, serde_json::to_string(&bytes).unwrap()).unwrap();
-    let text = format!(
-        "[signer]\nkeypair = {path:?}\nrpcUrl = \"{origin}/rpc\"\n[signer.policy]\n{policy}"
-    );
+    let text =
+        format!("[signer]\nkeypair = {path:?}\nrpcUrl = \"{rpc}\"\n[signer.policy]\n{policy}");
     (LocalSigner::from_toml(&text).unwrap().unwrap(), key)
 }
 
@@ -978,6 +1012,436 @@ fn reset(state: &Shared) {
     };
 }
 
+/// Once the signed transactions are sent, a stalled API never costs the
+/// agent the execution id: a stalled status poll returns the execution,
+/// unsettled, with `pollError` and the do-not-resubmit hint.
+#[tokio::test]
+async fn execute_keeps_the_execution_id_when_the_api_stalls_after_sending() {
+    let (origin, state) = mock_api();
+    let dir = tempfile::tempdir().unwrap();
+    let (signer, _) = signer(
+        dir.path(),
+        &origin,
+        &format!(
+            "deployments = [\"d-1\"]\nmaxSolPerTransaction = 0.01\nprograms = [\"{}\"]\n",
+            b58(&PROGRAM)
+        ),
+    );
+    let mut agent = ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test");
+    agent.http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let call = StepCall {
+        step: "tip",
+        instance: Some("i-1"),
+        args: &json!({}),
+        transaction_format: None,
+    };
+    let target = hosted(Some("d-1"));
+    let execute = || {
+        crate::deadline::watchdog(
+            Duration::from_secs(10),
+            agent.execute(&target, &call, None, None),
+        )
+    };
+
+    state.lock().unwrap().stall = Some(("GET", "/api/execution-intents/e-1"));
+    let result = execute().await.unwrap();
+    assert!(
+        seen(&state)
+            .iter()
+            .any(|seen| seen.method == "POST" && seen.path.ends_with("/e-1/submit")),
+        "{result}"
+    );
+    assert_eq!(result["executionId"], "e-1", "{result}");
+    assert_eq!(result["settled"], false, "{result}");
+    assert_eq!(result["state"], "submitting", "{result}");
+    assert_eq!(
+        result["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    let poll_error = result["pollError"].as_str().unwrap();
+    assert!(
+        poll_error.contains(&format!("{origin}/api/execution-intents/e-1")),
+        "{poll_error}"
+    );
+    assert!(!result.to_string().contains("a4_sk_test"), "{result}");
+    assert!(!result.to_string().contains("session-token"), "{result}");
+}
+
+/// A status read that answers 200 and then breaks off is not a missing
+/// state to read again: it ends the wait with the execution id, the last
+/// state and the read failure, with its status, in `pollError`.
+#[tokio::test]
+async fn submit_reports_a_status_body_that_breaks_off() {
+    let (origin, state) = mock_api();
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = b64(&legacy_transaction(&[[9; 32]], &[true], &[], &[PROGRAM]));
+    state.lock().unwrap().truncate = Some(("GET", "/api/execution-intents/e-1"));
+    let started = std::time::Instant::now();
+    let result = crate::deadline::watchdog(
+        Duration::from_secs(10),
+        agent.submit(
+            &hosted(Some("d-1")),
+            "e-1",
+            &[signed],
+            None,
+            Some(Duration::from_secs(4)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "read again: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["executionId"], "e-1", "{result}");
+    assert_eq!(result["settled"], false, "{result}");
+    assert_eq!(result["state"], "submitting", "{result}");
+    assert_eq!(
+        result["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    let poll_error = result["pollError"].as_str().unwrap();
+    assert!(
+        poll_error.starts_with(&format!(
+            "The protocol API's answer (200 OK) from {origin}/api/execution-intents/e-1 \
+             could not be read to its end"
+        )),
+        "{poll_error}"
+    );
+    assert!(!result.to_string().contains("session-token"), "{result}");
+}
+
+/// A submit of an execution prepared outside this session remembers the
+/// target it was sent to, so `protocol_intent` with only the id reads it;
+/// it never replaces what a prepare here remembered.
+#[tokio::test]
+async fn a_submit_remembers_its_target_for_the_read_that_follows() {
+    let (origin, state) = mock_api();
+    let agent = ProtocolAgent::new(None).with_api(&origin, "a4_sk_test");
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+
+    let unknown = agent.intent(&hosted(None), "e-1").await.unwrap_err();
+    assert!(
+        unknown.to_string().contains("Pass `deployment`"),
+        "{unknown:#}"
+    );
+    agent
+        .submit(&hosted(Some("d-1")), "e-1", &signed, Some(false), None)
+        .await
+        .unwrap();
+    let intent = agent.intent(&hosted(None), "e-1").await.unwrap();
+    assert_eq!(intent["state"], "completed", "{intent}");
+    let mints: Vec<Value> = seen(&state)
+        .into_iter()
+        .filter(|seen| seen.path == "/ws/sessions")
+        .map(|seen| seen.body["targetId"].clone())
+        .collect();
+    assert_eq!(mints, [json!("d-1"), json!("d-1")]);
+
+    // A prepare's entry is kept, whatever target a later submit names.
+    let prepared = Remembered {
+        deployment: "d-1".into(),
+        step: Some("tip".into()),
+        ..Remembered::default()
+    };
+    agent.executions.insert("e-2".into(), prepared);
+    agent
+        .submit(&hosted(Some("d-2")), "e-2", &signed, Some(false), None)
+        .await
+        .unwrap();
+    let kept = agent.executions.get("e-2").unwrap().clone();
+    assert_eq!(kept.deployment, "d-1");
+    assert_eq!(kept.step.as_deref(), Some("tip"));
+}
+
+/// A dev project on disk as `a4 dev up` leaves it: an environment on the
+/// API at `origin`, with `deployment` deployed in it.
+fn dev_project(dir: &Path, origin: &str, deployment: &str) {
+    const ENV: &str = "denv_01hzx3k8m9q2r4s5t6v7w8x9yz";
+    let project = DevProject::new(dir);
+    std::fs::create_dir_all(project.dev_dir()).unwrap();
+    let selection = crate::dev_env::EnvSelection::new(ENV, "app", origin);
+    std::fs::write(
+        project.environment_path(),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
+    let deployed = json!({ "environment": ENV, "deploymentId": deployment });
+    std::fs::write(project.deploy_state_path(), deployed.to_string()).unwrap();
+}
+
+/// The requests the mock saw since the last call, each as `METHOD path`,
+/// a session mint followed by the deployment it was for.
+fn took(state: &Shared) -> Vec<String> {
+    std::mem::take(&mut state.lock().unwrap().seen)
+        .into_iter()
+        .map(|seen| match seen.body["targetId"].as_str() {
+            Some(deployment) => format!("{} {} {deployment}", seen.method, seen.path),
+            None => format!("{} {}", seen.method, seen.path),
+        })
+        .collect()
+}
+
+/// A read or submit by id alone goes back to the dev project and the
+/// deployment the execution was resolved to, not to the project the
+/// process selects (`ARETE_ENVIRONMENT=dev` in another project) or to that
+/// project's own deployment. A target named on the call still decides.
+#[tokio::test]
+async fn a_call_by_id_goes_back_to_the_dev_target_of_its_execution() {
+    let (hosted_api, hosted_seen) = mock_api();
+    let (api_a, seen_a) = mock_api();
+    let (api_b, seen_b) = mock_api();
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    dev_project(a.path(), &api_a, "d-a");
+    dev_project(b.path(), &api_b, "d-b");
+    // The process is in project B with ARETE_ENVIRONMENT=dev.
+    let agent = ProtocolAgent::new(None)
+        .with_api(&hosted_api, "a4_sk_test")
+        .with_dev("a4_sk_dev", Some(b.path()));
+    let signed = [b64(&legacy_transaction(
+        &[[9; 32]],
+        &[true],
+        &[],
+        &[PROGRAM],
+    ))];
+    let at = |project: Option<&Path>, deployment: Option<&str>| TargetArgs {
+        project: project.map(|dir| dir.display().to_string()),
+        deployment: deployment.map(str::to_string),
+        ..TargetArgs::default()
+    };
+    let by_id = at(None, None);
+    let mint = |deployment: &str| format!("POST /ws/sessions {deployment}");
+    let send = |id: &str| format!("POST /api/execution-intents/{id}/submit");
+    let read = |id: &str| format!("GET /api/execution-intents/{id}");
+
+    // Submitted to project A: read through A, for A's deployment.
+    let (to_a, to_a_x) = (at(Some(a.path()), None), at(Some(a.path()), Some("d-x")));
+    let submit = |args, id| agent.submit(args, id, &signed, Some(false), None);
+    submit(&to_a, "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-a"), send("e-1")]);
+    let kept = agent.executions.get("e-1").unwrap().clone();
+    assert_eq!(kept.dev_project, Some(a.path().canonicalize().unwrap()));
+    agent.intent(&by_id, "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-a"), read("e-1")]);
+
+    // Submitted to A for a deployment that is not A's own: read, and
+    // submitted again, for that deployment.
+    submit(&to_a_x, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
+    agent.intent(&by_id, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), read("e-2")]);
+    submit(&by_id, "e-2").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-x"), send("e-2")]);
+    assert_eq!(took(&seen_b), [""; 0]);
+
+    // Submitted with a deployment only: the process's project B, and that
+    // deployment again on the read.
+    let to_y = at(None, Some("d-y"));
+    submit(&to_y, "e-3").await.unwrap();
+    assert_eq!(took(&seen_b), [mint("d-y"), send("e-3")]);
+    agent.intent(&by_id, "e-3").await.unwrap();
+    assert_eq!(took(&seen_b), [mint("d-y"), read("e-3")]);
+
+    // A target on the read decides: another project is read with its own
+    // deployment, and a deployment alone keeps the remembered project.
+    agent
+        .intent(&at(Some(b.path()), None), "e-1")
+        .await
+        .unwrap();
+    assert_eq!(took(&seen_b), [mint("d-b"), read("e-1")]);
+    agent.intent(&at(None, Some("d-z")), "e-1").await.unwrap();
+    assert_eq!(took(&seen_a), [mint("d-z"), read("e-1")]);
+    assert_eq!(took(&hosted_seen), [""; 0]);
+
+    // With the variable unset too, the read keeps the submit's deployment.
+    let agent = ProtocolAgent::new(None)
+        .with_api(&hosted_api, "a4_sk_test")
+        .with_dev("a4_sk_dev", None);
+    let submit = agent.submit(&to_a_x, "e-4", &signed, Some(false), None);
+    submit.await.unwrap();
+    agent.intent(&by_id, "e-4").await.unwrap();
+    assert_eq!(
+        took(&seen_a),
+        [mint("d-x"), send("e-4"), mint("d-x"), read("e-4")]
+    );
+    assert_eq!(took(&hosted_seen), [""; 0]);
+}
+
+/// `protocol_execute`, called over the stdio transport with a signer, does
+/// not lose a submitted execution to the tool-result cap: a submit answer
+/// that makes the result too large comes back as the compact result that
+/// names the execution, not as the size refusal.
+#[tokio::test]
+async fn an_oversized_execute_result_still_names_the_execution() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (origin, state) = mock_api();
+    state.lock().unwrap().submitted_logs = crate::registry::MAX_RESPONSE_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let (signer, _) = signer(
+        dir.path(),
+        &origin,
+        &format!(
+            "deployments = [\"d-1\"]\nmaxSolPerTransaction = 0.01\nprograms = [\"{}\"]\n",
+            b58(&PROGRAM)
+        ),
+    );
+    let server = crate::AreteMcp::with_protocol_agent(
+        ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test"),
+    );
+
+    let (client, server_end) = tokio::io::duplex(1 << 20);
+    let (output, mut input) = tokio::io::split(client);
+    let (read, write) = tokio::io::split(server_end);
+    // `wait: false` answers with the submit's own, oversized, answer.
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "protocol_execute",
+        "arguments": {"step": "tip", "instance": "i-1", "deployment": "d-1", "wait": false},
+    }});
+    for message in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"execute-test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        &call.to_string(),
+    ] {
+        input
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let transport = crate::stdio_framing::StdioTransport::new(read, write);
+    let running = rmcp::ServiceExt::serve(server, transport).await.unwrap();
+    tokio::spawn(running.waiting());
+    let mut replies = tokio::io::BufReader::new(output).lines();
+    let answer = crate::deadline::watchdog(Duration::from_secs(10), async {
+        loop {
+            let line = replies.next_line().await.unwrap().expect("session ended");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == json!(2) {
+                return message;
+            }
+        }
+    })
+    .await;
+
+    assert!(
+        seen(&state)
+            .iter()
+            .any(|seen| seen.method == "POST" && seen.path.ends_with("/e-1/submit")),
+        "{answer}"
+    );
+    assert!(answer.get("error").is_none(), "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["executionId"], "e-1", "{body}");
+    assert_eq!(body["state"], "submitting", "{body}");
+    assert_eq!(body["settled"], false, "{body}");
+    assert_eq!(
+        body["next"],
+        "Not settled yet: read it with protocol_intent later. Do not resubmit."
+    );
+    assert!(body["note"].as_str().unwrap().contains("protocol_intent"));
+    assert!(body.get("transactions").is_none() && body.get("summary").is_none());
+}
+
+/// `http://<address>` of an RPC that answers every request with a 200
+/// whose body is not JSON.
+fn not_json_rpc() -> String {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buffer = [0u8; 8192];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 11\r\nconnection: close\r\n\r\n<html></ht>",
+            );
+        }
+    });
+    origin
+}
+
+/// An RPC whose URL carries its provider's key never shows that key, and
+/// never holds a call past its bound, whether it refuses the connection,
+/// answers something that is not JSON, or stalls: the receipt's
+/// `getTransaction`, the proposer's balance, and the simulation of a
+/// prepared step, which ends within the agent's simulation budget even
+/// when each RPC request has no bound of its own.
+#[tokio::test]
+async fn rpc_failures_never_show_the_rpc_key_or_hang() {
+    let (origin, _state) = mock_api();
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let signature = receipt_case("legacy-wire")["receipt"]["signature"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target = hosted(Some("d-1"));
+    let call_args = json!({});
+    let call = tip_call(&call_args);
+    let short = || {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap()
+    };
+    for base in [closed, not_json_rpc(), crate::deadline::blackhole()] {
+        let rpc = format!("{base}/?api-key=rpc-secret");
+        let dir = tempfile::tempdir().unwrap();
+        let (signer, _) = signer_with_rpc(
+            dir.path(),
+            &rpc,
+            "deployments = [\"d-1\"]\nmaxSolPerTransaction = 1\n",
+        );
+        let mut agent = ProtocolAgent::new(Some(signer)).with_api(&origin, "a4_sk_test");
+        agent.http = short();
+
+        let receipt = crate::deadline::watchdog(Duration::from_secs(10), agent.receipt(&signature))
+            .await
+            .unwrap();
+        assert_eq!(receipt["onChain"]["checked"], false, "{receipt}");
+        assert!(receipt["onChain"]["error"].is_string(), "{receipt}");
+        assert!(!receipt.to_string().contains("rpc-secret"), "{receipt}");
+
+        let proposer = crate::deadline::watchdog(
+            Duration::from_secs(10),
+            agent.squads_proposer(&target, Some(&rpc)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proposer["balance"], "unavailable", "{proposer}");
+        assert!(!proposer.to_string().contains("rpc-secret"), "{proposer}");
+
+        // No bound on each RPC request: only the budget ends the stall.
+        agent.http = reqwest::Client::new();
+        agent.simulation_budget = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let refused = crate::deadline::watchdog(
+            Duration::from_secs(10),
+            agent.execute(&target, &call, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(refused["state"], "refused", "{refused}");
+        assert!(!refused.to_string().contains("rpc-secret"), "{refused}");
+    }
+}
+
 #[tokio::test]
 async fn execute_refuses_authority_changes_and_uncapped_outflows() {
     let (origin, state) = mock_api();
@@ -1377,6 +1841,22 @@ async fn squads_onboarding_reads_the_proposer_and_status_and_builds_nothing() {
     let without = agent.squads_proposer(&target, None).await.unwrap();
     assert_eq!(without["proposerLamports"], Value::Null);
     assert_eq!(without["balance"], "unavailable");
+    // An RPC that cannot be reached: the note never names its URL's key.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!(
+            "http://{}/?api-key=rpc-secret",
+            listener.local_addr().unwrap()
+        )
+    };
+    let unreachable = agent.squads_proposer(&target, Some(&closed)).await.unwrap();
+    assert_eq!(unreachable["balance"], "unavailable");
+    let note = unreachable["balanceNote"].as_str().unwrap();
+    assert!(note.contains("The RPC is unreachable"), "{note}");
+    assert!(
+        !unreachable.to_string().contains("rpc-secret"),
+        "{unreachable}"
+    );
 
     let ready = agent
         .squads_status(&target, &b58(&[62; 32]), Some(&rpc))

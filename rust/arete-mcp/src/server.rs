@@ -105,9 +105,11 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::connections::ConnectionRegistry;
+use crate::deadline;
 use crate::filter::{Filter, StructuredPredicate};
 use crate::recovery::{RecoveryApiError, RecoveryClient};
 use crate::registry::{RegistryClient, MAX_RESPONSE_BYTES};
@@ -136,6 +138,11 @@ pub struct AreteMcp {
     /// The account key for direct program reads; `None` resolves it from
     /// the environment on each call (`ARETE_API_KEY`, else the a4 login).
     account_key: Option<crate::program_read::AccountKey>,
+    /// The bound on opening a stack connection (`connect`).
+    connect_timeout: std::time::Duration,
+    /// Replaces the bound of every tool [`deadline::tool_call_timeout`]
+    /// bounds (tests).
+    tool_call_timeout: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -605,7 +612,8 @@ pub struct ProtocolSubmitArgs {
 pub struct ProtocolIntentArgs {
     /// `executionId` from protocol_prepare.
     pub execution_id: String,
-    /// Deployment id; not needed for an execution this server prepared.
+    /// Deployment id; not needed for an execution this server prepared or
+    /// submitted.
     #[serde(default)]
     pub deployment: Option<String>,
     /// Target the local `a4 dev` session instead of Arete.
@@ -1635,6 +1643,8 @@ impl AreteMcp {
             sdk_references: None,
             protocols,
             account_key: None,
+            connect_timeout: deadline::REQUEST_TIMEOUT,
+            tool_call_timeout: None,
         }
     }
 
@@ -2634,7 +2644,12 @@ impl AreteMcp {
                           `chain_failed`, `rejected`, ...), `executionId`, `instanceId` and \
                           per-transaction states; a guard rejection comes back as `state: \
                           \"rejected\"` with its code. Every step is appended to \
-                          `.arete/dev/history.jsonl` for `a4 dev replay`."
+                          `.arete/dev/history.jsonl` for `a4 dev replay`. A result over the \
+                          512 KiB tool-result cap keeps its fields that are not lists or \
+                          objects, `wallet`, each transaction's `index`, `state` and \
+                          `signature`, and a `note`: the step ran, so do not run it again \
+                          for the rest. A value or a transaction list that is itself too \
+                          large is left out as protocol_intent leaves it out."
     )]
     async fn dev_step(
         &self,
@@ -2649,7 +2664,11 @@ impl AreteMcp {
             result: None,
         };
         let result = client.step(&request).await.map_err(dev_error)?;
-        shaped_result(&result)
+        execution_result(
+            &result,
+            " The step ran and is recorded in `.arete/dev/history.jsonl`: do not run it again \
+             for the rest. Read its instance with dev_instance.",
+        )
     }
 
     #[tool(
@@ -3566,7 +3585,13 @@ impl AreteMcp {
                           step's new instance), `state` (`completed`, `chain_failed`, \
                           `expired`, `rejected`, or a pending state), `settled` and \
                           per-transaction states with signatures. When `settled` is false, \
-                          read it later with protocol_intent and do not resubmit."
+                          read it later with protocol_intent and do not resubmit; \
+                          `pollError` then says why, when reading its state failed after \
+                          the submit. A result over the 512 KiB tool-result cap keeps only \
+                          `executionId`, `state`, `settled`, `pollError`, `next` and a \
+                          `note` (`state` and `pollError` only when at most 1 KiB each); \
+                          protocol_intent returns the execution's state and each \
+                          transaction's index, state and signature."
     )]
     async fn protocol_submit(
         &self,
@@ -3585,7 +3610,7 @@ impl AreteMcp {
             )
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        submitted_result(&result)
     }
 
     #[tool(
@@ -3593,7 +3618,13 @@ impl AreteMcp {
                           (`prepared`, `submitting`, `partially_completed`, `completed`, \
                           `chain_failed`, `submitted_unknown`, `expired`, `rejected`) and \
                           per-transaction states and signatures, plus `receiptUrl` when Arete \
-                          issues receipts for the deployment (check one with protocol_receipt)."
+                          issues receipts for the deployment (check one with protocol_receipt). \
+                          An intent over the 512 KiB tool-result cap keeps its fields that \
+                          are not lists or objects, each transaction's `index`, `state` and \
+                          `signature`, and a `note`. A value over 1 KiB and the transactions \
+                          after the first 256 KiB of rows are left out too, as the `note` \
+                          says; an answer still over the cap keeps only `executionId` and a \
+                          `note`."
     )]
     async fn protocol_intent(
         &self,
@@ -3605,7 +3636,7 @@ impl AreteMcp {
             .intent(&target, &args.execution_id)
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        execution_result(&result, "")
     }
 
     #[tool(
@@ -3658,8 +3689,11 @@ impl AreteMcp {
                           directory. A refusal returns `state: \"refused\"` with the `rule` it \
                           broke and why, and nothing is signed or sent.\n\n\
                           Otherwise returns what protocol_submit returns plus the prepare \
-                          `summary`. Guard and access rejections come back as `state: \
-                          \"rejected\"` like protocol_prepare."
+                          `summary` (both left out of a result over the 512 KiB cap, which \
+                          still names the execution; protocol_intent returns its state and \
+                          each transaction's index, state and signature, not the summary). \
+                          Guard and access rejections come back as `state: \"rejected\"` \
+                          like protocol_prepare."
     )]
     async fn protocol_execute(
         &self,
@@ -3685,7 +3719,7 @@ impl AreteMcp {
             )
             .await
             .map_err(protocol_error)?;
-        shaped_result(&result)
+        submitted_result(&result)
     }
 
     #[tool(
@@ -4009,7 +4043,7 @@ impl AreteMcp {
             Ok(status) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&status).unwrap_or_default(),
             )])),
-            Err(error) => Err(self.recovery_error(error).await),
+            Err(error) => Err(self.recovery_error(error, None).await),
         }
     }
 
@@ -4030,7 +4064,15 @@ impl AreteMcp {
             Ok(renamed) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&renamed).unwrap_or_default(),
             )])),
-            Err(error) => Err(self.recovery_error(error).await),
+            Err(error) => Err(self
+                .recovery_error(
+                    error,
+                    Some(
+                        "the rename may have been applied, so check `display_name` with \
+                         account_status before renaming again",
+                    ),
+                )
+                .await),
         }
     }
 
@@ -4040,7 +4082,15 @@ impl AreteMcp {
     async fn create_claim_link(&self) -> Result<CallToolResult, McpError> {
         match self.recovery.create_claim_link().await {
             Ok(ready) => Err(claim_url_elicitation(&ready.action)),
-            Err(error) => Err(self.recovery_error(error).await),
+            Err(error) => Err(self
+                .recovery_error(
+                    error,
+                    Some(
+                        "a claim link may have been created, so check `claimState` with \
+                         account_status before creating another",
+                    ),
+                )
+                .await),
         }
     }
 
@@ -4096,11 +4146,10 @@ impl AreteMcp {
             reject_url_token(&args.url)?;
             let info = connecting(args.url, "sandbox")?;
             let auth = sandbox.stream_auth(&info.url, refused.clone());
-            let id = match self
-                .connections
-                .connect_with(info.url.clone(), Some(auth), Some(refused.clone()))
-                .await
-            {
+            let opening =
+                self.connections
+                    .connect_with(info.url.clone(), Some(auth), Some(refused.clone()));
+            let id = match self.open_within(&info.url, opening).await? {
                 Ok(id) => id,
                 Err(error) => return Err(self.sandbox_stream_error(error, &refused).await),
             };
@@ -4110,11 +4159,8 @@ impl AreteMcp {
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let info = connecting(args.url, resolved.source.as_str())?;
 
-        let id = match self
-            .connections
-            .connect(info.url.clone(), resolved.key)
-            .await
-        {
+        let opening = self.connections.connect(info.url.clone(), resolved.key);
+        let id = match self.open_within(&info.url, opening).await? {
             Ok(id) => id,
             Err(error) => return Err(self.direct_stream_error(error, &refused).await),
         };
@@ -4611,6 +4657,9 @@ fn registry_result(result: anyhow::Result<String>) -> Result<CallToolResult, Mcp
 /// Classify a registry client failure: argument rejections are the caller's
 /// to fix (`invalid_params`); everything else is `internal_error`.
 fn registry_error(error: anyhow::Error) -> McpError {
+    if let Some(timeout) = error.downcast_ref::<deadline::TimedOut>() {
+        return timed_out_error(timeout, None);
+    }
     let message = error.to_string();
     let caller_fixable = message.contains("must not be empty")
         || message.contains("invalid character")
@@ -4622,6 +4671,23 @@ fn registry_error(error: anyhow::Error) -> McpError {
         McpError::invalid_params(message, None)
     } else {
         McpError::internal_error(message, None)
+    }
+}
+
+/// A request that ran past its deadline, naming the origin only. A read is
+/// retryable. A write (`write`: what may have changed and how to check it)
+/// may have been applied before its reply stalled, so its timeout is not
+/// retryable and says to check the state first.
+fn timed_out_error(timeout: &deadline::TimedOut, write: Option<&str>) -> McpError {
+    match write {
+        None => McpError::internal_error(
+            timeout.to_string(),
+            Some(json!({ "code": "request-timeout", "retryable": true })),
+        ),
+        Some(check) => McpError::internal_error(
+            format!("{timeout}; {check}"),
+            Some(json!({ "code": "request-timeout", "retryable": false })),
+        ),
     }
 }
 
@@ -4776,6 +4842,201 @@ impl std::io::Write for Capped {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Most bytes one value kept in a compact execution result may serialize
+/// to: an id, a state, a signature, a receipt URL and a status-read error
+/// are all shorter.
+const COMPACT_FIELD_BYTES: usize = 1024;
+
+/// Most bytes the transaction rows of a compact execution result may
+/// serialize to: half the cap, so the id, the other fields and the note fit
+/// beside them.
+const COMPACT_ROWS_BYTES: usize = MAX_RESPONSE_BYTES / 2;
+
+/// `value` when it serializes to at most [`COMPACT_FIELD_BYTES`].
+fn compact_value(value: &Value) -> Option<Value> {
+    // A string serializes to at least its own length: no need to write a
+    // long one out to measure it.
+    let fits = value
+        .as_str()
+        .is_none_or(|text| text.len() <= COMPACT_FIELD_BYTES)
+        && serde_json::to_string(value).is_ok_and(|text| text.len() <= COMPACT_FIELD_BYTES);
+    fits.then(|| value.clone())
+}
+
+/// The note's sentence naming the fields `cut` for their own size, if any.
+fn cut_note(cut: &[&str]) -> String {
+    if cut.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Left out as well, each being over {COMPACT_FIELD_BYTES} bytes: `{}`.",
+        cut.join("`, `")
+    )
+}
+
+/// `compact` when it fits the cap, else `minimal`: the execution id, at
+/// most a flag beside it, and a fixed note. The parts of `compact` this
+/// module bounds leave room for the id and the note, and `minimal` holds
+/// nothing else, so only an `executionId` that is itself within about a
+/// kilobyte of the cap is still refused for its size, like any other
+/// result. `protocol_submit` and `protocol_intent` were passed that id by
+/// their caller.
+fn compact_or_minimal(compact: &Value, minimal: &Value) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(compact)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    if text.len() <= MAX_RESPONSE_BYTES {
+        return bounded_result(text);
+    }
+    shaped_result(minimal)
+}
+
+/// The result of `protocol_submit` or `protocol_execute`. Once the submit
+/// was acknowledged (`settled` is set), the execution id must reach the
+/// caller whatever the size of the rest: over the cap, the answer keeps
+/// what identifies the execution and how to read it instead of the size
+/// refusal, leaving out the transaction list and the simulation summary.
+/// `state` and `pollError` come from the API, so each is kept only within
+/// [`COMPACT_FIELD_BYTES`]; when the answer is over the cap all the same,
+/// it is cut to the id, `settled` and the do-not-resubmit guidance.
+fn submitted_result(result: &Value) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(result)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    if text.len() <= MAX_RESPONSE_BYTES || result.get("settled").is_none() {
+        return bounded_result(text);
+    }
+    let mut compact = json!({
+        "executionId": result["executionId"],
+        "settled": result["settled"],
+    });
+    let mut cut = Vec::new();
+    for key in ["state", "pollError"] {
+        match result.get(key).map(compact_value) {
+            Some(Some(value)) => compact[key] = value,
+            Some(None) => cut.push(key),
+            None => {}
+        }
+    }
+    // `next` is this server's own short text, not the API's.
+    if let Some(next) = result.get("next") {
+        compact["next"] = next.clone();
+    }
+    compact["note"] = json!(format!(
+        "The transactions and the other details were left out: the full result is {} bytes, \
+         over the {MAX_RESPONSE_BYTES} byte limit for a single tool result. protocol_intent \
+         with this `executionId` returns its state and each transaction's index, state \
+         and signature.{}",
+        text.len(),
+        cut_note(&cut)
+    ));
+    let minimal = json!({
+        "executionId": result["executionId"],
+        "settled": result["settled"],
+        "note": format!(
+            "Only `executionId` and `settled` were kept: the rest does not fit the \
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result. The transactions were \
+             submitted: do not resubmit. Read the execution with protocol_intent and this \
+             `executionId`."
+        ),
+    });
+    compact_or_minimal(&compact, &minimal)
+}
+
+/// The result of `protocol_intent` or `dev_step`: what happened to an
+/// execution, which the caller cannot get any other way over MCP (and a
+/// dev step has already run). Over the cap, the answer keeps the fields
+/// that say what happened instead of the size refusal: the top-level
+/// fields that are not lists or objects, `wallet`, and each transaction's
+/// `index`, `state` and `signature`. Each of those values is kept only
+/// within [`COMPACT_FIELD_BYTES`] and the rows only up to
+/// [`COMPACT_ROWS_BYTES`]; when the answer is over the cap all the same,
+/// it is cut to the id. `then` is added to the `note`.
+fn execution_result(result: &Value, then: &str) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string(result)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    let Some(fields) = result
+        .as_object()
+        .filter(|_| text.len() > MAX_RESPONSE_BYTES)
+    else {
+        return bounded_result(text);
+    };
+    let id = fields.get("executionId");
+    let mut compact = serde_json::Map::new();
+    let mut cut = Vec::new();
+    for (key, value) in fields {
+        if key == "executionId" || (key != "wallet" && (value.is_array() || value.is_object())) {
+            continue;
+        }
+        match compact_value(value) {
+            Some(value) => {
+                compact.insert(key.clone(), value);
+            }
+            None => cut.push(key.as_str()),
+        }
+    }
+    if let Some(id) = id {
+        compact.insert("executionId".to_string(), id.clone());
+    }
+    let mut rows_note = String::new();
+    if let Some(rows) = fields.get("transactions").and_then(Value::as_array) {
+        let mut kept = Vec::new();
+        let (mut bytes, mut cut_values) = (0usize, 0usize);
+        for row in rows {
+            let mut kept_row = serde_json::Map::new();
+            let mut cut_here = 0;
+            for key in ["index", "state", "signature"] {
+                match row.get(key).map(compact_value) {
+                    Some(Some(value)) => {
+                        kept_row.insert(key.to_string(), value);
+                    }
+                    Some(None) => cut_here += 1,
+                    None => {}
+                }
+            }
+            let row = Value::Object(kept_row);
+            // Its length and the comma after it.
+            bytes += serde_json::to_string(&row).map_or(0, |row| row.len()) + 1;
+            if bytes > COMPACT_ROWS_BYTES {
+                break;
+            }
+            cut_values += cut_here;
+            kept.push(row);
+        }
+        if cut_values > 0 {
+            rows_note.push_str(&format!(
+                " {cut_values} `index`, `state` or `signature` value(s) of the transactions \
+                 were left out, each being over {COMPACT_FIELD_BYTES} bytes."
+            ));
+        }
+        if kept.len() < rows.len() {
+            rows_note.push_str(&format!(
+                " Only the first {} of {} transactions are listed.",
+                kept.len(),
+                rows.len()
+            ));
+        }
+        compact.insert("transactions".to_string(), Value::Array(kept));
+    }
+    compact.insert(
+        "note".to_string(),
+        json!(format!(
+            "Each transaction keeps only its `index`, `state` and `signature`, and every other \
+             list or object but `wallet` was left out: the full result is {} bytes, over the \
+             {MAX_RESPONSE_BYTES} byte limit for a single tool result.{}{rows_note}{then}",
+            text.len(),
+            cut_note(&cut)
+        )),
+    );
+    let minimal = json!({
+        "executionId": id,
+        "note": format!(
+            "Only `executionId` was kept: the rest does not fit the {MAX_RESPONSE_BYTES} byte \
+             limit for a single tool result. This answer does not say how the execution ended, \
+             so do not send its transactions again because of it.{then}"
+        ),
+    });
+    compact_or_minimal(&Value::Object(compact), &minimal)
 }
 
 /// Return reshaped text (a brief list, search page or vocabulary) only if it
@@ -5273,7 +5534,13 @@ impl AreteMcp {
         bounded_result(catalog_view::shape_body(body, shape, search))
     }
 
-    async fn recovery_error(&self, error: anyhow::Error) -> McpError {
+    /// `error` from an account request. `write` is `None` for a read, and
+    /// for a write says what may have changed and how to check it: a write
+    /// that timed out may have been applied, so it is not called retryable.
+    async fn recovery_error(&self, error: anyhow::Error, write: Option<&str>) -> McpError {
+        if let Some(timeout) = error.downcast_ref::<deadline::TimedOut>() {
+            return timed_out_error(timeout, write);
+        }
         if let Some(api_error) = error.downcast_ref::<RecoveryApiError>() {
             return self
                 .problem_error(&api_error.problem, Some(api_error.status.as_u16()), false)
@@ -5285,6 +5552,34 @@ impl AreteMcp {
         )
     }
 
+    /// `opening` a stack connection, abandoned after the connect bound: a
+    /// stalled token request or WebSocket handshake fails the call, and
+    /// dropping `opening` stops the connection task. The error names the
+    /// connection's origin, not a request to it: whichever step stalled (a
+    /// sandbox session request to the API, the handshake or its retries),
+    /// it is opening the connection that did not finish.
+    async fn open_within(
+        &self,
+        url: &str,
+        opening: impl Future<Output = Result<String, AreteError>>,
+    ) -> Result<Result<String, AreteError>, McpError> {
+        tokio::time::timeout(self.connect_timeout, opening)
+            .await
+            .map_err(|_| {
+                McpError::internal_error(
+                    format!(
+                        "opening the connection to {} did not finish within {:?}",
+                        deadline::origin(url),
+                        self.connect_timeout
+                    ),
+                    Some(json!({ "code": "request-timeout", "retryable": true })),
+                )
+            })
+    }
+
+    /// `problem` as a tool error. A problem whose recovery is a claim link
+    /// gets one minted when `allow_materialize`; the mint only adds a
+    /// handoff to the error, so it is abandoned after [`LOOKUP_TIMEOUT`].
     async fn problem_error(
         &self,
         problem: &ApiProblemV1,
@@ -5296,9 +5591,11 @@ impl AreteMcp {
                 .recovery_action()
                 .is_some_and(|action| action.is_claim_agent_materializer())
         {
-            return match self.recovery.create_claim_link().await {
-                Ok(ready) => claim_url_elicitation(&ready.action),
-                Err(_) => {
+            return match tokio::time::timeout(LOOKUP_TIMEOUT, self.recovery.create_claim_link())
+                .await
+            {
+                Ok(Ok(ready)) => claim_url_elicitation(&ready.action),
+                _ => {
                     structured_problem_error(problem, status, Some("claim-materialization-failed"))
                 }
             };
@@ -5786,22 +6083,52 @@ impl ServerHandler for AreteMcp {
             .with_protocol_version(ProtocolVersion::V_2024_11_05)
     }
 
-    // Not the call `tool_handler` would write: every tool's result is held
-    // to the tool-result cap here, on its way out of the router.
+    // rmcp now negotiates up to the version the client asks for. Keep
+    // answering every handshake with 2024-11-05, as before.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2024_11_05))
+    }
+
+    /// Every tool call, abandoned after its deadline
+    /// ([`deadline::tool_call_timeout`]) so none can hold its request open:
+    /// tools that make several requests in a row are bounded as a whole.
+    /// Tools that sign or send ([`deadline::SENDING_TOOLS`]) run to their
+    /// own, bounded answer; a timed-out tool that changes something
+    /// ([`deadline::CHANGING_TOOLS`]) is not called retryable.
+    ///
+    /// Not the call `tool_handler` would write for a second reason: every
+    /// tool's result is held to the tool-result cap here, on its way out of
+    /// the router, with or without a deadline.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let tool = request.name.clone();
-        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        held_to_cap(&tool, self.tool_router.call(context).await)
-    }
-
-    // rmcp now negotiates up to the version the client asks for. Keep
-    // answering every handshake with 2024-11-05, as before.
-    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2024_11_05))
+        let after = deadline::tool_call_timeout(&request.name)
+            .map(|bound| self.tool_call_timeout.unwrap_or(bound));
+        let tool = request.name.to_string();
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let Some(after) = after else {
+            return held_to_cap(&tool, self.tool_router.call(call).await);
+        };
+        match tokio::time::timeout(after, self.tool_router.call(call)).await {
+            Ok(result) => held_to_cap(&tool, result),
+            Err(_) => {
+                let changing = deadline::CHANGING_TOOLS.contains(&tool.as_str());
+                let message = if changing {
+                    format!(
+                        "{tool} did not finish within {after:?}; its change may have been \
+                         made, so check the state before running it again"
+                    )
+                } else {
+                    format!("{tool} did not finish within {after:?}")
+                };
+                Err(McpError::internal_error(
+                    message,
+                    Some(json!({ "code": "tool-timeout", "retryable": !changing })),
+                ))
+            }
+        }
     }
 }
 
@@ -7256,6 +7583,269 @@ mod explore_args_tests {
         let err = bounded_result("x".repeat(MAX_RESPONSE_BYTES + 1)).unwrap_err();
         assert!(err.message.contains("byte limit"), "{}", err.message);
         assert!(bounded_result("[]".to_string()).is_ok());
+    }
+
+    /// A submitted execution's result over the cap keeps the fields that
+    /// identify it, whichever part made it too large; a result that was
+    /// never submitted is still refused for its size.
+    #[test]
+    fn an_oversized_submitted_result_keeps_the_execution() {
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let result = serde_json::json!({
+            "step": "tip",
+            "executionId": "e-1",
+            "state": "submitting",
+            "settled": false,
+            "transactions": [],
+            "pollError": "Reading execution e-1 failed (401 Unauthorized): {}",
+            "next": next,
+            "summary": { "transactions": [{ "logs": "x".repeat(MAX_RESPONSE_BYTES) }] },
+        });
+        let answer = submitted_result(&result).unwrap();
+        let text = serde_json::to_value(&answer).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["executionId"], "e-1", "{body}");
+        assert_eq!(body["state"], "submitting", "{body}");
+        assert_eq!(body["settled"], false, "{body}");
+        assert_eq!(body["pollError"], result["pollError"], "{body}");
+        assert_eq!(body["next"], next, "{body}");
+        assert!(body["note"].as_str().unwrap().contains("protocol_intent"));
+        assert!(body.get("summary").is_none() && body.get("transactions").is_none());
+
+        let refused = serde_json::json!({
+            "state": "refused",
+            "summary": { "transactions": [{ "logs": "x".repeat(MAX_RESPONSE_BYTES) }] },
+        });
+        let err = submitted_result(&refused).unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
+    }
+
+    /// An execution read back over the cap keeps what happened to it: its
+    /// scalar fields and each transaction's `index`, `state` and
+    /// `signature`. Within the cap it is unchanged.
+    #[test]
+    fn an_oversized_execution_result_keeps_its_outcome() {
+        let body = |answer: CallToolResult| -> Value {
+            let answer = serde_json::to_value(&answer).unwrap();
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let intent = |logs: usize| {
+            serde_json::json!({
+                "executionId": "e-1",
+                "instanceId": null,
+                "state": "partially_completed",
+                "receiptUrl": "https://arete.run/r/1",
+                "deployment": { "deploymentId": "d-1" },
+                "transactions": [
+                    { "index": 0, "state": "confirmed", "signature": "sig-0",
+                      "error": null, "logs": "x".repeat(logs) },
+                    { "index": 1, "state": "failed", "error": { "code": 6001 } },
+                    "not a row",
+                ],
+            })
+        };
+        let small = intent(2);
+        assert_eq!(body(execution_result(&small, "").unwrap()), small);
+
+        let compact = body(execution_result(&intent(MAX_RESPONSE_BYTES), "").unwrap());
+        let note = compact["note"].as_str().unwrap();
+        assert!(note.ends_with("limit for a single tool result."), "{note}");
+        assert_eq!(
+            compact,
+            serde_json::json!({
+                "executionId": "e-1",
+                "instanceId": null,
+                "state": "partially_completed",
+                "receiptUrl": "https://arete.run/r/1",
+                "transactions": [
+                    { "index": 0, "state": "confirmed", "signature": "sig-0" },
+                    { "index": 1, "state": "failed" },
+                    {},
+                ],
+                "note": note,
+            })
+        );
+
+        // A dev step's result keeps its `step` and `wallet`, and its note
+        // ends with what the caller can do next.
+        let step = serde_json::json!({
+            "step": "tip",
+            "wallet": "default",
+            "executionId": "e-2",
+            "instanceId": "i-1",
+            "state": "completed",
+            "transactions": [{ "index": 0, "state": "confirmed", "signature": "sig",
+                "logs": "x".repeat(MAX_RESPONSE_BYTES) }],
+        });
+        let compact = body(execution_result(&step, " Do not run it again.").unwrap());
+        assert_eq!(compact["step"], "tip", "{compact}");
+        assert_eq!(compact["wallet"], "default", "{compact}");
+        assert_eq!(compact["executionId"], "e-2", "{compact}");
+        assert_eq!(
+            compact["transactions"],
+            serde_json::json!([{ "index": 0, "state": "confirmed", "signature": "sig" }])
+        );
+        let note = compact["note"].as_str().unwrap();
+        assert!(note.ends_with(" Do not run it again."), "{note}");
+    }
+
+    /// No part of an execution's result can cost the caller its id: a value
+    /// or a row list that is itself too large is left out and named in the
+    /// note, and a compact answer still over the cap is cut to the id and
+    /// the guidance. Only an id near the cap itself is refused. Results
+    /// within the cap are returned as they are, byte for byte.
+    #[test]
+    fn a_compact_execution_result_cannot_lose_the_execution() {
+        let text = |answer: CallToolResult| -> String {
+            let answer = serde_json::to_value(&answer).unwrap();
+            answer["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        let body =
+            |answer: CallToolResult| -> Value { serde_json::from_str(&text(answer)).unwrap() };
+        let keys = |body: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = body.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let big = || "x".repeat(MAX_RESPONSE_BYTES);
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let submitted = |id: String, state: String, next: String| {
+            serde_json::json!({
+                "step": "tip",
+                "executionId": id,
+                "state": state,
+                "settled": false,
+                "transactions": [{ "index": 0, "state": "sent" }],
+                "pollError": "Reading execution e-1 failed (401 Unauthorized): {}",
+                "next": next,
+            })
+        };
+
+        let small = submitted("e-1".into(), "submitting".into(), next.into());
+        assert_eq!(
+            text(submitted_result(&small).unwrap()),
+            serde_json::to_string(&small).unwrap()
+        );
+
+        // An acknowledged submit whose `state` alone is over the cap.
+        let answer = body(submitted_result(&submitted("e-1".into(), big(), next.into())).unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["settled"], false);
+        assert_eq!(answer["next"], next);
+        assert_eq!(answer["pollError"], small["pollError"]);
+        assert!(answer.get("state").is_none(), "the state was kept");
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(" Left out as well, each being over 1024 bytes: `state`."),
+            "{note}"
+        );
+
+        // Still over the cap: only the id, `settled` and the guidance.
+        let long_id = "e".repeat(MAX_RESPONSE_BYTES - 1024);
+        for id in ["e-1".to_string(), long_id.clone()] {
+            let answer = body(submitted_result(&submitted(id.clone(), big(), big())).unwrap());
+            assert_eq!(keys(&answer), ["executionId", "note", "settled"]);
+            assert_eq!(answer["executionId"], id.as_str());
+            assert_eq!(answer["settled"], false);
+            let note = answer["note"].as_str().unwrap();
+            assert!(note.contains("do not resubmit"), "{note}");
+            assert!(note.contains("protocol_intent"), "{note}");
+        }
+        // Nothing can be cut from an id that is itself as large as the cap.
+        let err = submitted_result(&submitted(big(), big(), big())).unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
+
+        let intent = |state: String, signature: String, rows: usize, extra: usize| {
+            let mut intent = serde_json::json!({
+                "executionId": "e-1",
+                "state": state,
+                "instanceId": "i-1",
+                "transactions": (0..rows)
+                    .map(|index| serde_json::json!({ "index": index, "state": "confirmed",
+                        "signature": if index == 0 { signature.clone() } else { "s".repeat(88) } }))
+                    .collect::<Vec<_>>(),
+            });
+            for n in 0..extra {
+                intent[format!("field{n}")] = serde_json::json!("y".repeat(1000));
+            }
+            intent
+        };
+        let small = intent("completed".into(), "sig".into(), 2, 0);
+        assert_eq!(
+            text(execution_result(&small, "").unwrap()),
+            serde_json::to_string(&small).unwrap()
+        );
+
+        // An oversized scalar.
+        let answer = body(execution_result(&intent(big(), "sig".into(), 2, 0), "").unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["instanceId"], "i-1");
+        assert!(answer.get("state").is_none(), "the state was kept");
+        assert_eq!(answer["transactions"].as_array().unwrap().len(), 2);
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(" Left out as well, each being over 1024 bytes: `state`."),
+            "{note}"
+        );
+
+        // An oversized value in a row.
+        let answer = body(execution_result(&intent("completed".into(), big(), 2, 0), "").unwrap());
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["state"], "completed");
+        assert_eq!(
+            answer["transactions"][0],
+            serde_json::json!({ "index": 0, "state": "confirmed" })
+        );
+        assert_eq!(answer["transactions"][1]["signature"], "s".repeat(88));
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(
+                " 1 `index`, `state` or `signature` value(s) of the transactions were left \
+                 out, each being over 1024 bytes."
+            ),
+            "{note}"
+        );
+
+        // So many rows that even cut down they are over the cap.
+        let many = intent("completed".into(), "sig".into(), 8000, 0);
+        let answer = execution_result(&many, " Then.").unwrap();
+        assert!(text(answer.clone()).len() <= MAX_RESPONSE_BYTES);
+        let answer = body(answer);
+        assert_eq!(answer["executionId"], "e-1");
+        assert_eq!(answer["state"], "completed");
+        let listed = answer["transactions"].as_array().unwrap();
+        assert!(
+            listed.len() > 1000 && listed.len() < 8000,
+            "{}",
+            listed.len()
+        );
+        assert_eq!(listed[listed.len() - 1]["index"], listed.len() - 1);
+        let note = answer["note"].as_str().unwrap();
+        assert!(
+            note.ends_with(&format!(
+                " Only the first {} of 8000 transactions are listed. Then.",
+                listed.len()
+            )),
+            "{note}"
+        );
+
+        // Still over the cap (a thousand fields, each within its bound):
+        // only the id and the guidance.
+        let wide = intent("completed".into(), "sig".into(), 2, 1000);
+        let answer = body(execution_result(&wide, " Then.").unwrap());
+        assert_eq!(keys(&answer), ["executionId", "note"]);
+        assert_eq!(answer["executionId"], "e-1");
+        let note = answer["note"].as_str().unwrap();
+        assert!(note.starts_with("Only `executionId` was kept"), "{note}");
+        assert!(note.ends_with(" Then."), "{note}");
+
+        let mut refused = wide;
+        refused["executionId"] = serde_json::json!(big());
+        let err = execution_result(&refused, "").unwrap_err();
+        assert!(err.message.contains("byte limit"), "{}", err.message);
     }
 
     #[test]
@@ -9107,6 +9697,1084 @@ mod sandbox_result_tests {
         assert_eq!(body["actionId"], "a-1");
         assert_eq!(body["idempotencyKey"], "k-1");
         assert!(body["hint"].as_str().unwrap().contains("sandbox_action"));
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use crate::stdio_framing::StdioTransport;
+    use rmcp::ServiceExt;
+    use std::time::{Duration, Instant};
+    use tokio::io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    };
+
+    const SHORT: Duration = Duration::from_millis(300);
+    const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"deadline-test","version":"0"}}}"#;
+    const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+    /// A server whose registry and stack connections go to `base`, with
+    /// requests bounded at [`SHORT`].
+    fn stalled(base: &str) -> AreteMcp {
+        AreteMcp {
+            registry: RegistryClient::with_base_url(base).with_request_timeout(SHORT),
+            connect_timeout: SHORT,
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None),
+                crate::sandbox::SandboxClient::from_values(None, None, None),
+            )
+        }
+    }
+
+    struct Session {
+        input: WriteHalf<DuplexStream>,
+        replies: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    }
+
+    impl Session {
+        /// `server` over the stdio transport, initialized.
+        async fn open(server: AreteMcp) -> Self {
+            let (client, server_end) = tokio::io::duplex(1 << 20);
+            let (output, input) = tokio::io::split(client);
+            let (read, write) = tokio::io::split(server_end);
+            let mut session = Self {
+                input,
+                replies: BufReader::new(output).lines(),
+            };
+            session.send(INITIALIZE).await;
+            session.send(INITIALIZED).await;
+            let running = server
+                .serve(StdioTransport::new(read, write))
+                .await
+                .unwrap();
+            tokio::spawn(running.waiting());
+            session.reply(1).await;
+            session
+        }
+
+        async fn send(&mut self, message: &str) {
+            self.input
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        /// The reply to `id`, failing the test rather than hanging when
+        /// none comes within 10 s.
+        async fn reply(&mut self, id: u64) -> Value {
+            let waiting = async {
+                loop {
+                    let line = self
+                        .replies
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .expect("session ended");
+                    let message: Value = serde_json::from_str(&line).unwrap();
+                    if message["id"] == json!(id) {
+                        return message;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .unwrap_or_else(|_| panic!("no reply to {id} within 10s"))
+        }
+    }
+
+    fn call(id: u64, tool: &str) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_explore_programs_answers_a_timeout_and_frees_its_request_slot() {
+        let base = deadline::blackhole();
+        let mut session = Session::open(stalled(&base)).await;
+        // The same id twice: had the first call kept its place among the
+        // requests awaiting a reply, the second would be refused as a
+        // duplicate instead of running.
+        for _ in 0..2 {
+            let started = Instant::now();
+            session.send(&call(7, "explore_programs")).await;
+            let answer = session.reply(7).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                answer["error"]["message"],
+                json!(format!("request to {base} timed out after 300ms")),
+                "{answer}"
+            );
+            assert_eq!(answer["error"]["data"]["code"], json!("request-timeout"));
+        }
+        session
+            .send(r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#)
+            .await;
+        let listed = session.reply(8).await;
+        assert!(listed["result"]["tools"].is_array(), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_past_its_own_deadline_is_answered_with_a_tool_timeout() {
+        let base = deadline::blackhole();
+        let server = AreteMcp {
+            registry: RegistryClient::with_base_url(&base)
+                .with_request_timeout(Duration::from_secs(30)),
+            tool_call_timeout: Some(SHORT),
+            ..stalled(&base)
+        };
+        let mut session = Session::open(server).await;
+        let started = Instant::now();
+        session.send(&call(9, "explore_stacks")).await;
+        let answer = session.reply(9).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            answer["error"]["message"],
+            json!("explore_stacks did not finish within 300ms"),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"code": "tool-timeout", "retryable": true})
+        );
+    }
+
+    /// A tool call cut off by its deadline is answered like any other
+    /// failed call, so it gives back all the stdio transport counts for it.
+    /// More such calls than there are places in flight are each run and
+    /// answered, the later ones once the earlier are, and afterwards every
+    /// handler place and every result byte is free again.
+    #[tokio::test]
+    async fn tool_calls_cut_off_by_their_deadline_give_their_places_back() {
+        use crate::handler_budget::{Budget, MAX_RESULT_BYTES, MAX_RUNNING_HANDLERS};
+        use crate::stdio_framing::MAX_REQUESTS_IN_FLIGHT;
+        let base = deadline::blackhole();
+        let server = AreteMcp {
+            registry: RegistryClient::with_base_url(&base)
+                .with_request_timeout(Duration::from_secs(30)),
+            tool_call_timeout: Some(SHORT),
+            ..stalled(&base)
+        };
+        let budget = Budget::new();
+        let (client, server_end) = tokio::io::duplex(1 << 20);
+        let (read, write) = tokio::io::split(server_end);
+        tokio::spawn(crate::serve_under(server, read, write, budget.clone()));
+        let (output, mut input) = tokio::io::split(client);
+
+        // Three rounds: two that fill every place in flight, and one more.
+        let calls = 2 * MAX_REQUESTS_IN_FLIGHT + 1;
+        let mut messages = format!("{INITIALIZE}\n{INITIALIZED}\n");
+        for id in 0..calls {
+            messages += &call(100 + id as u64, "explore_stacks");
+            messages.push('\n');
+        }
+        let started = Instant::now();
+        input.write_all(messages.as_bytes()).await.unwrap();
+        let mut replies = BufReader::new(output).lines();
+        let mut answered = 0;
+        while answered < calls {
+            let line = deadline::watchdog(Duration::from_secs(10), replies.next_line());
+            let reply: Value = serde_json::from_str(&line.await.unwrap().unwrap()).unwrap();
+            if reply["id"] == json!(1) {
+                continue;
+            }
+            assert_eq!(
+                reply["error"]["data"],
+                json!({"code": "tool-timeout", "retryable": true}),
+                "{reply}"
+            );
+            answered += 1;
+        }
+        // The last round ran only after two rounds had timed out.
+        assert!(started.elapsed() > SHORT * 2, "{:?}", started.elapsed());
+
+        // A place is given back just after its reply is written.
+        let free = || (budget.free(), budget.free_result_bytes());
+        let all_free = (MAX_RUNNING_HANDLERS, MAX_RESULT_BYTES);
+        for _ in 0..100 {
+            if free() == all_free {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(free(), all_free);
+    }
+
+    /// A tool that changes something, abandoned by the tool deadline with
+    /// its request in flight, is not called retryable: the change may have
+    /// been made, and a blind retry would make it again.
+    #[tokio::test]
+    async fn a_changing_tool_past_its_deadline_is_not_called_retryable() {
+        let base = deadline::blackhole();
+        let server = AreteMcp {
+            recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", Duration::from_secs(30)),
+            tool_call_timeout: Some(SHORT),
+            ..stalled(&base)
+        };
+        let mut session = Session::open(server).await;
+        let rename = json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
+            "name": "rename_agent",
+            "arguments": {"display_name": "Renamed"},
+        }});
+        session.send(&rename.to_string()).await;
+        let answer = session.reply(12).await;
+        assert_eq!(
+            answer["error"]["message"],
+            json!(
+                "rename_agent did not finish within 300ms; its change may have been made, \
+                 so check the state before running it again"
+            ),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"code": "tool-timeout", "retryable": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_stalled_stack_times_out_without_naming_the_key() {
+        let base = deadline::blackhole();
+        let origin = base.replacen("http://", "ws://", 1);
+        let url = format!("{origin}/stack?key=a4_sk_in_query");
+        let args: ConnectArgs =
+            serde_json::from_value(json!({"url": url, "api_key": "a4_sk_do_not_print"})).unwrap();
+        let started = Instant::now();
+        let error = deadline::watchdog(
+            Duration::from_secs(10),
+            stalled(&base).connect(Parameters(args)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            error.message,
+            format!("opening the connection to {origin} did not finish within 300ms")
+        );
+        assert_eq!(
+            error.data,
+            Some(json!({"code": "request-timeout", "retryable": true}))
+        );
+        assert!(!format!("{error:?}").contains("a4_sk_"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_account_request_answers_a_request_timeout_without_the_key() {
+        let base = deadline::blackhole();
+        let server = AreteMcp {
+            recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", SHORT),
+            ..stalled(&base)
+        };
+        let mut session = Session::open(server).await;
+        session.send(&call(11, "account_status")).await;
+        let answer = session.reply(11).await;
+        assert_eq!(
+            answer["error"]["message"],
+            json!(format!("request to {base} timed out after 300ms")),
+            "{answer}"
+        );
+        assert_eq!(
+            answer["error"]["data"],
+            json!({"code": "request-timeout", "retryable": true})
+        );
+        assert!(!answer.to_string().contains("a4_sk_"), "{answer}");
+    }
+
+    /// The whole of one HTTP request from `stream` (head and body as text),
+    /// or `None` when the client closes first.
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            let Some(end) = text.find("\r\n\r\n") else {
+                continue;
+            };
+            let length = text
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                return Some(text);
+            }
+        }
+    }
+
+    /// An API that reads each request whole, records it, and never answers.
+    fn stalling_api() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let recorded = recorded.clone();
+                std::thread::spawn(move || {
+                    let Some(request) = read_request(&mut stream) else {
+                        return;
+                    };
+                    recorded.lock().unwrap().push(request);
+                    let mut buffer = [0u8; 64];
+                    while stream.read(&mut buffer).is_ok_and(|read| read > 0) {}
+                });
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    /// A write that reached the API and whose reply stalled until the
+    /// request deadline may have been applied: its timeout is not called
+    /// retryable and says how to check before running it again, naming a
+    /// key `account_status` returns.
+    #[tokio::test]
+    async fn a_write_whose_reply_stalls_is_not_called_retryable() {
+        let cases = [
+            (
+                "rename_agent",
+                json!({"display_name": "Renamed"}),
+                "PATCH /api/agents/me ",
+                "the rename may have been applied, so check `display_name` with \
+                 account_status before renaming again",
+            ),
+            (
+                "create_claim_link",
+                json!({}),
+                "POST /api/agents/me/claim-links ",
+                "a claim link may have been created, so check `claimState` with \
+                 account_status before creating another",
+            ),
+        ];
+        // What `account_status` serializes.
+        let status = serde_json::to_value(crate::recovery::AccountStatus {
+            schema_version: 1,
+            id: Some(42),
+            slug: "agent-1".to_string(),
+            display_name: "Agent One".to_string(),
+            status: "active".to_string(),
+            created_at: "2026-09-29T00:00:00Z".to_string(),
+            last_seen_at: None,
+            claim_state: "unclaimed".to_string(),
+            plan: None,
+            entitlement_expires_at: None,
+            trial_access_enabled: false,
+            starter_guidance: None,
+            usage: None,
+            overage: None,
+        })
+        .unwrap();
+        for (tool, arguments, request_line, check) in cases {
+            let key = check.split('`').nth(1).expect("the hint names a key");
+            assert!(status.get(key).is_some(), "{tool}: no `{key}` in {status}");
+            let (base, seen) = stalling_api();
+            let server = AreteMcp {
+                recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", SHORT),
+                ..stalled(&base)
+            };
+            let mut session = Session::open(server).await;
+            let write = json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {
+                "name": tool,
+                "arguments": arguments,
+            }});
+            session.send(&write.to_string()).await;
+            let answer = session.reply(13).await;
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.starts_with(request_line)),
+                "{tool}: the write never reached the API"
+            );
+            assert_eq!(
+                answer["error"]["message"],
+                json!(format!("request to {base} timed out after 300ms; {check}")),
+                "{answer}"
+            );
+            assert_eq!(
+                answer["error"]["data"],
+                json!({"code": "request-timeout", "retryable": false}),
+                "{tool}"
+            );
+            assert!(!answer.to_string().contains("a4_sk_"), "{answer}");
+        }
+    }
+
+    /// A sandbox API that mints a token at once and answers every other
+    /// request after `delay` with a landed action.
+    fn slow_sandbox_api(delay: Duration) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let Some(text) = read_request(&mut stream) else {
+                        return;
+                    };
+                    let body = if text.starts_with("POST /ws/sessions ") {
+                        json!({
+                            "token": "tok-1",
+                            "expiresAt": crate::sandbox::tests::now() + 600,
+                            "tokenType": "Bearer",
+                            "scopes": ["sandbox:invoke", "sandbox:withdraw"],
+                        })
+                    } else {
+                        std::thread::sleep(delay);
+                        json!({ "actionId": "act-1", "status": "landed", "signature": "sig-1" })
+                    }
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// A sandbox action still in flight when a tool deadline would have
+    /// passed is not abandoned: the agent gets the action's own answer and
+    /// the idempotency key it ran under, not a retryable timeout that would
+    /// invite running it again under a new key.
+    #[tokio::test]
+    async fn a_sandbox_action_runs_past_the_tool_deadline_to_its_own_answer() {
+        let base = slow_sandbox_api(SHORT * 3);
+        let server = AreteMcp {
+            tool_call_timeout: Some(SHORT),
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None),
+                crate::sandbox::SandboxClient::from_values(
+                    Some(crate::sandbox::tests::SANDBOX.into()),
+                    Some("a4_sk_agent".into()),
+                    Some(base),
+                ),
+            )
+        };
+        let mut session = Session::open(server).await;
+        let invoke = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+            "name": "sandbox_invoke",
+            "arguments": {"action": "withdraw", "args": {"lamports": "5"}},
+        }});
+        session.send(&invoke.to_string()).await;
+        let answer = session.reply(10).await;
+        assert!(answer.get("error").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], json!("landed"), "{body}");
+        assert!(body["idempotencyKey"].is_string(), "{body}");
+    }
+
+    /// An API that reads each request whole, records it, and answers what
+    /// `answer` returns for it (a status and a JSON body), or never answers
+    /// when it returns `None`.
+    fn api_answering(
+        answer: impl Fn(&str) -> Option<(u16, Value)> + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let recorded = recorded.clone();
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let Some(request) = read_request(&mut stream) else {
+                        return;
+                    };
+                    recorded.lock().unwrap().push(request.clone());
+                    let Some((status, body)) = answer(&request) else {
+                        let mut buffer = [0u8; 64];
+                        while stream.read(&mut buffer).is_ok_and(|read| read > 0) {}
+                        return;
+                    };
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    /// A protocol API: `e-slow` is taken and settles only after `SHORT * 2`.
+    fn protocol_api() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        api_answering(|request| {
+            let intent = |id: &str, state: &str| json!({ "executionId": id, "state": state, "transactions": [] });
+            Some(if request.starts_with("POST /ws/sessions ") {
+                (200, json!({ "token": "session-token" }))
+            } else if request.starts_with("POST /api/execution-intents/e-slow/submit ") {
+                (200, intent("e-slow", "submitting"))
+            } else if request.starts_with("GET /api/execution-intents/e-slow ") {
+                std::thread::sleep(SHORT * 2);
+                (200, intent("e-slow", "completed"))
+            } else {
+                (502, Value::Null)
+            })
+        })
+    }
+
+    fn submit_call(id: u64, execution: &str) -> String {
+        let signed = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            crate::prepared_summary::tests::legacy_transaction(
+                &[[9; 32]],
+                &[true],
+                &[],
+                &[[4; 32]],
+            ),
+        );
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "protocol_submit",
+            "arguments": {"executionId": execution, "signedTransactions": [signed], "deployment": "d-1"},
+        }})
+        .to_string()
+    }
+
+    fn protocol_server(base: &str) -> AreteMcp {
+        AreteMcp {
+            tool_call_timeout: Some(SHORT),
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None)
+                    .with_api(base, "a4_sk_do_not_print"),
+                crate::sandbox::SandboxClient::from_values(None, None, None),
+            )
+        }
+    }
+
+    /// A submitted execution whose settle wait outlasts a short tool bound
+    /// is not cut off: the agent gets its settled state, not a retryable
+    /// tool timeout that would invite submitting again.
+    #[tokio::test]
+    async fn a_slow_settle_wait_outlasts_a_short_tool_bound() {
+        let (base, _) = protocol_api();
+        let mut session = Session::open(protocol_server(&base)).await;
+        let started = Instant::now();
+        session.send(&submit_call(14, "e-slow")).await;
+        let answer = session.reply(14).await;
+        assert!(started.elapsed() > SHORT * 2, "{:?}", started.elapsed());
+        assert!(answer.get("error").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["state"], json!("completed"), "{body}");
+        assert_eq!(body["settled"], json!(true), "{body}");
+    }
+
+    /// Once a submit is acknowledged, the tool-result cap never costs the
+    /// agent the execution id: a result its transaction list makes too
+    /// large answers with the execution, its state, the failed status read
+    /// and the do-not-resubmit hint, and a result that fits is unchanged.
+    /// `protocol_intent`, which the compact answer points to, then answers
+    /// the same oversized intent with its state and its transactions'
+    /// states instead of the size refusal.
+    #[tokio::test]
+    async fn an_oversized_unsettled_result_still_names_the_execution() {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (base, _) = api_answering(move |request| {
+            // The first read of `e-big` is the settle wait's: it is refused.
+            let read_again = request.starts_with("GET /api/execution-intents/e-big ")
+                && reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+            let submitted = |id: &str, logs: String| {
+                json!({ "executionId": id, "state": "submitting",
+                    "transactions": [{ "index": 0, "state": "sent", "logs": logs }] })
+            };
+            Some(if request.starts_with("POST /ws/sessions ") {
+                (200, json!({ "token": "session-token" }))
+            } else if request.starts_with("POST /api/execution-intents/e-big/submit ") {
+                (200, submitted("e-big", "x".repeat(MAX_RESPONSE_BYTES)))
+            } else if request.starts_with("POST /api/execution-intents/e-small/submit ") {
+                (200, submitted("e-small", "ok".into()))
+            } else if request.starts_with("POST /api/execution-intents/e-state/submit ") {
+                let state = "x".repeat(MAX_RESPONSE_BYTES);
+                (
+                    200,
+                    json!({ "executionId": "e-state", "state": state, "transactions": [] }),
+                )
+            } else if read_again {
+                (
+                    200,
+                    json!({ "executionId": "e-big", "state": "completed", "instanceId": "i-1",
+                        "transactions": [{ "index": 0, "state": "confirmed", "signature": "sig-0",
+                            "logs": "x".repeat(MAX_RESPONSE_BYTES) }] }),
+                )
+            } else {
+                (401, json!({ "error": "session expired" }))
+            })
+        });
+        let mut session = Session::open(protocol_server(&base)).await;
+        let next = "Not settled yet: read it with protocol_intent later. Do not resubmit.";
+        let answered = |id: u64, answer: Value| {
+            assert!(answer.get("error").is_none(), "{id}: {answer}");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            let body: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(body["state"], json!("submitting"), "{body}");
+            assert_eq!(body["settled"], json!(false), "{body}");
+            assert_eq!(body["next"], json!(next), "{body}");
+            let poll_error = body["pollError"].as_str().unwrap();
+            assert!(poll_error.contains("(401 Unauthorized)"), "{poll_error}");
+            body
+        };
+
+        session.send(&submit_call(17, "e-big")).await;
+        let body = answered(17, session.reply(17).await);
+        assert_eq!(body["executionId"], json!("e-big"), "{body}");
+        assert!(body.get("transactions").is_none(), "the list was kept");
+        let note = body["note"].as_str().unwrap();
+        assert!(note.contains("protocol_intent"), "{note}");
+
+        // Only the id, as the compact answer says: the submit remembered
+        // the deployment it was sent to.
+        let read = json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {
+            "name": "protocol_intent",
+            "arguments": {"executionId": "e-big"},
+        }});
+        session.send(&read.to_string()).await;
+        let answer = session.reply(19).await;
+        assert!(answer.get("error").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["executionId"], json!("e-big"), "{body}");
+        assert_eq!(body["state"], json!("completed"), "{body}");
+        assert_eq!(body["instanceId"], json!("i-1"), "{body}");
+        assert_eq!(
+            body["transactions"],
+            json!([{ "index": 0, "state": "confirmed", "signature": "sig-0" }]),
+            "{body}"
+        );
+        assert!(
+            body["note"].as_str().unwrap().contains("left out"),
+            "{body}"
+        );
+
+        session.send(&submit_call(18, "e-small")).await;
+        let body = answered(18, session.reply(18).await);
+        assert_eq!(body["executionId"], json!("e-small"), "{body}");
+        assert_eq!(body["transactions"][0]["logs"], json!("ok"), "{body}");
+        assert!(body.get("note").is_none(), "{body}");
+
+        // A `state` that is itself over the cap is left out, not the id.
+        session.send(&submit_call(20, "e-state")).await;
+        let answer = session.reply(20).await;
+        assert!(answer.get("error").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["executionId"], json!("e-state"), "{body}");
+        assert_eq!(body["settled"], json!(false), "{body}");
+        assert_eq!(body["next"], json!(next), "{body}");
+        assert!(body.get("state").is_none(), "the state was kept");
+        assert!(body["note"].as_str().unwrap().contains("`state`"), "{body}");
+    }
+
+    /// A read tool whose registry answer asks for a claim link mints one
+    /// only within the lookup bound: a stalled mint ends the call with the
+    /// registry's problem, not after the account request's 30 s.
+    #[tokio::test]
+    async fn a_stalled_claim_link_inside_a_read_answers_within_the_lookup_bound() {
+        let (base, seen) = api_answering(|request| {
+            (!request.starts_with("POST /api/agents/me/claim-links ")).then(|| {
+                (
+                    403,
+                    json!({
+                        "schemaVersion": 1,
+                        "error": "Claim this agent to continue",
+                        "code": "agent-claim-required",
+                        "retryable": false,
+                        "action": {
+                            "type": "claim_agent",
+                            "method": "POST",
+                            "path": "/api/agents/me/claim-links",
+                        },
+                    }),
+                )
+            })
+        });
+        let server = AreteMcp {
+            recovery: RecoveryClient::for_api(&base, "a4_sk_do_not_print", Duration::from_secs(30)),
+            ..stalled(&base)
+        };
+        let mut session = Session::open(server).await;
+        let started = Instant::now();
+        session.send(&call(16, "explore_programs")).await;
+        let answer = session.reply(16).await;
+        let took = started.elapsed();
+        assert!(took >= LOOKUP_TIMEOUT, "{took:?}");
+        assert!(took < LOOKUP_TIMEOUT + Duration::from_secs(1), "{took:?}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.starts_with("POST /api/agents/me/claim-links ")),
+            "the claim link was never asked for"
+        );
+        assert_eq!(
+            answer["error"]["data"]["code"],
+            json!("agent-claim-required")
+        );
+        assert_eq!(
+            answer["error"]["data"]["secondaryCode"],
+            json!("claim-materialization-failed"),
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains("a4_sk_"), "{answer}");
+    }
+
+    #[test]
+    fn every_tool_given_its_own_deadline_exists() {
+        let tools: Vec<String> = AreteMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        for tool in ["dev_capture", "dev_scenario", "read_view"]
+            .into_iter()
+            .chain(deadline::SENDING_TOOLS)
+        {
+            assert!(
+                tools.iter().any(|name| name == tool),
+                "{tool} is not a tool"
+            );
+            assert_ne!(
+                deadline::tool_call_timeout(tool),
+                Some(deadline::TOOL_CALL_TIMEOUT)
+            );
+        }
+        for tool in deadline::CHANGING_TOOLS {
+            assert!(
+                tools.iter().any(|name| name == tool),
+                "{tool} is not a tool"
+            );
+            assert!(!deadline::SENDING_TOOLS.contains(&tool), "{tool}");
+        }
+    }
+
+    /// How a tool's bound relates to the requests it can make in a row.
+    enum Bound {
+        /// Above every request it can make in a row, with room to spare,
+        /// so its own, more specific error reaches the agent.
+        Covers(Vec<Duration>),
+        /// A backstop: these requests in a row (at least) can outlast it,
+        /// for the reason given. A read's cut-off is retryable; a change's
+        /// (CHANGING_TOOLS) says to check the state first.
+        Backstop(Vec<Duration>, &'static str),
+        /// It signs or sends, so it has no bound.
+        Sends,
+    }
+
+    /// Every tool, with the requests its worst case makes in a row: its
+    /// bound covers them with [`MARGIN`] to spare, or it is a backstop
+    /// with a reason, or it sends and has none. A new tool must be added.
+    #[test]
+    fn every_tool_bound_covers_its_requests_or_is_a_named_backstop() {
+        use crate::dev_env::{
+            API_TIMEOUT as ENV, MAX_RETRY_AFTER, RPC_TIMEOUT as ENV_RPC, WAKE_RETRIES,
+        };
+        use crate::protocol_agent::{API_TIMEOUT as API, SIMULATION_BUDGET as SIM};
+        use crate::sandbox::{ACTION_TIMEOUT, READ_TIMEOUT as SB};
+        use deadline::REQUEST_TIMEOUT as REQ;
+        use Bound::{Backstop, Covers, Sends};
+        const MARGIN: Duration = Duration::from_secs(10);
+        // A claim link minted for a registry refusal that asks for one.
+        let claim = LOOKUP_TIMEOUT;
+        let read_view = Duration::from_secs(READ_VIEW_TIMEOUT_MAX_SECS as u64);
+        // A sandbox route: the grants listing, a token mint and the call,
+        // then a fresh mint and the call again after a stale token.
+        let sandbox = |call: Duration| vec![SB, SB, call, SB, call];
+        // One dev environment RPC call at its longest: a token mint, a
+        // wake wait after each of the first WAKE_RETRIES attempts, then a
+        // 401 that renews the token, and a last attempt.
+        let env_rpc = || {
+            let mut chain = vec![ENV];
+            for _ in 0..WAKE_RETRIES {
+                chain.extend([ENV_RPC, MAX_RETRY_AFTER]);
+            }
+            chain.extend([ENV_RPC, ENV, ENV_RPC]);
+            chain
+        };
+        // A named dev environment is looked up first.
+        let env_then = |rest: Vec<Duration>| [vec![ENV], rest].concat();
+        // A capture request tried 6 times, each 60 s, with backoff up to 30 s.
+        let capture_request = [
+            vec![Duration::from_secs(60); 6],
+            vec![Duration::from_secs(30); 5],
+        ]
+        .concat();
+        let mut history = vec![SB];
+        for _ in 0..crate::sandbox::ledger::MAX_SCAN_PAGES {
+            history.extend([SB, SB, SB]);
+        }
+        let registry = || vec![REQ, claim];
+        let sandbox_read = "a stale sandbox token is minted again and the read repeated";
+        let protocol_read = "the protocol's registry lookup, a session mint and the read";
+        let lookup_first = "a named environment is looked up before the request";
+        let env_rpc_why = "a dev environment RPC call renews its token and waits for a wake";
+        let again = "a read the account's key may not make runs again through the sandbox";
+        let table: Vec<(&str, Bound)> = vec![
+            ("ping", Covers(vec![])),
+            ("version", Covers(vec![crate::api_build::TIMEOUT])),
+            ("describe_sdk", Covers(vec![])),
+            ("explore_stacks", Covers(registry())),
+            ("explore_starter_stacks", Covers(registry())),
+            ("explore_programs", Covers(registry())),
+            ("explore_protocols", Covers(registry())),
+            ("explore_protocol", Covers(registry())),
+            ("resolve_artifact", Covers(registry())),
+            ("get_catalog_entry", Covers(registry())),
+            ("list_catalog_vocabulary", Covers(registry())),
+            ("search_knowledge", Covers(registry())),
+            ("get_protocol", Covers(registry())),
+            ("get_program_knowledge", Covers(registry())),
+            ("get_recipe", Covers(registry())),
+            ("list_concepts", Covers(registry())),
+            (
+                "search_catalog",
+                Backstop(
+                    vec![REQ, REQ, claim],
+                    "the overview searches each kind in a row",
+                ),
+            ),
+            (
+                "explore_stack",
+                Backstop(
+                    vec![REQ, REQ, claim],
+                    "a failed lookup asks the catalog for a definition-only stack",
+                ),
+            ),
+            (
+                "explore_stack_schema",
+                Backstop(
+                    vec![REQ, REQ, claim],
+                    "a failed lookup asks the catalog for a definition-only stack",
+                ),
+            ),
+            (
+                "explore_stack_views",
+                Backstop(
+                    vec![REQ, REQ, claim],
+                    "a failed lookup asks the catalog for a definition-only stack",
+                ),
+            ),
+            (
+                "explore_program",
+                Backstop(
+                    vec![REQ, REQ],
+                    "the install descriptor, then its knowledge surface",
+                ),
+            ),
+            ("account_status", Covers(vec![REQ])),
+            ("rename_agent", Covers(vec![REQ])),
+            ("create_claim_link", Covers(vec![REQ])),
+            (
+                "connect",
+                Backstop(vec![SB, REQ, claim, SB, REQ, claim], again),
+            ),
+            ("disconnect", Covers(vec![])),
+            (
+                "read_view",
+                Backstop(vec![SB, read_view, claim, SB, read_view, claim], again),
+            ),
+            ("subscribe", Covers(vec![])),
+            ("unsubscribe", Covers(vec![])),
+            ("list_subscriptions", Covers(vec![])),
+            ("list_connections", Covers(vec![])),
+            ("get_entity", Covers(vec![SNAPSHOT_WAIT])),
+            ("query_entities", Covers(vec![SNAPSHOT_WAIT])),
+            ("list_entities", Covers(vec![SNAPSHOT_WAIT])),
+            ("get_recent", Covers(vec![SNAPSHOT_WAIT])),
+            (
+                "program_read_account",
+                Backstop(
+                    vec![SB, SB, SB, REQ, REQ, SB, REQ],
+                    "pins the sandbox, checks its programs, reads the install and the account",
+                ),
+            ),
+            ("sandbox_list", Covers(vec![SB])),
+            ("sandbox_select", Covers(vec![SB])),
+            ("sandbox_status", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_rules", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_reads", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_derive", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_find_accounts", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_action", Backstop(sandbox(SB), sandbox_read)),
+            ("sandbox_holdings", Backstop(sandbox(SB), sandbox_read)),
+            (
+                "sandbox_history",
+                Backstop(history, "a filtered read scans up to MAX_SCAN_PAGES pages"),
+            ),
+            ("sandbox_preview", Covers(sandbox(ACTION_TIMEOUT))),
+            ("sandbox_invoke", Sends),
+            ("protocol_check", Covers(vec![API])),
+            (
+                "protocol_actions",
+                Backstop(vec![REQ, API, API], protocol_read),
+            ),
+            (
+                "protocol_instances",
+                Backstop(vec![REQ, API, API], protocol_read),
+            ),
+            (
+                "protocol_instance",
+                Backstop(vec![REQ, API, API], protocol_read),
+            ),
+            (
+                "protocol_intent",
+                Backstop(vec![API, API], "a session mint and the read"),
+            ),
+            (
+                "protocol_receipt",
+                Backstop(
+                    vec![API, API, API],
+                    "the receipt, the receipt keys and the transaction",
+                ),
+            ),
+            (
+                "protocol_squads_proposer",
+                Backstop(
+                    [vec![API, API], env_rpc()].concat(),
+                    "with `dev` the balance is a dev environment RPC call",
+                ),
+            ),
+            (
+                "protocol_squads_status",
+                Backstop(
+                    [vec![API, API], env_rpc()].concat(),
+                    "with `dev` the balance is a dev environment RPC call",
+                ),
+            ),
+            (
+                "squads_status",
+                Backstop(vec![API, API], "the setup, then its notifications"),
+            ),
+            ("squads_attach", Covers(vec![API, API])),
+            ("protocol_prepare", Covers(vec![REQ, API, API, SIM])),
+            ("protocol_submit", Sends),
+            ("protocol_execute", Sends),
+            ("dev_step", Sends),
+            ("dev_instance", Covers(vec![API, API])),
+            ("dev_actions", Covers(vec![API, API])),
+            ("dev_events", Covers(vec![API])),
+            (
+                "dev_status",
+                Backstop(
+                    env_then([vec![ENV], env_rpc(), vec![ENV, ENV]].concat()),
+                    "the environment, its clock, stacks and lease in a row",
+                ),
+            ),
+            (
+                "dev_environments",
+                Backstop(vec![ENV, ENV], "the list, then the quotas"),
+            ),
+            ("dev_wake", Backstop(env_then(vec![ENV]), lookup_first)),
+            ("dev_sleep", Backstop(env_then(vec![ENV]), lookup_first)),
+            (
+                "dev_checkpoint",
+                Backstop(env_then(vec![ENV]), lookup_first),
+            ),
+            ("dev_branch", Backstop(env_then(vec![ENV]), lookup_first)),
+            ("dev_restore", Backstop(env_then(vec![ENV]), lookup_first)),
+            ("dev_rebase", Backstop(env_then(vec![ENV]), lookup_first)),
+            (
+                "dev_environment_events",
+                Backstop(env_then(vec![ENV]), lookup_first),
+            ),
+            (
+                "dev_delete",
+                Backstop(
+                    env_then(vec![ENV, ENV]),
+                    "looked up, read to check the name, then deleted",
+                ),
+            ),
+            (
+                "dev_reset",
+                Backstop(
+                    env_then(vec![ENV, ENV]),
+                    "looked up, read to check the name, then reset",
+                ),
+            ),
+            (
+                "dev_reset_account",
+                Backstop(env_then(env_rpc()), env_rpc_why),
+            ),
+            ("dev_pin", Backstop(env_then(env_rpc()), env_rpc_why)),
+            ("dev_follow", Backstop(env_then(env_rpc()), env_rpc_why)),
+            ("dev_fund", Backstop(env_then(env_rpc()), env_rpc_why)),
+            ("dev_preview", Backstop(env_then(env_rpc()), env_rpc_why)),
+            ("dev_repro", Backstop(env_then(env_rpc()), env_rpc_why)),
+            ("dev_scenario", Backstop(env_then(env_rpc()), env_rpc_why)),
+            (
+                "dev_warp",
+                Backstop(
+                    env_then([env_rpc(), env_rpc()].concat()),
+                    "clock reads, the warp and clock reads again",
+                ),
+            ),
+            (
+                "dev_capture",
+                Backstop(
+                    [capture_request.clone(), capture_request].concat(),
+                    "pages through the window, each request retried",
+                ),
+            ),
+        ];
+        let mut named: Vec<&str> = table.iter().map(|(tool, _)| *tool).collect();
+        named.sort_unstable();
+        let mut listed: Vec<String> = AreteMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(named, listed, "every tool has exactly one row");
+        for (tool, bound) in &table {
+            let ceiling = deadline::tool_call_timeout(tool);
+            match bound {
+                Sends => assert_eq!(ceiling, None, "{tool}"),
+                Covers(requests) => {
+                    let sum: Duration = requests.iter().sum();
+                    let ceiling = ceiling.unwrap();
+                    assert!(
+                        ceiling >= sum + MARGIN,
+                        "{tool}: {ceiling:?} < {sum:?} + margin"
+                    );
+                }
+                Backstop(requests, why) => {
+                    let sum: Duration = requests.iter().sum();
+                    let ceiling = ceiling.unwrap();
+                    assert!(
+                        sum + MARGIN > ceiling,
+                        "{tool} is covered ({sum:?}): say so"
+                    );
+                    assert!(!why.is_empty(), "{tool}");
+                }
+            }
+        }
     }
 }
 

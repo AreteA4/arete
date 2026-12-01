@@ -34,7 +34,10 @@ At most 32 requests are passed on whose reply is not yet written: the next
 ones wait, neither refused nor run, until a reply is written or a request
 cancelled. That limits the requests in flight for a client that does read,
 too: with 32 slow calls in flight the next request, a `ping` included, waits
-until one of them is answered or cancelled. While they wait the server
+until one of them is answered or cancelled. No tool call waits on the
+network forever (see [Deadlines](#deadlines)), so a stalled API or stack is
+answered with an error and the request gives back its place among those 32.
+While they wait the server
 still reads stdin, so a cancellation, or any other message of up to 64 KiB
 that is not a request, is acted on at once, and a request cancelled while
 it waits is dropped unanswered; once 64 KiB of requests wait it decodes no
@@ -217,6 +220,89 @@ then `subscribe`, then queries the cache via `get_entity` / `list_entities` /
 | Account | `account_status`, `rename_agent`, `create_claim_link` | Agent key resolved automatically; sent only to Arete origins |
 | Health | `ping` | None |
 
+### Deadlines
+
+No tool call waits on the network forever. Two bounds apply:
+
+- **Each request.** A registry, catalog, knowledge or account request, and
+  opening a stack connection with `connect`, fails after 30 s (the CLI's
+  default), with connecting, TLS, headers and the whole body counted
+  together. The error is a JSON-RPC error whose message reads
+  `request to <origin> timed out after 30s`, or for `connect`
+  `opening the connection to <origin> did not finish within 30s`,
+  whichever step of opening it stalled (the origin only: no path, query or
+  key), and whose `data` is
+  `{"code": "request-timeout", "retryable": true}`. The account writes
+  `rename_agent` and `create_claim_link` may have been applied before
+  their reply stalled, so theirs carries `"retryable": false` and adds what
+  to check with `account_status` (`display_name`, `claimState`) before
+  running them again. Every other request these bounds cover is safe to
+  repeat: a read, or the short-lived stream token `connect` mints.
+  Lookups that only add context keep their 2 s bound, including the claim
+  link a read tool mints when the API asks for one. The other clients keep
+  their own: Program Read 30 s, sandbox reads 30 s and actions 90 s,
+  protocol API and RPC 60 s each (simulating a prepared step 60 s as a
+  whole), cloud dev environments 150 s, `read_view` its `timeout_secs`.
+- **Each tool call.** A call as a whole, however many requests it makes,
+  fails after its tool's bound (tools that sign or send have none, see
+  below) with `<tool> did not finish within <bound>` and
+  `{"code": "tool-timeout", "retryable": true}` (`false` for tools that
+  change something, see below). The bound is 60 s, except
+  where a tool's own waits are longer: `read_view` 90 s; `sandbox_preview`
+  300 s, `protocol_prepare` 240 s and `squads_attach` 150 s (each above the
+  requests it can make in a row); other `sandbox_*`, `protocol_*` and
+  `squads_*` tools 120 s; `dev_*` 300 s; `dev_capture` and `dev_scenario`
+  15 minutes (use `a4 dev capture` for larger captures). For some tools the
+  bound is only a backstop: a read that pages, or is tried again through a
+  sandbox, and a dev environment request that renews its token and waits
+  for the environment to wake can together outlast it, and are then cut
+  off by it.
+  Of the tools that change something, the bound can cut off the `dev_*`
+  tools that change an environment, with the change in flight: that
+  timeout reads `<tool> did not finish within <bound>; its change may have
+  been made, so check the state before running it again` and carries
+  `"retryable": false`. `protocol_prepare`, `squads_attach`, `rename_agent`
+  and `create_claim_link` are answered before their bound, by their own
+  request timeouts: the two account writes with the `request-timeout`
+  error above (`"retryable": false`), `protocol_prepare` and
+  `squads_attach` with the error of the request that stalled.
+- **Tools that sign or send.** `sandbox_invoke`, `protocol_submit`,
+  `protocol_execute` and `dev_step` have no tool bound, so an action in
+  flight is never cut off with a retryable error; each of their requests
+  and waits is bounded as above. `sandbox_invoke` answers with the
+  idempotency key it ran under, and a timed-out action says to look it up
+  with `sandbox_action` rather than run it under a new key. Once
+  `protocol_submit` or `protocol_execute` has submitted, the settle wait
+  (`timeoutSeconds`) gives each status read only the time left; a read
+  that fails, times out, is refused (its status and a short body) or whose
+  body breaks off or stalls after the headers (its status) ends the wait
+  with `executionId`, `settled: false`, the last state read, the failure in
+  `pollError` and a `next` that says to read it with `protocol_intent` and
+  not resubmit, while a 5xx, 408 or 429 (whether or not its body arrives
+  whole), or a complete 2xx that names no state (a proxy's page), is read
+  again until the wait ends, keeping the last state and noting it in
+  `pollError`. A submit request that fails in transit
+  answers with that request's error, and the submit may still have been
+  taken. `dev_step` reports a failed status read after
+  its submit with the execution id and "do not resubmit"; a submit request
+  it loses in transit is reported as `Submit of '<step>' failed`, so check
+  the environment's state before running that step again.
+  A `protocol_submit` or `protocol_execute` result for a submitted
+  execution that is over the 512 KiB tool-result cap (a long transaction
+  list or simulation summary) is not refused for its size: it answers with
+  `executionId`, `state`, `settled`, `pollError` when the status read
+  failed, `next` and a `note` saying the rest was left out. `protocol_intent`
+  then returns the execution's state and each transaction's index, state
+  and signature: an intent over the cap, like a `dev_step` result over it,
+  keeps its fields that are not lists or objects (and `wallet`), each
+  transaction's `index`, `state` and `signature`, and a `note`, with the
+  other per-transaction details left out. The simulation summary is not
+  kept. In these compact answers a value that is itself over 1 KiB (a
+  `state`, say) is left out and the transactions are listed only up to
+  256 KiB of rows, as the `note` says; an answer still over the cap keeps
+  only `executionId`, `settled` for a submit, and a `note` that says not to
+  send the transactions again.
+
 ### Which tools are listed
 
 At startup `a4 mcp` asks the Arete API which command groups the account may
@@ -317,7 +403,9 @@ descriptor tools return the registry's sign-in error.
 Summaries, sections, views and operations are cut from the full descriptor on
 the client (`arete_mcp::descriptor`, shared with `a4 explore`). `full: true`
 bodies are the registry's JSON, passed through unchanged. Any tool result over
-512 KB is refused rather than truncated. Install descriptors are read up to
+512 KB is refused rather than truncated, except that of an execution
+`protocol_submit` or `protocol_execute` has submitted (see
+[Deadlines](#deadlines)). Install descriptors are read up to
 8 MB so the summary, views and WebSocket URL of a stack with large programs
 still come back; only `full: true` on such a descriptor is refused, with the
 arguments that return less. Past 8 MB, `explore_stack_schema` still lists the

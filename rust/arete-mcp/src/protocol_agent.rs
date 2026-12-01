@@ -40,6 +40,11 @@ pub const ENV_RPC_URL: &str = "ARETE_MCP_RPC_URL";
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait a caller may ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
+/// How long one request to the protocol API or an RPC may take.
+pub const API_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long simulating a prepared step may take as a whole, however many
+/// transactions it has: past it the rest are summarized unsimulated.
+pub const SIMULATION_BUDGET: Duration = Duration::from_secs(60);
 
 /// An argument the caller must fix.
 #[derive(Debug)]
@@ -105,6 +110,17 @@ struct HostedOverride {
     key: String,
 }
 
+/// What the process decides about dev targets, for tests: they give it
+/// here instead of changing the environment or the working directory.
+#[derive(Clone)]
+struct DevOverride {
+    /// The key dev environments are opened with, not the a4 login's.
+    key: String,
+    /// `ARETE_ENVIRONMENT=dev` with this as the working directory; `None`
+    /// is the variable unset.
+    ambient: Option<PathBuf>,
+}
+
 /// State shared by the protocol tools.
 #[derive(Clone)]
 pub struct ProtocolAgent {
@@ -112,22 +128,27 @@ pub struct ProtocolAgent {
     registry: RegistryClient,
     signer: Option<Arc<LocalSigner>>,
     hosted: Option<HostedOverride>,
+    dev: Option<DevOverride>,
     executions: Arc<DashMap<String, Remembered>>,
     instances: Arc<DashMap<String, Remembered>>,
+    /// How long simulating a prepared step may take as a whole.
+    simulation_budget: Duration,
 }
 
 impl ProtocolAgent {
     pub fn new(signer: Option<LocalSigner>) -> Self {
         Self {
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
+                .timeout(API_TIMEOUT)
                 .build()
                 .unwrap_or_default(),
             registry: RegistryClient::new(),
             signer: signer.map(Arc::new),
             hosted: None,
+            dev: None,
             executions: Arc::new(DashMap::new()),
             instances: Arc::new(DashMap::new()),
+            simulation_budget: SIMULATION_BUDGET,
         }
     }
 
@@ -146,16 +167,46 @@ impl ProtocolAgent {
         self.signer.as_deref()
     }
 
+    /// Open dev environments with `key`, and select dev targets as with
+    /// `ARETE_ENVIRONMENT=dev` in the directory `ambient` (`None`: as with
+    /// the variable unset), instead of reading either from the process.
+    pub fn with_dev(mut self, key: &str, ambient: Option<&Path>) -> Self {
+        self.dev = Some(DevOverride {
+            key: key.to_string(),
+            ambient: ambient.map(Path::to_path_buf),
+        });
+        self
+    }
+
+    /// The dev project the process selects for a call that names no
+    /// target: with `ARETE_ENVIRONMENT=dev`, the one found from the working
+    /// directory (`Some(None)`).
+    fn ambient_dev(&self) -> Result<Option<Option<PathBuf>>> {
+        match &self.dev {
+            Some(dev) => Ok(dev.ambient.clone().map(Some)),
+            None => Ok(crate::dev::environment_is_dev()?.then_some(None)),
+        }
+    }
+
+    /// The API a call goes to. `project` or `dev` on the call decide it.
+    /// Without them, a remembered execution or instance goes back to the
+    /// dev project it was resolved to, ahead of what the process selects
+    /// (`ARETE_ENVIRONMENT=dev`: the working directory's project), so a
+    /// read by id reaches the target its submit was sent to.
     fn target(&self, args: &TargetArgs, remembered: Option<&Remembered>) -> Result<Target> {
-        // ARETE_ENVIRONMENT=dev targets the `a4 dev` session, as `dev` does.
-        let dev = args.dev || crate::dev::environment_is_dev()?;
-        let dev_project = match (&args.project, dev) {
+        let ambient = if args.dev { None } else { self.ambient_dev()? };
+        let dev_project = match (&args.project, args.dev) {
             (Some(project), _) => Some(Some(PathBuf::from(project))),
             (None, true) => Some(None),
-            (None, false) => remembered.and_then(|r| r.dev_project.clone()).map(Some),
+            (None, false) => remembered
+                .and_then(|r| r.dev_project.clone())
+                .map(Some)
+                .or(ambient),
         };
         if let Some(project) = dev_project {
-            let client = DevProject::discover(project.as_deref()).and_then(DevClient::open)?;
+            let key = self.dev.as_ref().map(|dev| dev.key.as_str());
+            let client = DevProject::discover(project.as_deref())
+                .and_then(|project| DevClient::open_with_key(project, key))?;
             return Ok(Target {
                 api: client.api(),
                 cluster: "dev",
@@ -215,6 +266,10 @@ impl ProtocolAgent {
         })
     }
 
+    /// The deployment a call names. `deployment` on the call decides it.
+    /// A call that names no target of its own (`dev`, `project`,
+    /// `protocol`) keeps the deployment its execution or instance was
+    /// resolved to, which need not be its dev project's own.
     async fn deployment(
         &self,
         target: &Target,
@@ -224,14 +279,16 @@ impl ProtocolAgent {
         if let Some(deployment) = args.deployment.as_deref().filter(|d| !d.is_empty()) {
             return Ok(deployment.to_string());
         }
+        let protocol = args.protocol.as_deref().filter(|p| !p.is_empty());
+        let names_target = args.dev || args.project.is_some() || protocol.is_some();
+        if let Some(remembered) = remembered.filter(|_| !names_target) {
+            return Ok(remembered.deployment.clone());
+        }
         if let Some(dev) = &target.dev {
             return dev.deployment().map(str::to_string);
         }
-        if let Some(protocol) = args.protocol.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(protocol) = protocol {
             return self.protocol_deployment(protocol).await;
-        }
-        if let Some(remembered) = remembered {
-            return Ok(remembered.deployment.clone());
         }
         Err(invalid(
             "Pass `deployment` (a deployment id) or `protocol` (a package reference such as `token-raise`), or `dev: true` for the a4 dev session.",
@@ -533,7 +590,7 @@ impl ProtocolAgent {
         let rpc = target
             .rpc_url
             .as_deref()
-            .map(|url| Rpc::new(self.http.clone(), url));
+            .map(|url| Rpc::new(self.http.clone(), url).within(self.simulation_budget));
         let summary = prepared_summary::summarize(&prepared, wallet, rpc.as_ref()).await?;
         let execution_id = prepared["intent"]["executionId"]
             .as_str()
@@ -671,6 +728,17 @@ impl ProtocolAgent {
     ) -> Result<Value> {
         let token = target.api.token(deployment, &TRANSACTION_SCOPES).await?;
         let submitted = target.api.submit(&token, execution_id, signed).await?;
+        // An execution prepared outside this session has no entry yet: keep
+        // the target this submit was sent to, so reading it afterwards with
+        // only its id reaches the same deployment. What a prepare here
+        // remembered (its step, instance and wallet too) is left as it is.
+        self.executions
+            .entry(execution_id.to_string())
+            .or_insert_with(|| Remembered {
+                dev_project: target.dev.as_ref().map(|dev| dev.project.root.clone()),
+                deployment: deployment.to_string(),
+                ..Remembered::default()
+            });
         let waited = if wait.unwrap_or(true) {
             target
                 .api
@@ -685,6 +753,7 @@ impl ProtocolAgent {
             crate::protocol_api::Settled {
                 settled: crate::protocol_api::is_final(&submitted),
                 state: submitted,
+                poll_error: None,
             }
         };
         let intent = waited.state;
@@ -702,6 +771,9 @@ impl ProtocolAgent {
         });
         if let Some(url) = intent.get("receiptUrl").filter(|url| url.is_string()) {
             result["receiptUrl"] = url.clone();
+        }
+        if let Some(error) = waited.poll_error {
+            result["pollError"] = json!(error);
         }
         if !waited.settled {
             result["next"] =
@@ -836,10 +908,15 @@ impl ProtocolAgent {
             }))
             .send()
             .await
-            .context("The RPC is unreachable")?
+            .map_err(|error| anyhow!("The RPC is unreachable: {}", error.without_url()))?
             .json()
             .await
-            .context("The RPC returned a body that is not JSON")?;
+            .map_err(|error| {
+                anyhow!(
+                    "The RPC returned a body that is not JSON: {}",
+                    error.without_url()
+                )
+            })?;
         if let Some(error) = response.get("error") {
             bail!("getTransaction failed: {error}");
         }
@@ -1173,10 +1250,15 @@ async fn rpc_call(http: &reqwest::Client, url: &str, method: &str, params: Value
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
         .send()
         .await
-        .context("The RPC is unreachable")?
+        .map_err(|error| anyhow!("The RPC is unreachable: {}", error.without_url()))?
         .json()
         .await
-        .context("The RPC returned a body that is not JSON")?;
+        .map_err(|error| {
+            anyhow!(
+                "The RPC returned a body that is not JSON: {}",
+                error.without_url()
+            )
+        })?;
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         bail!("{method} failed: {error}");
     }
