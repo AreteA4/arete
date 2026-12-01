@@ -270,8 +270,13 @@ No tool call waits on the network forever. Two bounds apply:
   `protocol_execute` and `dev_step` have no tool bound, so an action in
   flight is never cut off with a retryable error; each of their requests
   and waits is bounded as above. `sandbox_invoke` answers with the
-  idempotency key it ran under, and a timed-out action says to look it up
-  with `sandbox_action` rather than run it under a new key. Once
+  idempotency key it ran under (one is generated when the call gives
+  none); a timed-out action, or one a gateway answered with a 5xx, 408 or
+  429, is retryable only under that key, and says to look it up with
+  `sandbox_action` rather than run it under a new key.
+  What a `protocol_submit` or `protocol_execute` submit whose answer is
+  lost does, and what calling either again does, is in
+  [the next section](#protocol_execute-and-protocol_submit-idempotency-and-recovery). Once
   `protocol_submit` or `protocol_execute` has submitted, the settle wait
   (`timeoutSeconds`) gives each status read only the time left; a read
   that fails, times out, is refused (its status and a short body) or whose
@@ -281,12 +286,7 @@ No tool call waits on the network forever. Two bounds apply:
   not resubmit, while a 5xx, 408 or 429 (whether or not its body arrives
   whole), or a complete 2xx that names no state (a proxy's page), is read
   again until the wait ends, keeping the last state and noting it in
-  `pollError`. A submit request that fails in transit
-  answers with that request's error, and the submit may still have been
-  taken. `dev_step` reports a failed status read after
-  its submit with the execution id and "do not resubmit"; a submit request
-  it loses in transit is reported as `Submit of '<step>' failed`, so check
-  the environment's state before running that step again.
+  `pollError`.
   A `protocol_submit` or `protocol_execute` result for a submitted
   execution that is over the 512 KiB tool-result cap (a long transaction
   list or simulation summary) is not refused for its size: it answers with
@@ -302,6 +302,214 @@ No tool call waits on the network forever. Two bounds apply:
   256 KiB of rows, as the `note` says; an answer still over the cap keeps
   only `executionId`, `settled` for a submit, and a `note` that says not to
   send the transactions again.
+  `dev_step` settles any answer to its submit that is not a 2xx (a 4xx
+  included), a 2xx that names no state for its execution or whose body
+  cannot be read to its end, and a submit request that fails in transit,
+  the same
+  way: taken, the step completes; otherwise its error says why the read
+  did not settle it and to check the outcome of the execution's
+  transactions before running the step again: only a read that shows every
+  one of them failed makes a new run safe (not `completed`, and not
+  `expired` alone).
+  It reports a failed status read after its submit with the execution id
+  and "do not resubmit"; a submit request it loses in transit is reported
+  as `Submit of '<step>' failed`, so check the environment's state before
+  running that step again.
+
+### protocol_execute and protocol_submit: idempotency and recovery
+
+This is the contract for when calling one of these tools again sends a
+second transaction. In short: while the server remembers a run (in flight,
+unsettled, or held for 10 minutes to 1 hour after it finished), a retry
+does not send the step again; only a call that says so, with a new
+`idempotencyKey`, does. After the hold a matching call runs the step
+again, so read the execution with `protocol_intent` first. It holds
+within one `a4 mcp` session.
+
+**Terms.**
+
+- A _step call_ is one (deployment, instance, step, signer).
+- An _operation_ is one intended run of a step call. Its identity is the
+  `idempotencyKey` the `protocol_execute` call passes (1-128 characters),
+  or, when it passes none, the step's `args`. Every `protocol_execute`
+  result, and its `submit-outcome-unknown` error, carries the
+  `idempotencyKey` the operation ran under: the caller's, or one generated
+  for a call that passed none.
+- _Matching._ A call with a key matches only the remembered run with that
+  key. A call without a key matches a remembered run with the same `args`,
+  whatever key that run had; when several do, the last one made. So leaving
+  the key out of a retry is safe while the run is remembered (it replays),
+  and until its hold ends only a deliberately new key sends the step
+  again. A key that already names a
+  run of the step call with other `args` is refused before anything is
+  prepared, with `{"code": "idempotency-key-reused", "retryable": false}`.
+
+**What the server remembers for a step call.**
+
+1. _Active: at most one run in flight or unsettled._ The step call is
+   reserved before anything is funded, prepared or signed.
+   - While a call is running it (_in flight_), a call that matches it, or
+     that matches no held run, is refused with `{"code": "step-in-flight",
+     "retryable": false, "executionId": ...}` (the running execution, once
+     prepared), and nothing is prepared or signed for it.
+   - Once that call has ended without a final state (`settled: false`, or
+     a `submit-outcome-unknown` error) the run is _unsettled_. A matching
+     call answers for its execution: it reads it, sends the same signed
+     transactions again only while it is still `prepared`, waits, and says
+     so in `note`. A call that matches neither it nor a held run is
+     refused with `{"code": "step-unsettled", "retryable": false,
+     "executionId": ...}`.
+   - A call that ends before it signs (a policy refusal, a guard
+     rejection, an error), and one whose signed transactions were never
+     sent in a POST (the session mint failed), leaves nothing active. Once
+     they were sent in a POST, only an answer that shows the execution
+     final frees the step: no other answer to that POST does, whatever
+     its status and body (point 4), and the run stays.
+2. _Held: finished runs, each until its hold ends._ They are kept apart
+   from the active run, one entry per finished execution. Nothing that
+   happens to another operation removes or shortens a held run: not a run
+   with other `args` that signs, ends as an unknown submit, fails at the session mint,
+   expires, is rejected, fails on chain or completes.
+   - A run is held when its execution ended `completed`. It is also held
+     when it ended `chain_failed`, `expired` or `rejected` and any of its
+     transactions is not reported failed on chain: a multi-transaction
+     step whose first transfer confirmed and whose second failed ends
+     `chain_failed`, and an `expired` execution can still land. Running
+     either again from a fresh prepare could repeat a transfer.
+   - A run is not held, so a matching call prepares and sends again, only
+     when the final status has exactly one row for each `index` prepare
+     gave the run's transactions, each reported failed on chain (a
+     transaction `state` of `failed` or `chain_failed`), and no other row.
+     The indices are the ones in the prepare answer, not positions in the
+     list. Nothing else counts: not `expired`, `unknown` or `sent`, not a
+     missing `signature`, not a transaction left out of the list, a row
+     repeated (even beside a complete list), a row with an `index` prepare
+     did not give, or a row without one.
+   - The hold lasts until the execution's `expiresAt`, but at least 10
+     minutes and at most 1 hour after the run finished. It is measured on
+     the monotonic clock; wall-clock times appear only in the answer.
+   - A matching call during the hold is answered from memory and nothing
+     is read, prepared, signed or sent. The answer is what the run
+     answered (`executionId`, `state`, the per-transaction `transactions`,
+     `summary`) plus `replayed: true`, `finishedAt`, `heldUntil` and a
+     `note` that says how to run the step again on purpose: pass a new
+     `idempotencyKey`. For a held run that did not complete, the `note`
+     names the transactions not reported failed on chain, says not to run
+     the step again as it is, and to pass a new key only after checking
+     that they did not land. After the hold a matching call runs the step
+     again, and the `note` says so.
+   - Held runs whose hold has ended are forgotten at the next
+     `protocol_execute`, `protocol_submit` or `protocol_intent` call, so
+     the server holds at most one entry per execution that finished within
+     the last hour.
+3. _One reconciliation._ `protocol_execute` (when it settles or answers
+   for an unsettled run), `protocol_submit` and `protocol_intent` all read
+   an execution's state, and the state each of them ends with is
+   reconciled the same way (the polls inside a settle wait are not). It
+   touches only the active run that signed that execution for that
+   deployment, and only on an answer whose `executionId` is exactly the
+   execution that was asked for. An answer that names another execution,
+   or a state and no execution, is evidence about nothing: as a submit's
+   answer it is an unknown outcome, as a poll it is read again, and
+   `protocol_intent` fails saying which execution the answer named. A
+   final state ends the run: it becomes held, or is cleared,
+   by the rule above, and the step call is free. Nothing else ends a run:
+   a read that fails says nothing about what the API took, and a `404`
+   never frees a run, whoever answers it and whenever. So after
+   `settled: false`, reading the execution with `protocol_intent` until it
+   is final frees the step for other `args`, and so does `protocol_submit`
+   with its signed transactions.
+4. _Unknown submit outcomes._ A submit that fails in transit, times out,
+   or is answered with anything but a 2xx whatever its body (a 4xx and a
+   `code` included: a gateway can answer a 404 for a POST the API took,
+   and a retry of that POST can meet a conflict),
+   or 2xx with a body that cannot be read to its end or names no intent
+   state for this execution, may still have been taken, with `wait: true` as with
+   `wait: false`. One read settles it: if the read shows the API took the
+   transactions, the call goes on as submitted; otherwise (the read shows
+   it still `prepared`, fails, is a 404 or answers for another execution)
+   the outcome is unknown, the step stays reserved, and it
+   fails with `{"code": "submit-outcome-unknown", "retryable": false,
+   "executionId": ..., "deploymentId": ..., "expiresAt": ...}`, for an
+   execution in an `a4 dev` project also its `project`, and from
+   `protocol_execute` also the `signedTransactions` it signed and the
+   `idempotencyKey`. A read that shows the execution `prepared` does not
+   rule out that it was taken, so do not prepare and sign the step again.
+   Resending the same signed transactions with `protocol_submit` is always
+   safe (the chain takes a signed transaction once). Running the step
+   again needs a new `idempotencyKey`, and only after checking that the
+   earlier execution's transactions did not land: `expired` alone does not
+   show that. An answer that says `"submissionState": "not_submitted"` is
+   no exception: it speaks for one request, and a retried copy of the POST
+   can be answered that way while the original is taken. The error's
+   message names the execution, its deployment and, when it is in one,
+   its `a4 dev` project
+   too. `protocol_submit` called again for
+   an execution this server sent reads it first: taken, the call waits on
+   it and sends nothing; unreadable, nothing is sent; only while it is
+   still `prepared` are the transactions sent again.
+
+**What survives what.**
+
+- _A host that cancels a call or gives up on it_ (`notifications/cancelled`,
+  or its own timeout): everything. The call keeps running and its result
+  is remembered, though its answer is lost. A retry while it runs gets
+  `step-in-flight` with the execution to read; a retry after it finished
+  is answered from memory.
+- _A restart of `a4 mcp`_: nothing. The server then knows of no run, so a
+  `protocol_execute` would prepare and sign a new execution. After a
+  restart, follow what the last answer or error said: for an unsettled or
+  unknown execution, resend the same signed transactions with
+  `protocol_submit` (the error's `deploymentId` names where), which is
+  always safe. The server also forgets which `a4 dev` project an execution
+  is in: for one, pass the same `dev` or `project` as the original call
+  (the error's `project`) on every read and resend. Run the step again
+  only after checking that the
+  earlier execution's transactions did not land.
+
+**Limits.**
+
+- The signed transactions of an unknown submit travel in the JSON-RPC
+  error's `data`. A host may show the model only the error's message,
+  which names the execution, its deployment and, when it is in one, its
+  `a4 dev` project, but not the bytes; without them, recovery after a
+  restart is the chain check above.
+- After a hold ends the run is forgotten, and a matching call, with or
+  without its key, runs the step again.
+- A run whose execution can no longer be read stays unsettled, since no
+  `404` frees it: the API answers `404` for any execution the session may
+  not read, and a gateway can answer one too. While that read fails,
+  `protocol_submit` for an execution that session sent sends nothing
+  (point 4). To get out, check the transactions' signatures on chain. To
+  run the step again: only if none landed and none can still land
+  (`expired` alone does not show that), restart `a4 mcp`, then run it. To
+  send the same signed transactions again instead, if you have them (they
+  cannot land twice): restart `a4 mcp`, then resend them with
+  `protocol_submit`, with the same `dev` or `project` as the original call
+  when the execution is in an `a4 dev` project (a restart forgets it).
+  Reads are matched by deployment id and execution id, the
+  answer's own `executionId` included.
+- A submit the API refused is an unknown outcome like any other, whatever
+  its answer says (`"submissionState": "not_submitted"` included): the run
+  stays unsettled, and the error carries the status and a short body of
+  the answer, so a real refusal (a bad signature, say) keeps the step
+  reserved until a read shows the execution final, and then holds it
+  unless every transaction is reported failed. Pass a new
+  `idempotencyKey` once you know nothing landed.
+- An unsettled run stays until a read shows its execution final: one
+  entry per step call left `settled: false` and never read again. Only a
+  restart drops it otherwise.
+- Whether a failed run is freed rests on the final status listing exactly
+  one row reported failed on chain for every `index` prepare gave, and
+  nothing else; a status that leaves one out, repeats a row or lists one
+  without an `index` holds the run, and so does every final status of a
+  run whose prepare gave a transaction no `index` or two the same one.
+- A first call without a key, retried with a key once it has finished,
+  is a new operation and sends the step again.
+
+`dev_step` is outside this contract: it settles a submit whose answer is
+lost with one read, as above, but keeps no run and takes no
+`idempotencyKey`.
 
 ### Which tools are listed
 
@@ -726,7 +934,11 @@ or a package reference `protocol`; `dev: true` targets the project's dev deploym
   `ARETE_MCP_SIGNER_CONFIG` names): prepares, checks the signer's policy
   (`deployments`, `maxSolPerTransaction`, optional `programs`,
   `maxTokenAmounts`, `clusters`), signs, submits and waits. A refusal names
-  the rule. The keypair never appears in output, errors or logs. The caps
+  the rule. While a run is in flight, unsettled or held, a retry does not
+  send the step again, and only a new
+  `idempotencyKey` runs it again, within one `a4 mcp` session (see
+  [idempotency and recovery](#protocol_execute-and-protocol_submit-idempotency-and-recovery)).
+  The keypair never appears in output, errors or logs. The caps
   hold per transaction and in total over the step; a transaction that uses
   an account an earlier transaction of the step writes is refused, since it
   is simulated against state from before that write. `programs` covers CPI

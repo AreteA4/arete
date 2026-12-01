@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -28,7 +28,9 @@ use serde_json::{json, Value};
 use crate::credentials;
 use crate::dev::{DevClient, DevProject};
 use crate::prepared_summary::{self, decode_transaction, Rpc};
-use crate::protocol_api::{PrepareRequest, Prepared, ProtocolApi, TRANSACTION_SCOPES};
+use crate::protocol_api::{
+    PrepareRequest, Prepared, ProtocolApi, SubmitUnknown, TRANSACTION_SCOPES,
+};
 use crate::registry::RegistryClient;
 use crate::signer::{LocalSigner, Refusal};
 
@@ -45,6 +47,12 @@ pub const API_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long simulating a prepared step may take as a whole, however many
 /// transactions it has: past it the rest are summarized unsimulated.
 pub const SIMULATION_BUDGET: Duration = Duration::from_secs(60);
+/// How long a finished `protocol_execute` run is held, answering a matching
+/// call from memory: until its `expiresAt`, but at least the first and at
+/// most the second after it finished. Intents live about a minute while
+/// the settle wait runs up to two, so a run often finishes near or after
+/// its `expiresAt`.
+const HOLD: (Duration, Duration) = (Duration::from_secs(10 * 60), Duration::from_secs(60 * 60));
 
 /// An argument the caller must fix.
 #[derive(Debug)]
@@ -82,6 +90,494 @@ struct Remembered {
     step: Option<String>,
     instance: Option<String>,
     wallet: Option<String>,
+    /// Whether this server has sent the execution's submit.
+    sent: bool,
+    /// The intent's `expiresAt`, from its prepare.
+    expires_at: Option<Value>,
+}
+
+/// A submit whose outcome is unknown: it failed in transit, or was answered
+/// with anything but a 2xx that names its execution taken, and one read
+/// did not show the API took the
+/// transactions. A read that shows the execution `prepared` does not rule
+/// that out, so the safe way on is the same signed bytes again, which
+/// cannot land twice. Neither a 404 nor `expired` makes a new run of the
+/// step safe: neither shows that the transactions did not land.
+#[derive(Debug)]
+pub struct MaybeSubmitted {
+    pub execution_id: String,
+    cause: String,
+    /// The intent's `expiresAt`, when known.
+    pub expires_at: Option<Value>,
+    /// The deployment it was submitted to, for protocol_submit after a
+    /// restart.
+    pub deployment_id: Option<String>,
+    /// The `a4 dev` project the execution is in, when it is in one. A
+    /// restart forgets it, so this is the `project` to pass on every call
+    /// about the execution afterwards.
+    pub project: Option<PathBuf>,
+    /// The signed transactions, when the agent did not pass them itself
+    /// (`protocol_execute` signed them).
+    pub signed: Option<Vec<String>>,
+    /// The key the operation ran under (`protocol_execute` only).
+    pub idempotency_key: Option<String>,
+}
+
+impl std::fmt::Display for MaybeSubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. Execution {}{} may have been submitted, even if protocol_intent shows it \
+             `prepared`. Do not prepare and sign the step again: resend the same signed \
+             transactions with protocol_submit{}, which is always safe (the chain takes a \
+             signed transaction once){}. Run the step again only after checking that this \
+             execution's transactions did not land: `expired` alone does not show that.",
+            self.cause,
+            self.execution_id,
+            match &self.deployment_id {
+                Some(deployment) => format!(" on deployment {deployment}"),
+                None => String::new(),
+            },
+            if self.signed.is_some() {
+                " (`signedTransactions` in this error's data)"
+            } else {
+                ""
+            },
+            match &self.expires_at {
+                Some(at) => format!(" (expiresAt {})", shown(at)),
+                None => String::new(),
+            }
+        )?;
+        // For every caller, a direct protocol_submit included: a resend
+        // through this session repeats the read that failed.
+        write!(
+            f,
+            " In this a4 mcp session, protocol_submit for an execution the session already \
+             sent reads it first and sends nothing when that read fails. When the execution \
+             cannot be read, check the transactions' signatures on chain; to send the same \
+             signed transactions again (they cannot land twice), restart a4 mcp, then resend \
+             them with protocol_submit."
+        )?;
+        f.write_str(&dev_selector(self.project.as_deref()))?;
+        if self.signed.is_some() {
+            write!(
+                f,
+                " Running protocol_execute again for this step with the same args or the same \
+                 `idempotencyKey` resends them itself, and a new run needs a new \
+                 `idempotencyKey`; restarting a4 mcp clears that guard: after a restart, a \
+                 run would prepare and sign a new execution. While the execution cannot be \
+                 read the step stays reserved (a 404 never frees it): to run the step again, \
+                 only if none landed and none can still land, restart a4 mcp, then run it."
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What to pass after a restart to reach an execution in an `a4 dev`
+/// project (`project`, the project's root). Within a session a call by id
+/// goes back to the project its execution was resolved to; a restart
+/// forgets that, so the call has to name the project again.
+fn dev_selector(project: Option<&Path>) -> String {
+    match project {
+        Some(root) => format!(
+            " This execution is in the a4 dev project at {root}, which a restart of a4 mcp \
+             forgets: after one, pass `project: \"{root}\"` (or `dev: true`, if the original \
+             call did) on every call about it (protocol_intent, protocol_submit, \
+             protocol_execute).",
+            root = root.display()
+        ),
+        None => String::new(),
+    }
+}
+
+impl std::error::Error for MaybeSubmitted {}
+
+/// A `protocol_execute` refused before anything was prepared or signed:
+/// the step call is running or has not settled, or the call's
+/// `idempotencyKey` already names a run with other args.
+#[derive(Debug)]
+pub struct StepBusy {
+    /// `step-in-flight`, `step-unsettled` or `idempotency-key-reused`.
+    pub code: &'static str,
+    pub execution_id: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for StepBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StepBusy {}
+
+/// The run a step call (deployment, instance, step and signer) has in
+/// flight or unsettled in this session: at most one.
+#[derive(Debug, Clone)]
+struct ActiveRun {
+    /// The reservation that made or resumed it, so that a call frees only
+    /// its own.
+    id: u64,
+    /// A call is running it; otherwise it is unsettled.
+    running: bool,
+    /// The operation's `idempotencyKey`, generated when its call gave none.
+    key: String,
+    /// The step args it runs with.
+    args: Value,
+    deployment: String,
+    /// Its execution, once prepared.
+    execution_id: Option<String>,
+    /// Its prepare summary, once prepared.
+    summary: Option<Value>,
+    /// Its signed transactions, once signed. From then on they may have
+    /// been sent, so the run stays, unsettled, when its call ends.
+    signed: Option<Vec<String>>,
+    /// The `index` prepare gave each of them (see [`prepared_indices`]).
+    indices: Vec<u64>,
+}
+
+impl ActiveRun {
+    /// Whether this is the run that may have sent `execution_id` to
+    /// `deployment`.
+    fn sent(&self, deployment: &str, execution_id: &str) -> bool {
+        self.signed.is_some()
+            && self.deployment == deployment
+            && self.execution_id.as_deref() == Some(execution_id)
+    }
+}
+
+/// A finished run, held so that a matching call is answered from memory
+/// instead of sending the step a second time.
+#[derive(Debug, Clone)]
+struct HeldRun {
+    /// The step call it ran for.
+    call: String,
+    key: String,
+    args: Value,
+    /// What it answered, with its prepare summary.
+    answer: Value,
+    finished: Instant,
+    /// When the hold ends. Measured on the monotonic clock, so a wall
+    /// clock that jumps neither ends nor stretches it.
+    until: Instant,
+    /// When it finished, in Unix seconds: for display only.
+    finished_at: i64,
+    /// The `index` prepare gave each transaction it signed and submitted.
+    indices: Vec<u64>,
+}
+
+/// Whether a call names the operation remembered under `key` with `args`:
+/// a call with a key names only the one with that key; a call without one
+/// names any with the same args, whatever its key. A key remembered with
+/// other args is refused, since the call cannot mean that operation.
+fn same_operation(
+    step: &str,
+    given: Option<&str>,
+    args: &Value,
+    key: &str,
+    remembered: &Value,
+    execution_id: Option<&str>,
+) -> Result<bool> {
+    match given {
+        None => Ok(args == remembered),
+        Some(given) if given != key => Ok(false),
+        Some(_) if args == remembered => Ok(true),
+        Some(given) => Err(anyhow!(StepBusy {
+            code: "idempotency-key-reused",
+            execution_id: execution_id.map(str::to_string),
+            message: format!(
+                "`idempotencyKey` {given} already names a protocol_execute of step '{step}' \
+                 with other args ({remembered}) in this a4 mcp session; nothing was prepared \
+                 or signed for this call. Repeat that call to get its answer, or pass a new \
+                 `idempotencyKey` to run the step with these args."
+            ),
+        })),
+    }
+}
+
+/// A step call reserved for one `protocol_execute`. Dropped (the call
+/// ended, or its host cancelled it), it leaves its run unsettled when it
+/// signed, since the transactions may have been sent, and frees the step
+/// call otherwise. A run that [`ProtocolAgent::reconcile`] already moved
+/// or cleared is left alone.
+struct Reservation {
+    active: Arc<DashMap<String, ActiveRun>>,
+    call: String,
+    id: u64,
+}
+
+impl Reservation {
+    fn update(&self, change: impl FnOnce(&mut ActiveRun)) {
+        if let Some(mut run) = self.active.get_mut(&self.call) {
+            if run.id == self.id {
+                change(&mut run);
+            }
+        }
+    }
+
+    /// Name the execution the call prepared, for a call refused while
+    /// this one runs, and keep its summary for the run's answer.
+    fn prepared(&self, execution_id: &str, summary: &Value) {
+        self.update(|run| {
+            run.execution_id = Some(execution_id.to_string());
+            run.summary = Some(summary.clone());
+        });
+    }
+
+    /// The call signed: from here on its transactions may be sent.
+    /// `indices` are the ones prepare gave them.
+    fn signed(&self, signed: &[String], indices: Vec<u64>) {
+        self.update(|run| {
+            run.signed = Some(signed.to_vec());
+            run.indices = indices;
+        });
+    }
+
+    /// Its signed transactions were never sent in a POST.
+    fn unsigned(&self) {
+        self.update(|run| run.signed = None);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut run) =
+            self.active.entry(self.call.clone())
+        {
+            if run.get().id != self.id {
+                return;
+            }
+            if run.get().signed.is_some() {
+                run.get_mut().running = false;
+            } else {
+                run.remove();
+            }
+        }
+    }
+}
+
+/// `expiresAt` as Unix seconds: an RFC 3339 time, or a number of seconds
+/// (or milliseconds, when it is that large).
+fn unix_seconds(expires_at: &Value) -> Option<i64> {
+    match expires_at {
+        Value::Number(number) => {
+            number
+                .as_i64()
+                .map(|n| if n > 100_000_000_000 { n / 1000 } else { n })
+        }
+        Value::String(at) => chrono::DateTime::parse_from_rfc3339(at)
+            .ok()
+            .map(|at| at.timestamp()),
+        _ => None,
+    }
+}
+
+/// How long a run that finished at `now` (Unix seconds) is held: until its
+/// `expiresAt`, but at least `hold.0` and at most `hold.1`. An `expiresAt`
+/// that is missing, unreadable or already past holds the minimum; an
+/// absurd one the maximum. The wall clock only turns `expiresAt` into this
+/// length; the hold itself runs on the monotonic clock.
+fn hold_for(expires_at: Option<&Value>, now: i64, hold: (Duration, Duration)) -> Duration {
+    expires_at
+        .and_then(unix_seconds)
+        .and_then(|at| u64::try_from(at.saturating_sub(now)).ok())
+        .map_or(hold.0, |left| Duration::from_secs(left).max(hold.0))
+        .min(hold.1)
+}
+
+/// What `protocol_submit` and `protocol_execute` answer for an execution
+/// whose intent reads `intent`.
+fn outcome(
+    execution_id: &str,
+    remembered: Option<&Remembered>,
+    intent: &Value,
+    settled: bool,
+) -> Value {
+    let instance = remembered
+        .and_then(|r| r.instance.clone())
+        .or_else(|| intent["instanceId"].as_str().map(str::to_string));
+    let mut result = json!({
+        "step": remembered.and_then(|r| r.step.clone()),
+        "wallet": remembered.and_then(|r| r.wallet.clone()),
+        "executionId": execution_id,
+        "instanceId": instance,
+        "state": intent["state"],
+        "settled": settled,
+        "transactions": intent["transactions"],
+    });
+    if let Some(url) = intent.get("receiptUrl").filter(|url| url.is_string()) {
+        result["receiptUrl"] = url.clone();
+    }
+    if !settled {
+        result["next"] =
+            json!("Not settled yet: read it with protocol_intent later. Do not resubmit.");
+    } else if result.get("receiptUrl").is_some() {
+        result["next"] = json!(
+            "Completed. Check the signed receipt of a transaction with protocol_receipt and its signature."
+        );
+    }
+    result
+}
+
+/// The per-transaction states this repo's clients and fixtures show for a
+/// transaction that failed on chain.
+const FAILED_ON_CHAIN: [&str; 2] = ["failed", "chain_failed"];
+
+/// The `index` prepare gave each transaction of `prepared`, in the order
+/// they are signed and submitted: a final status is matched against these,
+/// not against their positions. Empty when a transaction has no `index` or
+/// two share one: then no status row can be matched to a transaction, and
+/// the run is held whatever its final status lists.
+fn prepared_indices(prepared: &Value) -> Vec<u64> {
+    let indices: Option<Vec<u64>> = prepared["transactions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|transaction| transaction["index"].as_u64())
+        .collect();
+    match indices {
+        Some(indices)
+            if indices
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == indices.len() =>
+        {
+            indices
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The transactions of a finished execution (or of the answer made from
+/// it) that have no failure reported on chain, out of the ones the run
+/// submitted, named by the `indices` prepare gave them, each as its index
+/// and what the status says of it. A transaction is proven failed only by
+/// exactly one row with its `index`, reported failed: a row repeated for
+/// it, a row without an `index`, or with one prepare did not give, proves
+/// nothing and is listed too. Nothing else proves a transaction did not
+/// land: not `expired`, not a missing `signature` (an intent that expired
+/// can land after all), and not being left out of the list.
+fn unproven(intent: &Value, indices: &[u64]) -> Vec<String> {
+    if indices.is_empty() {
+        return vec![
+            "of every index (its prepare gave them no distinct `index` to match a status by)"
+                .to_string(),
+        ];
+    }
+    let rows = intent["transactions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let failed = |row: &Value| {
+        row["state"]
+            .as_str()
+            .is_some_and(|state| FAILED_ON_CHAIN.contains(&state))
+    };
+    let shown = |row: &Value| match row["state"].as_str() {
+        Some(state) => format!("`{state}`"),
+        None => "no state".to_string(),
+    };
+    let mut without = Vec::new();
+    for &index in indices {
+        let own: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["index"].as_u64() == Some(index))
+            .collect();
+        match own.iter().find(|row| !failed(row)) {
+            Some(row) => without.push(format!("{index} ({})", shown(row))),
+            None if own.is_empty() => without.push(format!("{index} (not listed)")),
+            None if own.len() > 1 => without.push(format!("{index} (listed {} times)", own.len())),
+            None => {}
+        }
+    }
+    for row in rows {
+        match row["index"].as_u64() {
+            Some(index) if indices.contains(&index) => {}
+            Some(index) => without.push(format!("{index} ({}, not one it signed)", shown(row))),
+            None => without.push(format!("a row without an index ({})", shown(row))),
+        }
+    }
+    without
+}
+
+/// Whether a run that signed the transactions prepare gave `indices` and
+/// whose execution ended as `intent` is held: when it completed, and when
+/// it ended otherwise unless its final status has exactly one row per
+/// prepared index, each reported failed on chain, and no other row (see
+/// [`unproven`]). A step of several
+/// transactions can end `chain_failed` with its first transfer confirmed,
+/// and an `expired` one can still land: running either again from a fresh
+/// prepare could repeat a transfer.
+fn must_hold(intent: &Value, indices: &[u64]) -> bool {
+    intent["state"] == "completed" || !unproven(intent, indices).is_empty()
+}
+
+/// A held run's answer to a matching call: what it answered, marked as a
+/// replay, with when it finished and when its hold ends.
+fn replayed(step: &str, run: &HeldRun) -> Value {
+    let mut answer = run.answer.clone();
+    let held_until = shown_time(
+        run.finished_at
+            .saturating_add(run.until.duration_since(run.finished).as_secs() as i64),
+    );
+    let execution = answer["executionId"].as_str().unwrap_or_default();
+    let note = if answer["state"] == "completed" {
+        format!(
+            "This is the remembered answer of the protocol_execute of step '{step}' that \
+             completed as execution {execution}: nothing was prepared, signed or sent for \
+             this call. A matching call (the same args without an `idempotencyKey`, or this \
+             key) is answered this way until {held_until}; after then it would run the step \
+             again, so read execution {execution} with protocol_intent first. To run the \
+             step again on purpose, pass a new `idempotencyKey`."
+        )
+    } else {
+        let landed = unproven(&answer, &run.indices);
+        let landed = if landed.len() == 1 {
+            format!(
+                "Its transaction {} is not reported failed on chain, so it landed or may \
+                 still land",
+                landed[0]
+            )
+        } else {
+            format!(
+                "Its transactions {} are not reported failed on chain, so they landed or may \
+                 still land",
+                landed.join(", ")
+            )
+        };
+        format!(
+            "This is the remembered answer of the protocol_execute of step '{step}' that \
+             ended `{}` as execution {execution}: nothing was prepared, signed or sent for \
+             this call. {landed}. Do not run the step again as it is: a new run would send \
+             every transaction of the step again. A matching call (the same args without an \
+             `idempotencyKey`, or this key) is answered this way until {held_until}; after \
+             then it would run the step again. Pass a new `idempotencyKey` only once you \
+             have checked that they did not land.",
+            answer["state"].as_str().unwrap_or_default()
+        )
+    };
+    answer["replayed"] = json!(true);
+    answer["idempotencyKey"] = json!(run.key);
+    answer["finishedAt"] = json!(shown_time(run.finished_at));
+    answer["heldUntil"] = json!(held_until);
+    answer["note"] = json!(note);
+    answer
+}
+
+/// Unix seconds as an RFC 3339 time.
+fn shown_time(at: i64) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// `expiresAt` as written in a message: a time without its quotes.
+fn shown(expires_at: &Value) -> String {
+    match expires_at {
+        Value::String(at) => at.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// One resolved protocol API.
@@ -131,8 +627,18 @@ pub struct ProtocolAgent {
     dev: Option<DevOverride>,
     executions: Arc<DashMap<String, Remembered>>,
     instances: Arc<DashMap<String, Remembered>>,
+    /// The run each step call has in flight or unsettled in this session.
+    active: Arc<DashMap<String, ActiveRun>>,
+    /// Finished runs, by execution id, held until their hold ends: a
+    /// matching `protocol_execute` is answered from one instead of sending
+    /// the step again. Nothing another operation does removes one.
+    held: Arc<DashMap<String, HeldRun>>,
+    /// Numbers reservations, so that each frees only its own run.
+    reservations: Arc<std::sync::atomic::AtomicU64>,
     /// How long simulating a prepared step may take as a whole.
     simulation_budget: Duration,
+    /// [`HOLD`], shorter in tests.
+    hold: (Duration, Duration),
 }
 
 impl ProtocolAgent {
@@ -148,7 +654,11 @@ impl ProtocolAgent {
             dev: None,
             executions: Arc::new(DashMap::new()),
             instances: Arc::new(DashMap::new()),
+            active: Arc::new(DashMap::new()),
+            held: Arc::new(DashMap::new()),
+            reservations: Arc::default(),
             simulation_budget: SIMULATION_BUDGET,
+            hold: HOLD,
         }
     }
 
@@ -608,6 +1118,9 @@ impl ProtocolAgent {
                 step: Some(request.step.to_string()),
                 instance: instance.clone(),
                 wallet: Some(wallet.to_string()),
+                sent: false,
+                expires_at: Some(prepared["intent"]["expiresAt"].clone())
+                    .filter(|at| !at.is_null()),
             },
         );
         if let Some(instance) = &instance {
@@ -703,6 +1216,7 @@ impl ProtocolAgent {
         let target = self.target(args, remembered.as_ref())?;
         let deployment = self.deployment(&target, args, remembered.as_ref()).await?;
         let signed: Vec<String> = signed.iter().map(|s| s.trim().to_string()).collect();
+        self.prune_held();
         self.submit_and_wait(
             &target,
             &deployment,
@@ -713,6 +1227,115 @@ impl ProtocolAgent {
             timeout,
         )
         .await
+    }
+
+    /// Forget the held runs whose hold has ended. Done on every call, so
+    /// the map never holds more than the executions that finished within
+    /// the longest hold.
+    fn prune_held(&self) {
+        let now = Instant::now();
+        self.held.retain(|_, run| run.until > now);
+    }
+
+    /// The step call whose active run may have sent `execution_id` to
+    /// `deployment`.
+    fn active_call(&self, deployment: &str, execution_id: &str) -> Option<String> {
+        self.active
+            .iter()
+            .find(|run| run.sent(deployment, execution_id))
+            .map(|run| run.key().clone())
+    }
+
+    /// The held run of step call `call` that a call with `given` and `args`
+    /// matches (see [`same_operation`]): the last one to finish.
+    fn held_run(
+        &self,
+        call: &str,
+        step: &str,
+        given: Option<&str>,
+        args: &Value,
+    ) -> Result<Option<HeldRun>> {
+        let now = Instant::now();
+        let mut latest: Option<HeldRun> = None;
+        for run in self.held.iter() {
+            if run.call != call || run.until <= now {
+                continue;
+            }
+            if same_operation(step, given, args, &run.key, &run.args, Some(run.key()))?
+                && latest
+                    .as_ref()
+                    .is_none_or(|latest| run.finished >= latest.finished)
+            {
+                latest = Some(run.clone());
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Bring what the step calls hold in line with a read of
+    /// `execution_id` on `deployment`, which showed `intent`. Every path
+    /// that reads an execution's state ends here (`protocol_execute`,
+    /// `protocol_submit` and `protocol_intent`), and it touches only the
+    /// active run that may have sent that execution to that deployment. A
+    /// final state ends the run: it is held when [`must_hold`] says so, and
+    /// the step call is free either way. Nothing else ends one: a read that
+    /// fails, a 404 included, says nothing about what the API took.
+    fn reconcile(&self, deployment: &str, execution_id: &str, intent: &Value) {
+        if !crate::protocol_api::is_final(intent) {
+            return;
+        }
+        let Some(call) = self.active_call(deployment, execution_id) else {
+            return;
+        };
+        let dashmap::mapref::entry::Entry::Occupied(active) = self.active.entry(call.clone())
+        else {
+            return;
+        };
+        let run = active.get();
+        if !run.sent(deployment, execution_id) {
+            return;
+        }
+        if must_hold(intent, &run.indices) {
+            let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
+            let mut answer = outcome(execution_id, remembered.as_ref(), intent, true);
+            if let Some(summary) = &run.summary {
+                answer["summary"] = summary.clone();
+            }
+            let finished = Instant::now();
+            let finished_at = crate::dev::unix_now() as i64;
+            let expires_at = remembered.and_then(|entry| entry.expires_at);
+            self.held.insert(
+                execution_id.to_string(),
+                HeldRun {
+                    call,
+                    key: run.key.clone(),
+                    args: run.args.clone(),
+                    answer,
+                    finished,
+                    until: finished + hold_for(expires_at.as_ref(), finished_at, self.hold),
+                    finished_at,
+                    indices: run.indices.clone(),
+                },
+            );
+        }
+        // Held first, freed second: a matching call never finds neither.
+        active.remove();
+    }
+
+    /// [`ProtocolApi::taken_state`], reconciled: the one read that settles
+    /// a submit whose outcome is unknown.
+    async fn taken(
+        &self,
+        target: &Target,
+        token: &str,
+        deployment: &str,
+        execution_id: &str,
+    ) -> Result<Option<Value>> {
+        let read = target.api.taken_state(token, execution_id).await;
+        if let Ok(Some(state)) = &read {
+            self.reconcile(deployment, execution_id, state);
+        }
+        read
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -727,18 +1350,9 @@ impl ProtocolAgent {
         timeout: Option<Duration>,
     ) -> Result<Value> {
         let token = target.api.token(deployment, &TRANSACTION_SCOPES).await?;
-        let submitted = target.api.submit(&token, execution_id, signed).await?;
-        // An execution prepared outside this session has no entry yet: keep
-        // the target this submit was sent to, so reading it afterwards with
-        // only its id reaches the same deployment. What a prepare here
-        // remembered (its step, instance and wallet too) is left as it is.
-        self.executions
-            .entry(execution_id.to_string())
-            .or_insert_with(|| Remembered {
-                dev_project: target.dev.as_ref().map(|dev| dev.project.root.clone()),
-                deployment: deployment.to_string(),
-                ..Remembered::default()
-            });
+        let submitted = self
+            .send_once(target, &token, deployment, execution_id, signed)
+            .await?;
         let waited = if wait.unwrap_or(true) {
             target
                 .api
@@ -756,37 +1370,96 @@ impl ProtocolAgent {
                 poll_error: None,
             }
         };
-        let intent = waited.state;
-        let instance = remembered
-            .and_then(|r| r.instance.clone())
-            .or_else(|| intent["instanceId"].as_str().map(str::to_string));
-        let mut result = json!({
-            "step": remembered.and_then(|r| r.step.clone()),
-            "wallet": remembered.and_then(|r| r.wallet.clone()),
-            "executionId": execution_id,
-            "instanceId": instance,
-            "state": intent["state"],
-            "settled": waited.settled,
-            "transactions": intent["transactions"],
-        });
-        if let Some(url) = intent.get("receiptUrl").filter(|url| url.is_string()) {
-            result["receiptUrl"] = url.clone();
-        }
+        self.reconcile(deployment, execution_id, &waited.state);
+        let mut result = outcome(execution_id, remembered, &waited.state, waited.settled);
         if let Some(error) = waited.poll_error {
             result["pollError"] = json!(error);
-        }
-        if !waited.settled {
-            result["next"] =
-                json!("Not settled yet: read it with protocol_intent later. Do not resubmit.");
-        } else if result.get("receiptUrl").is_some() {
-            result["next"] = json!(
-                "Completed. Check the signed receipt of a transaction with protocol_receipt and its signature."
-            );
         }
         Ok(result)
     }
 
-    /// `protocol_intent`.
+    /// Submit `signed` for `execution_id` and return the intent's state,
+    /// never sending an execution twice: one this server already sent is
+    /// sent again only when a read shows the API never took it (still
+    /// `prepared`), so the same signed bytes go again. A submit whose
+    /// outcome is unknown (lost in transit, timed out, or answered with
+    /// anything but a 2xx, a 4xx and a body that says `not_submitted`
+    /// included) is settled with one read: taken, its state is returned;
+    /// otherwise it fails with [`MaybeSubmitted`].
+    async fn send_once(
+        &self,
+        target: &Target,
+        token: &str,
+        deployment: &str,
+        execution_id: &str,
+        signed: &[String],
+    ) -> Result<Value> {
+        let sent = self
+            .executions
+            .get(execution_id)
+            .is_some_and(|entry| entry.sent);
+        if sent {
+            match self.taken(target, token, deployment, execution_id).await {
+                Ok(Some(state)) => return Ok(state),
+                Ok(None) => {}
+                Err(error) => return Err(self.maybe_submitted(execution_id, &error)),
+            }
+        }
+        self.executions
+            .entry(execution_id.to_string())
+            .or_insert_with(|| Remembered {
+                dev_project: target.dev.as_ref().map(|dev| dev.project.root.clone()),
+                deployment: deployment.to_string(),
+                ..Remembered::default()
+            })
+            .sent = true;
+        let error = match target.api.submit(token, execution_id, signed).await {
+            Ok(submitted) => return Ok(submitted),
+            Err(error) => error,
+        };
+        // Only an error raised before the POST left (an execution id that
+        // is no path segment) is known to have sent nothing. Any answer to
+        // the POST speaks for that one request, and an intermediary may
+        // have sent it twice: a 4xx, or a body that says `not_submitted`,
+        // to one copy does not show that the other was not taken.
+        if error.downcast_ref::<SubmitUnknown>().is_none()
+            && error.downcast_ref::<reqwest::Error>().is_none()
+        {
+            return Err(error);
+        }
+        match self.taken(target, token, deployment, execution_id).await {
+            Ok(Some(state)) => Ok(state),
+            Ok(None) => Err(self.maybe_submitted(
+                execution_id,
+                &anyhow!("{error:#}; a read then showed it still `prepared`"),
+            )),
+            Err(read) => {
+                Err(self.maybe_submitted(execution_id, &anyhow!("{error:#}; then {read:#}")))
+            }
+        }
+    }
+
+    /// [`MaybeSubmitted`] for `execution_id`, with its deployment, its dev
+    /// project when it is in one and, when this server prepared it, its
+    /// `expiresAt`.
+    fn maybe_submitted(&self, execution_id: &str, cause: &anyhow::Error) -> anyhow::Error {
+        let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
+        anyhow!(MaybeSubmitted {
+            execution_id: execution_id.to_string(),
+            cause: format!("{cause:#}"),
+            deployment_id: remembered.as_ref().map(|entry| entry.deployment.clone()),
+            project: remembered
+                .as_ref()
+                .and_then(|entry| entry.dev_project.clone()),
+            expires_at: remembered.and_then(|entry| entry.expires_at),
+            signed: None,
+            idempotency_key: None,
+        })
+    }
+
+    /// `protocol_intent`. The read is reconciled like every other: a final
+    /// state frees the step call a `protocol_execute` left unsettled with
+    /// this execution.
     pub async fn intent(&self, args: &TargetArgs, execution_id: &str) -> Result<Value> {
         let remembered = self.executions.get(execution_id).map(|entry| entry.clone());
         let target = self.target(args, remembered.as_ref())?;
@@ -795,7 +1468,12 @@ impl ProtocolAgent {
             .api
             .token(&deployment, &crate::protocol_api::READ_SCOPES)
             .await?;
-        target.api.intent(&token, execution_id).await
+        self.prune_held();
+        let read = target.api.intent(&token, execution_id).await;
+        if let Ok(intent) = &read {
+            self.reconcile(&deployment, execution_id, intent);
+        }
+        read
     }
 
     /// `protocol_receipt`: fetch the signed execution receipt of a
@@ -953,11 +1631,57 @@ impl ProtocolAgent {
     }
 
     /// `protocol_execute`: prepare for the signer, check the policy, sign,
-    /// submit and wait.
+    /// submit and wait, as one operation: the run its `idempotency_key`
+    /// names, or, without one, a run of the step call with these args. The
+    /// answer, and an unknown submit's error, carry the key it ran under,
+    /// generated when the call gave none. What a repeat of the call does is
+    /// in [`ProtocolAgent::run`].
     pub async fn execute(
         &self,
         args: &TargetArgs,
         call: &StepCall<'_>,
+        wait: Option<bool>,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let given = match call.idempotency_key.map(str::trim) {
+            Some(key) if key.is_empty() || key.chars().count() > 128 => {
+                return Err(invalid("`idempotencyKey` must be 1-128 characters"));
+            }
+            given => given,
+        };
+        let mut key = given.map_or_else(crate::sandbox::new_idempotency_key, str::to_string);
+        match self.run(args, call, given, &mut key, wait, timeout).await {
+            Ok(mut answer) => {
+                answer["idempotencyKey"] = json!(key);
+                Ok(answer)
+            }
+            Err(mut error) => {
+                if let Some(unknown) = error.downcast_mut::<MaybeSubmitted>() {
+                    unknown.idempotency_key = Some(key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// One `protocol_execute`. `given` is the call's own key and `key` the
+    /// one it runs under: `given`, else a generated one, replaced by the
+    /// remembered run's when the call answers for one.
+    ///
+    /// The step call (deployment, instance, step, signer) holds at most one
+    /// run in flight or unsettled, reserved before anything is funded,
+    /// prepared or signed. A call that matches an unsettled run (see
+    /// [`same_operation`]) answers for its execution, resending only its
+    /// signed bytes; one that matches a held run is answered from memory;
+    /// any other is refused with [`StepBusy`] while a run is in flight or
+    /// unsettled, and runs otherwise. This lasts for this server's session
+    /// only.
+    async fn run(
+        &self,
+        args: &TargetArgs,
+        call: &StepCall<'_>,
+        given: Option<&str>,
+        key: &mut String,
         wait: Option<bool>,
         timeout: Option<Duration>,
     ) -> Result<Value> {
@@ -977,6 +1701,163 @@ impl ProtocolAgent {
             return Ok(refused(&refusal, &deployment, target.cluster, None, None));
         }
         let wallet = signer.pubkey();
+        let call_key = [
+            target.label(),
+            deployment.as_str(),
+            call.instance.unwrap_or_default(),
+            call.step,
+            wallet.as_str(),
+        ]
+        .join("\n");
+        let step_args = match call.args {
+            Value::Null => json!({}),
+            other => other.clone(),
+        };
+        self.prune_held();
+        let id = self
+            .reservations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resumed = match self.active.entry(call_key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(free) => {
+                if let Some(held) = self.held_run(&call_key, call.step, given, &step_args)? {
+                    key.clone_from(&held.key);
+                    return Ok(replayed(call.step, &held));
+                }
+                free.insert(ActiveRun {
+                    id,
+                    running: true,
+                    key: key.clone(),
+                    args: step_args,
+                    deployment: deployment.clone(),
+                    execution_id: None,
+                    summary: None,
+                    signed: None,
+                    indices: Vec::new(),
+                });
+                None
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut active) => {
+                let run = active.get().clone();
+                let execution_id = run.execution_id.clone().filter(|id| !id.is_empty());
+                let same = same_operation(
+                    call.step,
+                    given,
+                    &step_args,
+                    &run.key,
+                    &run.args,
+                    execution_id.as_deref(),
+                )?;
+                // The run a call matches is the last one made: the active
+                // one before any held one.
+                let held = match same {
+                    true => None,
+                    false => self.held_run(&call_key, call.step, given, &step_args)?,
+                };
+                if same && !run.running {
+                    let run = active.get_mut();
+                    run.running = true;
+                    run.id = id;
+                    Some(run.clone())
+                } else if let Some(held) = held {
+                    key.clone_from(&held.key);
+                    return Ok(replayed(call.step, &held));
+                } else if run.running {
+                    let message = match &execution_id {
+                        Some(id) => format!(
+                            "protocol_execute of step '{}' is already running for this signer \
+                             in this a4 mcp session, as execution {id}; nothing was prepared or \
+                             signed for this call. Its answer goes to the call that started it. \
+                             If your host gave up on that call, its answer is lost: read \
+                             execution {id} with protocol_intent before re-running the step.",
+                            call.step
+                        ),
+                        None => format!(
+                            "protocol_execute of step '{}' is already running for this signer \
+                             in this a4 mcp session and has not finished preparing; \
+                             nothing was prepared or signed for this call. Its answer goes to \
+                             the call that started it. If your host gave up on that call, its \
+                             answer is lost: call again shortly for its `executionId`, and read \
+                             it with protocol_intent before re-running the step.",
+                            call.step
+                        ),
+                    };
+                    return Err(anyhow!(StepBusy {
+                        code: "step-in-flight",
+                        execution_id,
+                        message,
+                    }));
+                } else {
+                    let execution = execution_id.clone().unwrap_or_default();
+                    return Err(anyhow!(StepBusy {
+                        code: "step-unsettled",
+                        message: format!(
+                            "Step '{}' was last run as another operation (args {}, \
+                             `idempotencyKey` {}), and its execution {execution} has not \
+                             settled; nothing was prepared or signed for this call. Repeat \
+                             that call (the same args without an `idempotencyKey`, or that \
+                             key) to answer for that execution; once that answer, \
+                             protocol_intent, or protocol_submit with its signed \
+                             transactions, shows it final, the step is free for other calls. \
+                             If that execution can no longer be read, the step stays reserved \
+                             (a 404 never frees it), and protocol_submit for an execution this \
+                             session sent reads it first and sends nothing when that read \
+                             fails: check its transactions' signatures on chain; to run the \
+                             step again, only if none landed and none can still land \
+                             (`expired` alone does not show that), restart a4 mcp, then run \
+                             it.{}",
+                            call.step,
+                            run.args,
+                            run.key,
+                            dev_selector(target.dev.as_ref().map(|dev| dev.project.root.as_path()))
+                        ),
+                        execution_id,
+                    }));
+                }
+            }
+        };
+        let reservation = Reservation {
+            active: self.active.clone(),
+            call: call_key,
+            id,
+        };
+        if let Some(previous) = resumed {
+            key.clone_from(&previous.key);
+            let execution_id = previous.execution_id.unwrap_or_default();
+            let signed = previous.signed.unwrap_or_default();
+            let remembered = self
+                .executions
+                .get(&execution_id)
+                .map(|entry| entry.clone());
+            let mut result = self
+                .submit_and_wait(
+                    &target,
+                    &deployment,
+                    &execution_id,
+                    &signed,
+                    remembered.as_ref(),
+                    wait,
+                    timeout,
+                )
+                .await
+                .map_err(|mut error| {
+                    if let Some(unknown) = error.downcast_mut::<MaybeSubmitted>() {
+                        unknown.signed = Some(signed.clone());
+                    }
+                    error
+                })?;
+            if let Some(summary) = previous.summary {
+                result["summary"] = summary;
+            }
+            result["note"] = json!(if result["settled"] == json!(true) {
+                "This answers the previous protocol_execute of this step, which had not \
+                 settled: nothing new was prepared or signed."
+            } else {
+                "This answers the previous protocol_execute of this step, which has not \
+                 settled: nothing new was prepared or signed, and running the step again \
+                 in this a4 mcp session answers for this execution until it settles."
+            });
+            return Ok(result);
+        }
         if let Some(dev) = &target.dev {
             fund_on_fork(dev, &wallet).await?;
         }
@@ -991,6 +1872,7 @@ impl ProtocolAgent {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        reservation.prepared(&execution_id, &summary);
         if let Err(refusal) = signer.check_prepared(&deployment, &prepared, &summary) {
             return Ok(refused(
                 &refusal,
@@ -1001,11 +1883,15 @@ impl ProtocolAgent {
             ));
         }
         let signed = signer.sign_all(&prepared)?;
+        // Signed: from here on it may be sent, so the run stays, unsettled,
+        // until an answer shows its execution final, unless it is never
+        // sent.
+        reservation.signed(&signed, prepared_indices(&prepared));
         let remembered = self
             .executions
             .get(&execution_id)
             .map(|entry| entry.clone());
-        let mut result = self
+        let mut result = match self
             .submit_and_wait(
                 &target,
                 &deployment,
@@ -1015,7 +1901,19 @@ impl ProtocolAgent {
                 wait,
                 timeout,
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(mut error) => {
+                match error.downcast_mut::<MaybeSubmitted>() {
+                    Some(unknown) => unknown.signed = Some(signed),
+                    // Never sent in a POST (the session mint failed, or the
+                    // execution id is no path segment): nothing was taken.
+                    None => reservation.unsigned(),
+                }
+                return Err(error);
+            }
+        };
         result["summary"] = summary;
         Ok(result)
     }
@@ -1098,6 +1996,8 @@ pub struct StepCall<'a> {
     pub instance: Option<&'a str>,
     pub args: &'a Value,
     pub transaction_format: Option<&'a str>,
+    /// The caller's key for this run of the step (`protocol_execute` only).
+    pub idempotency_key: Option<&'a str>,
 }
 
 fn refused(

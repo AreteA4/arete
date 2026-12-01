@@ -511,7 +511,52 @@ dev environment request that waits for a wake). Tools that sign or send a
 transaction (`sandbox_invoke`, `protocol_submit`, `protocol_execute`,
 `dev_step`) are never cut off mid-action, and each of their requests and waits
 is bounded. `sandbox_invoke` returns its idempotency key and says to look a
-timed-out action up with `sandbox_action`. Once `protocol_submit` or
+timed-out action, or one a gateway answered, up with `sandbox_action` and retry
+it only under that key. A `protocol_submit` or `protocol_execute` submit whose
+answer is lost (it fails in transit, times out, is answered with anything but a
+2xx, a 4xx included, with a `code` or without, or is a 2xx whose body breaks off
+or names no state for that execution) is settled with one read: if the API took
+it, the call goes on as submitted;
+otherwise it fails with `{"code": "submit-outcome-unknown", "retryable": false}`,
+the `executionId`, its `deploymentId` and `expiresAt`, its `project` when it is
+in an `a4 dev` project, and, from
+`protocol_execute`, the `signedTransactions` and `idempotencyKey`. An answer
+that says `"submissionState": "not_submitted"` is no exception: it speaks for
+one request, and a retried copy of the POST can be answered that way while the
+original is taken. A `prepared`
+read does not rule out that it was taken: resending the same signed transactions
+with `protocol_submit` is always safe, since they cannot land twice, but never
+prepare and sign the step again without checking that the earlier execution's
+transactions did not land (`expired` alone does not show that), and then with a
+new `idempotencyKey`. Within one `a4 mcp` session (a restart forgets it),
+`protocol_submit` run again reads the execution first and sends it again only
+while it is still `prepared`, and a `protocol_execute` retry does not send a
+step again while its run is in flight, unsettled or held. A call
+matches an earlier run when it passes that run's `idempotencyKey` (every answer
+carries one, generated when none is passed) or no key and the same args. One run
+per step is in flight (another call gets `step-in-flight`) or unsettled (a
+matching call answers for it and any other gets `step-unsettled`, until that
+answer, `protocol_intent` or `protocol_submit` shows it final; a 404 never
+frees the step, and while the execution cannot be read `protocol_submit` for an
+execution that session sent sends nothing, so check its transactions'
+signatures on chain; to run the step again, only if none landed and none can
+still land, restart `a4 mcp`, then run it; to send the same signed
+transactions again instead, if you have them (they cannot land twice), restart
+`a4 mcp`, then resend them with `protocol_submit`; a restart also forgets which
+`a4 dev` project an execution is in, so after one pass the same `dev` or
+`project` as the original call on every read, resend and new run). A
+finished run
+that completed, or whose final status does not report every transaction it
+signed failed on chain, is held until its `expiresAt`, for at least 10
+minutes and at most 1 hour: a matching call gets its answer again with
+`replayed: true`, whatever other calls did in between. After the hold a
+matching call runs the step again, so read the execution with `protocol_intent`
+first. Only a new `idempotencyKey` runs the step
+again, and a key reused with other args is refused with
+`idempotency-key-reused`. A host that gives up on a call (its own timeout, or
+`notifications/cancelled`) does not stop it, and its answer is lost: read the
+execution with `protocol_intent` before running the step again. Once
+`protocol_submit` or
 `protocol_execute` has submitted, each status read gets only the time left of
 `timeoutSeconds`; one that fails, times out, is refused, or whose body breaks off
 or stalls after the headers (`pollError` then names the HTTP status) returns
@@ -527,8 +572,13 @@ each transaction's `index`, `state` and `signature`, and a `note`. In these
 compact answers a value over 1 KiB and the transactions after the first 256 KiB
 of rows are left out, as the `note` says; an answer still over the cap keeps
 only `executionId` (and `settled`) and a `note`.
-A submit request that fails in transit answers with that request's error, and
-the submit may still have been taken. `dev_step` reports a failed status read
+`dev_step` settles a submit whose answer is lost the same way (a 4xx, a 2xx
+whose body breaks off and a request that fails in transit included); when the
+read does
+not settle it, its error says why and to check the outcome of the execution's
+transactions before running the step again, since only a read that shows every
+one of them failed makes a new run safe. It
+reports a failed status read
 after its
 submit with the execution id and "do not resubmit", but a submit request it
 loses in transit only as `Submit of '<step>' failed`, so check the
