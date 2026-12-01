@@ -159,7 +159,7 @@ refusals (`code`, `rule`, `requestId`, and for a call `stages`, `plan` and
 `guardPipeline`). Give one action:
 
 ```bash
-a4 sandbox preview --call <program> <function> --input '{"reserve":"<reserve>","amount":{"ui":"0.1"}}'
+a4 sandbox preview --call klend transactions.obligation.deposit --input '{"mint":"<mint>","amount":{"ui":"0.1"}}'
 a4 sandbox preview --call <program> <function> --input @input.json
 a4 sandbox preview --invoke @instructions.json   # {"instructions":[...]} or the array
 a4 sandbox preview --withdraw 50000000           # lamports

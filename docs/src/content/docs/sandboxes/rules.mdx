@@ -10,27 +10,64 @@ read; see [Read scope](/sandboxes/read-scope/).
 
 ## Build and sign
 
-The rules builder on the sandbox's page in the
-[dashboard](https://app.arete.run/dashboard/sandboxes) lists the programs of
-the registry's sandbox catalog, grouped by protocol. For each program it
-offers actions in plain words, such as deposit, withdraw and repay, rather
-than raw admin instructions. Each action carries its way out.
+The rules page of a sandbox in the
+[dashboard](https://app.arete.run/dashboard/sandboxes) opens as the editor.
+It lists the protocols of the registry's sandbox catalog, each with one
+switch. Turning a protocol on turns on its recommended set: its default
+programs, with the actions that are on by default. Actions are in plain
+words, such as deposit, withdraw and repay, rather than raw admin
+instructions, and each carries its way out.
 
-A sandbox with no signed rules opens the builder with the default set on, at
-safe defaults. Riskier actions stay off, such as borrowing on a lending
-program. Some programs start off and must be turned on deliberately: Save,
-Kamino Vault, ORE, MetaDAO, Manifest, Jurassic and native Stake. Review the
-set, turn off what the agent doesn't need, add any extra destinations and
-sign once with your wallet.
+Open a protocol to:
+
+- switch single actions on or off. Some are tagged "Off by default", or
+  "Way out of …" for the action they unwind;
+- set one SOL spend limit for the protocol. It is applied to each of its
+  programs separately, so each program has its own allowance of that amount;
+- see each program's details.
+
+The "Recommended" and "All actions" presets set a protocol's actions in one
+go. Programs with no curated actions are under "More programs".
+
+Changes collect in a review bar. Discard drops them. Review shows the
+changes in words, what is always allowed and the rules JSON; then you sign
+once with your passkey.
+
+A sandbox with no signed rules opens with the default set on. Riskier
+actions stay off, such as borrowing on a lending program; Save starts with
+borrowing off. Save, Manifest, MetaDAO (futarchy trading and conditional
+vault split and merge) and native Stake start on. Some programs start off
+and must be turned on deliberately: Kamino Vault, ORE, Jurassic, Raydium
+AMM v4, Jupiter Lend Earn, marginfi, Meteora DBC, Raydium LaunchLab and
+Meteora DAMM v1. Review the set, turn off what the agent doesn't need, add
+any extra destinations and sign.
+
+### Always allowed
+
+The page lists what every sandbox may do whatever the rules say, on the
+editor and on the review step:
+
+- send SOL only to your withdraw address, an address on your transfer
+  allowlist, or the wallet's wrapped-SOL account;
+- wrap and unwrap SOL;
+- create the sandbox's own token accounts;
+- close them, to the sandbox wallet only.
+
+### Programs that need others
 
 Some programs turn others on:
 
-| Turning on   | Also turns on                                    |
-| ------------ | ------------------------------------------------ |
-| Kamino Lend  | Kamino Farms                                     |
-| Kamino Vault | Kamino Lend, with its "vault withdrawals" action |
+| Turning on        | Also turns on                                    |
+| ----------------- | ------------------------------------------------ |
+| Kamino Lend       | Kamino Farms                                     |
+| Kamino Vault      | Kamino Lend, with its "vault withdrawals" action |
+| Jupiter Lend Earn | Jupiter Lend Liquidity, with its earn action     |
+| Meteora DAMM v1   | Meteora Dynamic Vault deposit and withdraw       |
 
 A program another one needs can't be turned off while that one is on.
+Agents can also call the Dynamic Vault's deposit and withdraw directly.
+Those calls count against the Dynamic Vault's own spend limit, not DAMM
+v1's.
 
 Jupiter is offered with only its route instructions: `route_v2`,
 `shared_accounts_route_v2`, `exact_out_route_v2` and
@@ -111,7 +148,8 @@ on each program instead.
 
 SOL and tokens may leave the enabled programs only to your wallet, an address
 on `transferAllowlist`, or the sandbox's own accounts. A transfer anywhere
-else is refused.
+else is refused with `sandbox-guard-destination-not-allowed`; see
+[Errors](/sandboxes/errors/#rules) for the cases it covers.
 
 An address on the allowlist can receive any amount. Allow only addresses you
 control.
@@ -153,6 +191,12 @@ The rules builder turns each program's way out on with its way in. If you list
 a program's `instructions` yourself, list the way out as well. An instruction
 left off the list is refused with `sandbox-instruction-not-allowlisted`, so the
 agent cannot unwind the position or get its rent back until you sign new
+rules.
+
+MetaDAO is the one exception. Redeem is off by default and is not split's
+way out. While a proposal is pending, merge is the way out. Once it
+resolves, the winning side stays in the vault until you turn redeem on and
+sign again. Rules signed before this change keep redeem until you sign new
 rules.
 
 ## Validate before you sign
