@@ -13,7 +13,8 @@
 use anyhow::{bail, Result};
 use regex::Regex;
 use rmcp::schemars::{self, JsonSchema};
-use serde::Deserialize;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -252,20 +253,77 @@ fn make_not_regex(value: &str) -> Result<FilterOp> {
     Ok(FilterOp::NotRegex(re))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Values `SelectedFields::into_owned` copied on this thread.
+    pub(crate) static VALUES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The fields of a JSON value at the selected paths, found but not copied.
+///
+/// It serializes as the row [`select_fields`] returns, to the byte, so that
+/// a row can be measured before any of it is copied; `into_owned` then makes
+/// that row. A path that leads nowhere selects nothing, and a path listed
+/// twice selects its field once.
+pub struct SelectedFields<'a> {
+    /// Each output key, with the place in `found` of its value. This is the
+    /// map the owned row is made of, so the keys are ordered and merged
+    /// here exactly as they are there.
+    slots: serde_json::Map<String, Value>,
+    found: Vec<&'a Value>,
+}
+
+impl<'a> SelectedFields<'a> {
+    pub fn new(value: &'a Value, fields: &[Vec<String>]) -> Self {
+        let mut slots = serde_json::Map::new();
+        let mut found = Vec::new();
+        for path in fields {
+            if let Some(v) = resolve_path(value, path) {
+                let key = if path.len() == 1 {
+                    path[0].clone()
+                } else {
+                    path.join(".")
+                };
+                slots.insert(key, Value::from(found.len()));
+                found.push(v);
+            }
+        }
+        Self { slots, found }
+    }
+
+    /// The row itself: each selected field copied into its slot.
+    pub fn into_owned(self) -> Value {
+        let Self { mut slots, found } = self;
+        for slot in slots.values_mut() {
+            #[cfg(test)]
+            VALUES_COPIED.with(|copied| copied.set(copied.get() + 1));
+            *slot = found[place(slot)].clone();
+        }
+        Value::Object(slots)
+    }
+}
+
+/// The place in `found` that a slot names. `SelectedFields::new` writes
+/// every slot, as an index into `found`.
+fn place(slot: &Value) -> usize {
+    slot.as_u64()
+        .and_then(|place| usize::try_from(place).ok())
+        .unwrap_or_default()
+}
+
+impl Serialize for SelectedFields<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_map(Some(self.slots.len()))?;
+        for (key, slot) in &self.slots {
+            row.serialize_entry(key, self.found[place(slot)])?;
+        }
+        row.end()
+    }
+}
+
 /// Project specific fields from a JSON value.
 pub fn select_fields(value: &Value, fields: &[Vec<String>]) -> Value {
-    let mut result = serde_json::Map::new();
-    for path in fields {
-        if let Some(v) = resolve_path(value, path) {
-            let key = if path.len() == 1 {
-                path[0].clone()
-            } else {
-                path.join(".")
-            };
-            result.insert(key, v.clone());
-        }
-    }
-    Value::Object(result)
+    SelectedFields::new(value, fields).into_owned()
 }
 
 pub fn parse_select(select: &str) -> Vec<Vec<String>> {
@@ -475,5 +533,77 @@ mod tests {
         let v = json!({"a": {"id": 1}, "b": {"id": 2}});
         let fields = parse_select("a.id,b.id");
         assert_eq!(select_fields(&v, &fields), json!({"a.id": 1, "b.id": 2}));
+    }
+
+    /// `select_fields` as it was before it shared its code with
+    /// `SelectedFields`, kept here to compare against.
+    fn select_fields_before(value: &Value, fields: &[Vec<String>]) -> Value {
+        let mut result = serde_json::Map::new();
+        for path in fields {
+            if let Some(v) = resolve_path(value, path) {
+                let key = if path.len() == 1 {
+                    path[0].clone()
+                } else {
+                    path.join(".")
+                };
+                result.insert(key, v.clone());
+            }
+        }
+        Value::Object(result)
+    }
+
+    /// The borrowed projection serializes to the bytes of the owned row, and
+    /// both to what `select_fields` always returned: for overlapping,
+    /// repeated, missing and nested paths, in any order, on any value.
+    #[test]
+    fn selected_fields_serialize_as_the_row_they_become() {
+        let entity = json!({
+            "id": 7,
+            "name": "a \"quoted\" name",
+            "a": {"b": {"c": [1, {"d": null}], "e": "x"}, "f": 1.5},
+            "meta": {"tag": "y"},
+            "list": [10, 20],
+            "": "empty key",
+            "nothing": null,
+        });
+        for value in [&entity, &json!([1, 2]), &json!("text"), &json!(null)] {
+            for select in [
+                "id",
+                "a,a.b,a.b.c",
+                "a.b.c,a.b,a",
+                "id,id",
+                "id,a.b,id,a.b",
+                "missing",
+                "missing,id,a.missing,a.b.c.d",
+                "name,meta.tag",
+                "meta.tag,name,id",
+                " a.b.e , id ",
+                "list.0,list",
+                "nothing,a.b.c",
+                "",
+                "id,,name",
+            ] {
+                let paths = parse_select(select);
+                let before = serde_json::to_string(&select_fields_before(value, &paths)).unwrap();
+                let selected = SelectedFields::new(value, &paths);
+                assert_eq!(
+                    serde_json::to_string(&selected).unwrap(),
+                    before,
+                    "{select:?}"
+                );
+                assert_eq!(selected.into_owned().to_string(), before, "{select:?}");
+                assert_eq!(
+                    select_fields(value, &paths).to_string(),
+                    before,
+                    "{select:?}"
+                );
+            }
+        }
+        let paths = parse_select("a,a.b,a.b.c,a.b.c,missing");
+        assert_eq!(
+            serde_json::to_string(&SelectedFields::new(&json!({"a": {"b": {"c": 1}}}), &paths))
+                .unwrap(),
+            r#"{"a":{"b":{"c":1}},"a.b":{"c":1},"a.b.c":1}"#
+        );
     }
 }
