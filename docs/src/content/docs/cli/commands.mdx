@@ -727,8 +727,10 @@ request errors are written by the CLI: the request, the API origin and the
 HTTP status, with the problem's `code` when it is a known auth error code. They
 never repeat text from the server's error body, not even a request id, with or
 without `--verbose`, because a gateway can echo the request URL and any
-credentials in it. The same applies when a claim-required refusal is followed
-by a claim link that cannot be created.
+credentials in it. The same applies, for every command, when a claim-required
+refusal is followed by a claim link that cannot be created: the failure is
+named by HTTP status or a fixed text, and `--verbose` does not print that
+request's error body.
 
 It shows the account's plan, its dev environment tier, the surfaces the
 account can use and, for each one it can't, the reason and how to unlock it.

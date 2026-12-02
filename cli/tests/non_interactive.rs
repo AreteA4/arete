@@ -640,6 +640,98 @@ fn auth_whoami_claim_recovery_never_prints_a_gateway_error_that_echoes_the_api_u
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn verbose_claim_recovery_never_prints_a_gateway_error_that_echoes_the_api_url() {
+    // `auth rename` reaches the shared claim recovery with `--verbose`: the
+    // rename is refused with a claim action, then creating the claim link
+    // fails at a gateway that echoes secrets in its body.
+    let gateway = mock_api(|path| {
+        if path.contains("claim-links") {
+            (
+                500,
+                r#"{"error":"upstream /api/SECRET?token=SECRET failed","detail":"SECRET"}"#,
+            )
+        } else {
+            (
+                403,
+                r#"{"error":"Claim required","code":"agent-claim-required","action":{"type":"claim_agent","method":"POST","path":"/api/agents/me/claim-links"}}"#,
+            )
+        }
+    });
+    let api_url = format!("{gateway}/api/SECRET?token=SECRET");
+    let Some(run) = a4_in_terminal(
+        &format!("[profiles.agent.keys]\n\"{api_url}\" = \"a4_ak_synthetic-agent-key\"\n"),
+        &[
+            "--verbose",
+            "--profile",
+            "agent",
+            "auth",
+            "rename",
+            "new-name",
+        ],
+        &[("ARETE_API_URL", &api_url)],
+    ) else {
+        eprintln!("skipped: `script` is not installed");
+        return;
+    };
+    let all = format!("{}{}", run.stdout, run.stderr);
+
+    assert!(
+        all.contains("Could not create a claim link (the API answered 500"),
+        "{all}"
+    );
+    assert_eq!(run.status.code(), Some(20), "{all}");
+    assert!(
+        !all.contains("SECRET"),
+        "the verbose claim recovery printed the gateway's copy of a secret"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claim_recovery_never_prints_an_invalid_app_origin() {
+    // The claim link is created, but ARETE_APP_ORIGIN, which it is checked
+    // against, is malformed and holds a synthetic credential.
+    let api = mock_api(|path| {
+        if path.contains("claim-links") {
+            (
+                200,
+                r#"{"schemaVersion":1,"action":{"type":"claim_agent","url":"https://app.example/claim#t","elicitationId":"e1","expiresAt":"2030-01-01T00:00:00Z"}}"#,
+            )
+        } else if path.contains("agents/me") {
+            (
+                403,
+                r#"{"error":"Claim required","code":"agent-claim-required","action":{"type":"claim_agent","method":"POST","path":"/api/agents/me/claim-links"}}"#,
+            )
+        } else {
+            (404, r#"{"error":"Not found"}"#)
+        }
+    });
+    let Some(run) = a4_in_terminal(
+        &format!("[profiles.agent.keys]\n\"{api}\" = \"a4_ak_synthetic-agent-key\"\n"),
+        &["--profile", "agent", "auth", "whoami"],
+        &[
+            ("ARETE_API_URL", &api),
+            ("ARETE_APP_ORIGIN", "https://ops:SECRET@[bad?token=SECRET"),
+        ],
+    ) else {
+        eprintln!("skipped: `script` is not installed");
+        return;
+    };
+    let all = format!("{}{}", run.stdout, run.stderr);
+
+    assert!(
+        all.contains("Could not create a claim link (the link could not be created or checked"),
+        "{all}"
+    );
+    assert_eq!(run.status.code(), Some(20), "{all}");
+    assert!(
+        !all.contains("SECRET"),
+        "the claim recovery printed the configured app origin"
+    );
+}
+
 #[test]
 fn init_yes_json_succeeds_in_an_empty_directory_without_a_tty() {
     let home = tempfile::tempdir().expect("tempdir");

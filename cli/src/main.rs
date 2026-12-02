@@ -1324,6 +1324,10 @@ fn main() {
             } else {
                 eprintln!("{} {}", "Error:".red().bold(), api_error);
                 if has_claim_action && ui::interactive() {
+                    // `--verbose` prints API error bodies as they arrive; a
+                    // gateway can echo the request URL, and credentials in
+                    // it, in this follow-up's body.
+                    api_client::set_verbose_api_errors(false);
                     match api_client::ApiClient::new()
                         .and_then(|client| client.agent_claim_link())
                         .and_then(|ready| {
@@ -1379,7 +1383,8 @@ fn main() {
 /// Why the claim link that follows a claim-required refusal could not be
 /// created, written here. A gateway in front of a custom API URL can echo
 /// the request URL, and credentials in it, in its error body, so an API
-/// refusal or an unreadable response is named by status only.
+/// refusal or an unreadable response is named by status only, and any other
+/// failure by a fixed text.
 fn claim_link_failure(error: &anyhow::Error) -> String {
     if let Some(refusal) = error.downcast_ref::<api_client::ApiClientError>() {
         format!("the API answered {}", refusal.status)
@@ -1398,8 +1403,9 @@ fn claim_link_failure(error: &anyhow::Error) -> String {
             .trim_end_matches('.')
             .to_string()
     } else {
-        // Written by the CLI, for example an unsafe claim URL.
-        error.to_string()
+        // For example an unsafe claim URL or an invalid ARETE_APP_ORIGIN,
+        // whose own messages can quote configuration.
+        "the link could not be created or checked against the app origin".to_string()
     }
 }
 

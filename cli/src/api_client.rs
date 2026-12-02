@@ -3572,8 +3572,10 @@ impl ApiClient {
                 DEFAULT_APP_ORIGIN.to_string()
             }
         });
+        // The value is not repeated: a malformed one can still hold
+        // credentials.
         let mut origin = url::Url::parse(&value)
-            .with_context(|| format!("Invalid ARETE_APP_ORIGIN: {value}"))?;
+            .map_err(|error| anyhow::anyhow!("ARETE_APP_ORIGIN is not a valid URL ({error})"))?;
         if !origin.username().is_empty()
             || origin.password().is_some()
             || origin.query().is_some()
