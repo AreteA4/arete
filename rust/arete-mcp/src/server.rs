@@ -6242,10 +6242,30 @@ impl ServerHandler for AreteMcp {
     /// own, bounded answer; a timed-out tool that changes something
     /// ([`deadline::CHANGING_TOOLS`]) is not called retryable.
     ///
+    /// A call whose request is cancelled is dropped at once, its requests in
+    /// flight and their connections with it, unless it has passed its point
+    /// of no return (it has sent a change); see [`crate::cancel`]. No reply
+    /// is written for it either way.
+    ///
     /// Not the call `tool_handler` would write for a second reason: every
     /// tool's result is held to the tool-result cap here, on its way out of
     /// the router, with or without a deadline.
     async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let cancelled = context.ct.clone();
+        let call = self.call_tool_until_its_deadline(request, context);
+        crate::cancel::unless_cancelled(cancelled.cancelled(), call)
+            .await
+            .unwrap_or_else(|| Err(McpError::internal_error("Request cancelled", None)))
+    }
+}
+
+impl AreteMcp {
+    /// The tool call, bounded by its deadline; see `call_tool`.
+    async fn call_tool_until_its_deadline(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -11686,5 +11706,318 @@ mod stream_read_tests {
             text(get_recent_result(&sorted, "unknown", VIEW, true, None).await),
             r#"{"entities":[],"ready":true,"returned":0,"total_cached":0,"view":"Thing/list"}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    };
+
+    use super::*;
+    use crate::handler_budget::{Budget, MAX_RUNNING_HANDLERS};
+    use crate::stdio_framing::MAX_REQUESTS_IN_FLIGHT;
+
+    /// How soon after its cancellation is read a call that has not passed
+    /// its point of no return must have closed its connection and given its
+    /// place back.
+    const BOUND: Duration = Duration::from_secs(1);
+
+    /// An API that accepts every connection and never answers, counting the
+    /// connections it accepted and those the client closed, and recording
+    /// the first line of each request.
+    #[derive(Default)]
+    struct Hanging {
+        accepted: AtomicUsize,
+        closed: AtomicUsize,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl Hanging {
+        fn start() -> (String, Arc<Self>) {
+            use std::io::Read;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let api = Arc::new(Self::default());
+            let counts = Arc::clone(&api);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    counts.accepted.fetch_add(1, Ordering::SeqCst);
+                    let counts = Arc::clone(&counts);
+                    std::thread::spawn(move || {
+                        let mut seen = Vec::new();
+                        let mut recorded = false;
+                        let mut buffer = [0u8; 8192];
+                        while let Ok(read @ 1..) = stream.read(&mut buffer) {
+                            if recorded {
+                                continue;
+                            }
+                            seen.extend_from_slice(&buffer[..read]);
+                            if let Some(end) = seen.windows(2).position(|bytes| bytes == b"\r\n") {
+                                let line = String::from_utf8_lossy(&seen[..end]).to_string();
+                                counts.requests.lock().unwrap().push(line);
+                                recorded = true;
+                            }
+                        }
+                        counts.closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            (format!("http://{address}"), api)
+        }
+
+        fn open(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst) - self.closed.load(Ordering::SeqCst)
+        }
+
+        fn requested(&self, line: &str) -> bool {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().any(|request| request.starts_with(line))
+        }
+    }
+
+    /// A server whose registry, recovery and sandbox requests go to `base`.
+    fn server(base: &str) -> AreteMcp {
+        AreteMcp {
+            registry: RegistryClient::with_base_url(base),
+            recovery: RecoveryClient::for_api(base, "a4_sk_agent", Duration::from_millis(1500)),
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None),
+                crate::sandbox::SandboxClient::from_values(
+                    Some(crate::sandbox::tests::SANDBOX.into()),
+                    Some("a4_sk_agent".into()),
+                    Some(base.to_string()),
+                ),
+            )
+        }
+    }
+
+    /// A client of `server` served as `a4 mcp` serves it, under `budget`.
+    struct Session {
+        input: WriteHalf<DuplexStream>,
+        replies: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    }
+
+    impl Session {
+        async fn open(server: AreteMcp, budget: &Budget) -> Self {
+            let (client, server_end) = tokio::io::duplex(1 << 20);
+            let (read, write) = tokio::io::split(server_end);
+            tokio::spawn(crate::serve_under(server, read, write, budget.clone()));
+            let (output, input) = tokio::io::split(client);
+            let mut session = Self {
+                input,
+                replies: BufReader::new(output).lines(),
+            };
+            session
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": { "name": "cancel-test", "version": "0" },
+                    },
+                })])
+                .await;
+            assert_eq!(session.next().await["id"], json!(0));
+            session
+                .send(&[json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })])
+                .await;
+            session
+        }
+
+        async fn send(&mut self, messages: &[Value]) {
+            let mut input = String::new();
+            for message in messages {
+                input += &format!("{message}\n");
+            }
+            self.input.write_all(input.as_bytes()).await.unwrap();
+        }
+
+        async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.replies.next_line());
+            let line = line.await.expect("a reply within 10 s").unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// That nothing was written for the cancelled calls: the next reply
+        /// is that of a ping sent now.
+        async fn assert_only_the_ping_is_answered(&mut self, id: u64) {
+            self.send(&[json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })])
+                .await;
+            let reply = self.next().await;
+            assert_eq!(
+                reply["id"],
+                json!(id),
+                "a cancelled call was answered: {reply}"
+            );
+        }
+    }
+
+    fn call(id: u64, tool: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        })
+    }
+
+    fn cancel(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": id },
+        })
+    }
+
+    /// Wait until `ready`, or fail once `limit` has passed since `since`.
+    async fn within(limit: Duration, since: Instant, what: &str, ready: impl Fn() -> bool) {
+        while !ready() {
+            assert!(since.elapsed() < limit, "{what} not within {limit:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    // Cancelled calls to a read tool whose API never answers: each is
+    // dropped as soon as its cancellation is read, so the API sees every
+    // connection closed within the bound, every handler place is free
+    // again, and the tasks the calls ran on are gone. A second round finds
+    // nothing left of the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_read_calls_close_their_connections_and_end_their_tasks_at_once() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        let tasks_before = alive_tasks();
+        let calls = 100;
+        for round in 1..=2u64 {
+            let ids: Vec<u64> = (0..calls).map(|call| round * 1000 + call).collect();
+            let opened_before = api.accepted.load(Ordering::SeqCst);
+            let requests: Vec<Value> = ids
+                .iter()
+                .map(|id| call(*id, "explore_programs", json!({})))
+                .collect();
+            session.send(&requests).await;
+            // As many calls as the transport passes on at once reach the
+            // API and wait there.
+            within(
+                Duration::from_secs(10),
+                Instant::now(),
+                "the calls reaching the API",
+                || api.accepted.load(Ordering::SeqCst) - opened_before >= MAX_REQUESTS_IN_FLIGHT,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(api.open(), MAX_REQUESTS_IN_FLIGHT, "round {round}");
+            assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - MAX_REQUESTS_IN_FLIGHT);
+
+            let cancels: Vec<Value> = ids.iter().map(|id| cancel(*id)).collect();
+            session.send(&cancels).await;
+            let cancelled = Instant::now();
+            within(BOUND, cancelled, "every connection closed", || {
+                api.open() == 0
+            })
+            .await;
+            within(BOUND, cancelled, "every place free", || {
+                budget.free() == MAX_RUNNING_HANDLERS
+            })
+            .await;
+            within(BOUND, cancelled, "the calls' tasks gone", || {
+                alive_tasks() <= tasks_before
+            })
+            .await;
+            session
+                .assert_only_the_ping_is_answered(round * 1000 + 999)
+                .await;
+        }
+        let opened = api.accepted.load(Ordering::SeqCst);
+        assert!(opened >= 2 * MAX_REQUESTS_IN_FLIGHT, "{opened} connections");
+        assert_eq!(api.open(), 0);
+    }
+
+    // A change cancelled once it has been sent runs on: its connection
+    // stays open and its place taken until the call ends on its own, here
+    // when its request times out, and still no reply is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_cancelled_past_its_point_of_no_return_runs_to_its_end() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        let rename = call(5, "rename_agent", json!({ "display_name": "Renamed" }));
+        session.send(&[rename]).await;
+        within(
+            Duration::from_secs(10),
+            Instant::now(),
+            "the change sent",
+            || api.requested("PATCH /api/agents/me "),
+        )
+        .await;
+
+        session.send(&[cancel(5)]).await;
+        let cancelled = Instant::now();
+        tokio::time::sleep(BOUND / 2).await;
+        assert_eq!(api.open(), 1, "the change in flight was dropped");
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
+
+        within(
+            Duration::from_secs(10),
+            cancelled,
+            "the change's own end",
+            || api.open() == 0 && budget.free() == MAX_RUNNING_HANDLERS,
+        )
+        .await;
+        assert!(cancelled.elapsed() > BOUND, "{:?}", cancelled.elapsed());
+        session.assert_only_the_ping_is_answered(6).await;
+    }
+
+    // A change cancelled before it is sent is dropped like a read, and the
+    // change is never sent: a sandbox action whose token mint does not
+    // answer never reaches the action route.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_cancelled_before_its_point_of_no_return_is_dropped_and_never_sent() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        let invoke = call(
+            7,
+            "sandbox_invoke",
+            json!({ "action": "withdraw", "args": { "lamports": "5" } }),
+        );
+        session.send(&[invoke]).await;
+        within(
+            Duration::from_secs(10),
+            Instant::now(),
+            "the token mint sent",
+            || api.requested("POST /ws/sessions "),
+        )
+        .await;
+
+        session.send(&[cancel(7)]).await;
+        let cancelled = Instant::now();
+        within(BOUND, cancelled, "the mint's connection closed", || {
+            api.open() == 0
+        })
+        .await;
+        within(BOUND, cancelled, "the place free", || {
+            budget.free() == MAX_RUNNING_HANDLERS
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let requests = api.requests.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("/actions/")),
+            "{requests:?}"
+        );
+        session.assert_only_the_ping_is_answered(8).await;
     }
 }

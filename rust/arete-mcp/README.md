@@ -65,18 +65,27 @@ line counts toward, is not sent: its request is answered with an `Internal
 error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
-32 back at once, but its handler is not stopped: it runs to its end and its
-reply is dropped; a result it had already returned stays counted toward the
-32 MiB until then. So request handlers are capped as well, at 1024: each
-request keeps a place under that cap until its handler finishes, cancelled
-or not, and until its reply is written or, once cancelled, dropped. A
-request past that cap is answered with the same `Server busy` error without
-being run, before more input is decoded. Cancelling calls to a slow tool so
-never piles up running handlers, or the tasks and memory they hold, and
-refusals wait on a stalled stdout rather than pile up. An id is free again
-once its request is answered; a cancelled request's id stays taken, and its
-bytes counted, until its handler's reply comes back and is dropped, and a
-request repeating it is answered with `Duplicate request id` until then. A
+32 back at once and is never answered. Its tool call is stopped as soon as
+the cancellation is read: the requests it has in flight are dropped, their
+connections closed, and its task ends. A call that changes something is
+stopped that way only until it sends the change: a transaction submitted, a
+sandbox action, an execution prepared, a dev environment or account
+changed. Code about to send such a request marks the call's point of no
+return (`cancel::point_of_no_return`). Cancelled after that, the call runs
+to its own end under its existing time limits, so the change is never cut
+off from the call's record of it, and only its reply is dropped; a result
+it had already returned stays counted toward the 32 MiB until then. So
+request handlers are capped as well, at 1024: each request keeps a place
+under that cap until its handler stops, and until its reply is written or,
+once cancelled, dropped. A request past that cap is answered with the same
+`Server busy` error without being run, before more input is decoded. A
+cancelled call gives its place back as soon as it stops, so cancelling
+calls never piles up running handlers, or the tasks and memory they hold,
+and refusals wait on a stalled stdout rather than pile up. An id is free
+again once its request is answered; a cancelled request's id stays taken,
+and its bytes counted, until its handler has stopped and its reply is
+dropped (at once for a call that has sent no change), and a request
+repeating it is answered with `Duplicate request id` until then. A
 handler that panics is answered with an `Internal error` (`-32603`) and
 gives its place back.
 
@@ -458,8 +467,10 @@ within one `a4 mcp` session.
 **What survives what.**
 
 - _A host that cancels a call or gives up on it_ (`notifications/cancelled`,
-  or its own timeout): everything. The call keeps running and its result
-  is remembered, though its answer is lost. A retry while it runs gets
+  or its own timeout): everything. A cancellation read before the step is
+  prepared stops the call with nothing prepared or signed; past that, and
+  on a host's own timeout, the call keeps running and its result is
+  remembered, though its answer is lost. A retry while it runs gets
   `step-in-flight` with the execution to read; a retry after it finished
   is answered from memory.
 - _A restart of `a4 mcp`_: nothing. The server then knows of no run, so a

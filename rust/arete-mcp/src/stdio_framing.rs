@@ -183,9 +183,9 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 /// results, and as many handlers at most build one at a time. Far more
 /// than a client runs at once in practice. A request cancelled under a
 /// [`Budget`] gives its place here back at once, as no reply will be
-/// written for it; its handler runs on under the budget's own, larger cap,
-/// and a result it has already returned stays counted under the budget's
-/// bytes until it comes back to be dropped.
+/// written for it; its handler counts under the budget's own, larger cap
+/// until it stops, and a result it has already returned stays counted
+/// under the budget's bytes until it comes back to be dropped.
 pub(crate) const MAX_REQUESTS_IN_FLIGHT: usize = 32;
 
 /// Cap on the string ids of the requests awaiting a reply, in bytes between

@@ -780,3 +780,181 @@ fn a4_mcp_keeps_memory_bounded_through_a_50_mib_line() {
     let status = child.wait().expect("wait for a4 mcp");
     assert!(status.success(), "a4 mcp exited with {status}");
 }
+
+/// Connections accepted by an API that never answers, and how many of
+/// them the client has closed.
+#[derive(Default)]
+struct Hanging {
+    accepted: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicUsize,
+}
+
+impl Hanging {
+    /// `http://<address>` of an API that accepts every connection, reads
+    /// what it is sent and never answers.
+    fn start() -> (String, std::sync::Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let api = std::sync::Arc::new(Self::default());
+        let counts = std::sync::Arc::clone(&api);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counts.accepted.fetch_add(1, Ordering::SeqCst);
+                let counts = std::sync::Arc::clone(&counts);
+                thread::spawn(move || {
+                    let mut buffer = [0u8; 8192];
+                    while let Ok(1..) = stream.read(&mut buffer) {}
+                    counts.closed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (format!("http://{address}"), api)
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn open(&self) -> usize {
+        self.accepted() - self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Wait until `ready`, or panic with `what` once `limit` has passed since
+/// `since`.
+fn wait_until(limit: Duration, since: Instant, what: &str, ready: impl Fn() -> bool) {
+    while !ready() {
+        assert!(since.elapsed() < limit, "{what} not within {limit:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The resident memory of `pid`, in KiB.
+#[cfg(target_os = "linux")]
+fn rss_kib(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("process status");
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .expect("VmRSS");
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Cancelled tool calls to an API that never answers are stopped: 100
+/// `explore_programs` calls, cancelled once they wait on the API, and then
+/// 100 more, leave no connection open a second after their cancellations
+/// are sent, no reply is written for any of them, and the server's memory
+/// does not grow from one round to the next.
+#[test]
+fn a4_mcp_closes_the_connections_of_cancelled_calls() {
+    const BOUND: Duration = Duration::from_secs(1);
+    let (api_url, api) = Hanging::start();
+    let home = tempfile::tempdir().expect("home directory");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_a4"))
+        .arg("mcp")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("ARETE_API_KEY")
+        .env_remove("ARETE_PROFILE")
+        .env_remove("ARETE_CREDENTIALS_PATH")
+        .env("ARETE_API_URL", &api_url)
+        .env("CI", "1")
+        .env("DO_NOT_TRACK", "1")
+        .env("A4_NO_UPDATE_CHECK", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn a4 mcp");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let (replies_tx, replies) = mpsc::channel::<serde_json::Value>();
+    let stdout = child.stdout.take().expect("child stdout");
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            let _ = replies_tx.send(serde_json::from_str(&line).expect("a JSON reply"));
+        }
+    });
+    let next = || {
+        replies
+            .recv_timeout(RESPONSE_TIMEOUT)
+            .expect("a reply from a4 mcp")
+    };
+
+    // The entitlements lookup at start-up goes to the same API and gives
+    // up after 3 s; the server answers once it has.
+    stdin
+        .write_all(handshake(false).as_bytes())
+        .expect("write the handshake");
+    assert_eq!(next()["id"], 0);
+    wait_until(
+        Duration::from_secs(10),
+        Instant::now(),
+        "the lookup closed",
+        || api.open() == 0,
+    );
+
+    let mut rss_after = Vec::new();
+    for round in 1..=2 {
+        let ids: Vec<u64> = (0..100).map(|call| round * 1000 + call).collect();
+        let opened_before = api.accepted();
+        let mut calls = String::new();
+        for id in &ids {
+            calls += &format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"explore_programs\",\"arguments\":{{}}}}}}\n"
+            );
+        }
+        stdin.write_all(calls.as_bytes()).expect("write the calls");
+        stdin.flush().expect("flush the calls");
+        wait_until(
+            Duration::from_secs(10),
+            Instant::now(),
+            "the calls reaching the API",
+            || api.accepted() - opened_before >= 32,
+        );
+        thread::sleep(Duration::from_secs(3));
+        assert!(api.open() >= 32, "round {round}: {} open", api.open());
+
+        let mut cancels = String::new();
+        for id in &ids {
+            cancels += &format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{id}}}}}\n"
+            );
+        }
+        stdin
+            .write_all(cancels.as_bytes())
+            .expect("write the cancels");
+        stdin.flush().expect("flush the cancels");
+        let cancelled = Instant::now();
+        wait_until(BOUND, cancelled, "every connection closed", || {
+            api.open() == 0
+        });
+
+        // Nothing was written for the cancelled calls: the next reply is
+        // that of a ping sent now.
+        let ping = round * 1000 + 999;
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{ping},\"method\":\"ping\"}}"
+        )
+        .expect("write a ping");
+        let reply = next();
+        assert_eq!(reply["id"], ping, "a cancelled call was answered: {reply}");
+        #[cfg(target_os = "linux")]
+        rss_after.push(rss_kib(child.id()));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let grown = rss_after[1].saturating_sub(rss_after[0]);
+        assert!(
+            grown < 4 * 1024,
+            "resident memory grew by {grown} KiB over a second round: {rss_after:?}"
+        );
+    }
+    let _ = rss_after;
+
+    drop(stdin);
+    let status = child.wait().expect("wait for a4 mcp");
+    assert!(status.success(), "a4 mcp exited with {status}");
+}

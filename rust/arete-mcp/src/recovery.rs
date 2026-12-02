@@ -190,6 +190,7 @@ impl RecoveryClient {
             return Err(anyhow!("display_name must not be empty"));
         }
         let body = serde_json::json!({ "displayName": display_name });
+        crate::cancel::point_of_no_return();
         match self
             .request_json_with_body(Method::PATCH, "/api/agents/me", Some(&body))
             .await
@@ -200,6 +201,7 @@ impl RecoveryClient {
     }
 
     pub async fn create_claim_link(&self) -> Result<ReadyRecoveryActionV1> {
+        crate::cancel::point_of_no_return();
         let ready: ReadyRecoveryActionV1 = self
             .request_json(Method::POST, "/api/agents/me/claim-links")
             .await?;

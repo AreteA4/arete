@@ -503,6 +503,7 @@ impl EnvApi {
         if let Some(template) = template {
             body["template"] = json!(template);
         }
+        crate::cancel::point_of_no_return();
         self.post("/dev/environments", body).await
     }
 
@@ -528,16 +529,19 @@ impl EnvApi {
     }
 
     pub async fn delete(&self, env: &str) -> Result<()> {
+        crate::cancel::point_of_no_return();
         self.call(reqwest::Method::DELETE, &Self::env_path(env, "")?, None)
             .await
             .map(|_| ())
     }
 
     pub async fn wake(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/wake")?, json!({})).await
     }
 
     pub async fn sleep(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/sleep")?, json!({})).await
     }
 
@@ -546,6 +550,7 @@ impl EnvApi {
             Some(name) => json!({ "name": name }),
             None => json!({}),
         };
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/checkpoints")?, body).await
     }
 
@@ -566,6 +571,7 @@ impl EnvApi {
                 .and_then(|item| item["id"].as_str().map(str::to_string))
                 .ok_or_else(|| anyhow!("No checkpoint named '{checkpoint}'"))?
         };
+        crate::cancel::point_of_no_return();
         self.call(
             reqwest::Method::DELETE,
             &Self::env_path(env, &format!("/checkpoints/{id}"))?,
@@ -580,6 +586,7 @@ impl EnvApi {
         if !valid_env_name(name) {
             bail!("Environment names are 1-63 lowercase letters, digits or '-' (got '{name}')");
         }
+        crate::cancel::point_of_no_return();
         self.post(
             &Self::env_path(env, "/branch")?,
             json!({ "checkpoint": checkpoint, "name": name }),
@@ -588,6 +595,7 @@ impl EnvApi {
     }
 
     pub async fn restore(&self, env: &str, checkpoint: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(
             &Self::env_path(env, "/restore")?,
             json!({ "checkpoint": checkpoint }),
@@ -598,11 +606,13 @@ impl EnvApi {
     /// Refresh every account the environment never wrote (and did not pin)
     /// from mainnet; `keep` adds accounts to leave alone this time.
     pub async fn rebase(&self, env: &str, keep: &[String]) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/rebase")?, json!({ "pinned": keep }))
             .await
     }
 
     pub async fn reset(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/reset")?, json!({})).await
     }
 
@@ -650,6 +660,7 @@ impl EnvApi {
         if let Some(alias) = live_alias {
             body["liveAlias"] = json!(alias);
         }
+        crate::cancel::point_of_no_return();
         self.call_leased(
             reqwest::Method::POST,
             &Self::env_path(env, "/stacks")?,
@@ -681,6 +692,7 @@ impl EnvApi {
         holder: &str,
         force: bool,
     ) -> Result<Option<Lease>> {
+        crate::cancel::point_of_no_return();
         let answer = self
             .post(
                 &Self::env_path(env, "/lease")?,
@@ -703,6 +715,7 @@ impl EnvApi {
         holder: &str,
         generation: i64,
     ) -> Result<Lease> {
+        crate::cancel::point_of_no_return();
         let answer = self
             .post(
                 &Self::env_path(env, "/lease")?,
@@ -714,6 +727,7 @@ impl EnvApi {
 
     /// Release lease `generation` (a stale one releases nothing).
     pub async fn release_lease(&self, env: &str, generation: i64) -> Result<()> {
+        crate::cancel::point_of_no_return();
         self.call_leased(
             reqwest::Method::DELETE,
             &Self::env_path(env, "/lease")?,
@@ -1041,6 +1055,7 @@ impl EnvRpc {
         if lamports > MAX_FUND_LAMPORTS {
             bail!("At most 1,000,000 SOL per fund");
         }
+        crate::cancel::point_of_no_return();
         self.op("fund", json!({ "pubkey": pubkey, "lamports": lamports }))
             .await
     }
@@ -1064,18 +1079,22 @@ impl EnvRpc {
             check_pubkey(program, "tokenProgram")?;
             params["tokenProgram"] = json!(program);
         }
+        crate::cancel::point_of_no_return();
         self.op("setTokenBalance", params).await
     }
 
     pub async fn warp(&self, target: WarpTarget) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.op("warp", target.params()).await
     }
 
     pub async fn pause(&self) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.op("pause", json!({})).await
     }
 
     pub async fn resume(&self) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.op("resume", json!({})).await
     }
 
@@ -1086,6 +1105,7 @@ impl EnvRpc {
         if include_owned {
             params["includeOwned"] = json!(true);
         }
+        crate::cancel::point_of_no_return();
         self.op("resetAccount", params).await
     }
 
@@ -1098,6 +1118,7 @@ impl EnvRpc {
         } else if include_owned {
             params["includeOwned"] = json!(true);
         }
+        crate::cancel::point_of_no_return();
         self.op("pin", params).await
     }
 
@@ -1108,6 +1129,7 @@ impl EnvRpc {
         if stop {
             params["stop"] = json!(true);
         }
+        crate::cancel::point_of_no_return();
         self.op("follow", params).await
     }
 
@@ -1119,6 +1141,8 @@ impl EnvRpc {
         let mut params = json!({ "scenario": scenario });
         if dry_run {
             params["dryRun"] = json!(true);
+        } else {
+            crate::cancel::point_of_no_return();
         }
         self.op("scenario", params).await
     }
@@ -1151,6 +1175,7 @@ impl EnvRpc {
         let op = if simulate {
             "simulateBundle"
         } else {
+            crate::cancel::point_of_no_return();
             "sendBundle"
         };
         self.op(op, json!({ "transactions": transactions })).await

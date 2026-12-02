@@ -346,6 +346,7 @@ impl ProtocolApi {
             Value::Object(_) => request.args.clone(),
             _ => bail!("step args must be a JSON object"),
         };
+        crate::cancel::point_of_no_return();
         let (status, prepared) = self
             .api_json(
                 reqwest::Method::POST,
@@ -415,6 +416,7 @@ impl ProtocolApi {
         execution_id: &str,
         signed_transactions: &[String],
     ) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         let (status, submitted) = self
             .api_json(
                 reqwest::Method::POST,

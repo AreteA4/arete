@@ -144,6 +144,9 @@ impl ProtocolAgent {
             )
         })?;
         let url = format!("{origin}/api/account/squads{route}");
+        if method != reqwest::Method::GET {
+            crate::cancel::point_of_no_return();
+        }
         let mut request = self.http.request(method, &url).bearer_auth(&key);
         if let Some(body) = body {
             request = request.json(&body);

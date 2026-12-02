@@ -3,15 +3,17 @@
 //! of the results those replies carry.
 //!
 //! rmcp runs each request's handler in a task of its own. A
-//! `notifications/cancelled` only cancels the request's token, which the
-//! handlers here do not watch, so the handler runs on to its end, and its
-//! reply is then dropped unsent. The stdio transport forgets a cancelled
-//! request at once, as no reply will answer it, so its place among the
-//! requests the transport has in flight is free again while its handler
-//! still runs. Nothing is written for such a handler either, so a stdout
-//! the client does not read holds nothing back. A client that sent
-//! requests to a slow tool and cancelled each one could so start handlers
-//! without end, each with a task and the memory its call holds.
+//! `notifications/cancelled` only cancels the request's token. The Arete
+//! server's tool calls watch it and stop at once, unless they have passed
+//! their point of no return ([`crate::cancel`]); a handler that does not
+//! stop runs on to its end, and its reply is then dropped unsent. The stdio
+//! transport forgets a cancelled request at once, as no reply will answer
+//! it, so its place among the requests the transport has in flight is free
+//! again while its handler may still run. Nothing is written for such a
+//! handler either, so a stdout the client does not read holds nothing
+//! back. A client that sent requests to a slow tool that does not stop and
+//! cancelled each one could so start handlers without end, each with a
+//! task and the memory its call holds.
 //!
 //! A [`Budget`] holds [`MAX_RUNNING_HANDLERS`] places. The stdio transport
 //! takes one as it admits a request ([`StdioTransport::with_budget`]) and
@@ -73,12 +75,14 @@
 //! other reply; rmcp would otherwise drop the request without a reply and
 //! the transport would keep its place until the session ends.
 //!
-//! Handlers are not stopped on cancellation: dropping one part way could
-//! cut a tool off between a change and the record of it (a transaction
-//! sent but its answer never built, a dev environment change half made),
-//! and would bound only handlers that yield. Counting them until they end
-//! bounds every handler, whatever it awaits, and leaves each tool behaving
-//! as it does for a client that is still waiting.
+//! Handlers are not stopped here on cancellation: whether one may be
+//! dropped part way is the server's to decide, as dropping it could cut a
+//! tool off between a change and the record of it (a transaction sent but
+//! its answer never built, a dev environment change half made). The Arete
+//! server drops a cancelled tool call only before such a change is sent
+//! ([`crate::cancel`]); one past that point runs to its end under its own
+//! deadline. Counting each handler until it ends bounds every handler,
+//! whatever it awaits, those that run on included.
 //!
 //! [`StdioTransport::with_budget`]: crate::stdio_framing::StdioTransport::with_budget
 
@@ -100,10 +104,13 @@ use crate::registry::MAX_RESPONSE_BYTES;
 use crate::stdio_framing::{MAX_MESSAGE_BYTES, REPLY_TOO_LONG};
 
 /// Cap on requests whose handler is running or whose reply is not yet
-/// written, cancelled requests' included until their handler finishes and
+/// written, cancelled requests' included until their handler stops and
 /// their reply is dropped. Far above the stdio transport's cap on requests
 /// in flight, which counts only requests not cancelled: what fills this
-/// one is cancelled requests whose handler runs on.
+/// one is cancelled requests whose handler runs on. A cancelled tool call
+/// of the Arete server stops at once and gives its place back, unless it
+/// has passed its point of no return ([`crate::cancel`]): only those run
+/// on, each under its own deadline.
 pub const MAX_RUNNING_HANDLERS: usize = 1024;
 
 /// Cap on the results handlers have returned whose reply is not yet written
@@ -264,9 +271,9 @@ impl<S: Service<RoleServer>> Service<RoleServer> for HandlerBudget<S> {
     ) -> impl Future<Output = Result<<RoleServer as ServiceRole>::Resp, ErrorData>> + MaybeSendFuture + '_
     {
         // Held by the handler's future, so the handler gives its place back
-        // when it finishes. rmcp does not wait for handlers when the client
-        // disconnects: one still running then keeps its place until it ends
-        // on its own, as cancelling its token does not stop it.
+        // when it finishes or is dropped. rmcp does not wait for handlers
+        // when the client disconnects, but cancels their tokens: one that
+        // does not stop on that keeps its place until it ends on its own.
         let admission = context
             .extensions
             .get::<Admission>()
