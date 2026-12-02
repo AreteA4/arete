@@ -243,17 +243,88 @@ fn check_exits_10_when_newer_and_0_when_current() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     assert!(stderr(&output).contains("up to date"));
+}
 
-    // An explicit downgrade is "available" (allowed when explicit).
+/// Publish a `manifest.json` for `version` on the test server.
+fn publish_manifest(server: &Server, version: &str) {
+    let manifest = serde_json::json!({
+        "schemaVersion": 1, "name": "a4", "version": version, "tag": format!("a4-cli-v{version}"),
+        "assets": {}, "checksums": "checksums.txt", "signature": "checksums.txt.minisig"
+    });
+    server.route(
+        &format!("/releases/a4-cli-v{version}/manifest.json"),
+        200,
+        manifest.to_string(),
+    );
+}
+
+fn check_json(sandbox: &Sandbox, server: &Server, version: &str) -> (Option<i32>, String, String) {
     let output = sandbox
-        .a4(&server)
-        .args(["self", "update", "0.0.1", "--check", "--json"])
+        .a4(server)
+        .args(["self", "update", "--check", "--json", version])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(10));
-    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
-    assert_eq!(json["latest"], "0.0.1");
+    (output.status.code(), stdout(&output), stderr(&output))
+}
+
+#[test]
+fn check_with_a_version_needs_an_existing_newer_release() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    publish_manifest(&server, "99.0.0");
+    publish_manifest(&server, "98.0.0");
+    publish_manifest(&server, "0.0.1");
+    publish_manifest(&server, VERSION);
+
+    // Newer and published: available, and the hint installs that version.
+    let (code, out, err) = check_json(&sandbox, &server, "98.0.0");
+    assert_eq!(code, Some(10), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["current"], VERSION);
+    assert_eq!(json["latest"], "98.0.0");
     assert_eq!(json["updateAvailable"], true);
+    let human = sandbox
+        .a4(&server)
+        .args(["self", "update", "--check", "98.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(10));
+    assert_eq!(
+        stderr(&human).trim(),
+        format!("a4 98.0.0 is available (you have {VERSION}). Run: a4 self update 98.0.0")
+    );
+
+    // Older and published: not an update.
+    let (code, out, err) = check_json(&sandbox, &server, "0.0.1");
+    assert_eq!(code, Some(0), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["latest"], "0.0.1");
+    assert_eq!(json["updateAvailable"], false);
+    let human = sandbox
+        .a4(&server)
+        .args(["self", "update", "--check", "0.0.1"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(
+        stderr(&human).trim(),
+        format!("a4 0.0.1 is older than the installed a4 {VERSION}; not an update")
+    );
+
+    // The installed version: up to date.
+    let (code, out, err) = check_json(&sandbox, &server, VERSION);
+    assert_eq!(code, Some(0), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["updateAvailable"], false);
+
+    // Not published: an error naming the latest version, no JSON verdict.
+    let (code, out, err) = check_json(&sandbox, &server, "9.9.9");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("a4 9.9.9 does not exist"), "{err}");
+    assert!(err.contains("The latest version is 99.0.0"), "{err}");
+    assert!(!sandbox.arete_home.join("downloads").exists());
 }
 
 #[test]

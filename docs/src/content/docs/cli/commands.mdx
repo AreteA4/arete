@@ -443,8 +443,11 @@ a4 self update                    # latest
 a4 self update 0.14.0             # specific version (downgrades allowed when explicit)
 a4 self update --check            # exit 10 if an update is available, 0 if current
 a4 self update --check --json     # {"current","latest","updateAvailable"}
+a4 self update --check 0.14.0     # exit 10 only if 0.14.0 is published and newer than this binary
 a4 self update --dry-run          # download and verify, print the plan, change nothing
 ```
+
+`--check` reports an update (exit `10`, `"updateAvailable": true`) only when the version it checks is newer than the installed binary. Without `VERSION` that is the `latest.json` version. With `VERSION` the release must also exist: a published older or equal version exits `0` with `"updateAvailable": false`, and a version with no release fails with `does not exist`. JSON `latest` is the version that was checked.
 
 `VERSION` follows the same rules as the installers: strict semver with an optional leading `v`, and a missing release is reported as `does not exist` with the latest version, unless it is the version `latest.json` names (still publishing).
 

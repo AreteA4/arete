@@ -55,8 +55,14 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
         is_newer(&target, current).unwrap_or(false)
     };
 
-    // 3. --check.
+    // 3. --check. An explicit VERSION is reported as available only when its
+    //    release exists (its manifest downloads) and it is newer than this
+    //    binary; a missing release is an error, never "available".
     if args.check {
+        if explicit {
+            fetch_manifest(&download_client(LATEST_TIMEOUT)?, &target)?;
+        }
+        let update_available = is_newer(&target, current).unwrap_or(false);
         if json {
             println!(
                 "{}",
@@ -68,7 +74,14 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
                 }))?
             );
         } else if update_available {
-            eprintln!("a4 {target} is available (you have {current}). Run: a4 self update");
+            let command = if explicit {
+                format!("a4 self update {target}")
+            } else {
+                "a4 self update".to_string()
+            };
+            eprintln!("a4 {target} is available (you have {current}). Run: {command}");
+        } else if explicit && target != current {
+            eprintln!("a4 {target} is older than the installed a4 {current}; not an update");
         } else {
             eprintln!("a4 {current} is up to date");
         }
