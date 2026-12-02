@@ -66,7 +66,9 @@ have curl || have wget || die "need curl or wget on PATH (e.g. apt-get install -
 # transport failure). SECONDS bounds a lookup that only shapes a message.
 http_get() {
   if have curl; then
-    http_status=$(curl -sSL --retry 2 ${3:+--max-time "$3"} -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
+    # --max-time bounds each attempt, so a bounded lookup makes one attempt.
+    if [ -n "${3:-}" ]; then retries=0; else retries=2; fi
+    http_status=$(curl -sSL --retry "$retries" ${3:+--max-time "$3"} -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
   else
     # wget exits 8 on any HTTP error response, so read the final status line
     # from its server response (-S). Unknown status: 000 (generic failure).
