@@ -1,7 +1,10 @@
 # Test the release signature check embedded in docs/public/install.ps1: it
 # accepts the fixture signature for its tag and rejects another tag, another
 # key, another key under the release key id, a tampered file and a forged
-# trusted comment. Runs under Windows PowerShell 5.1 and PowerShell 7.
+# trusted comment. Also checks that install.ps1 rejects a version that is not
+# strict semver before it reaches a URL, and reports a 404 as "still
+# publishing" only for the version latest.json names. Runs under Windows
+# PowerShell 5.1 and PowerShell 7.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $fixtures = Join-Path $root 'cli/tests/fixtures/selfhost'
@@ -44,5 +47,41 @@ foreach ($case in $cases) {
     $failures++
   }
 }
+# Version validation and 404 wording, from the functions in install.ps1.
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($installer, [ref]$null, [ref]$null)
+foreach ($name in @('Get-ValidVersion', 'Get-MissingReleaseMessage')) {
+  $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+  if ($null -eq $definition) { throw "no function $name in install.ps1" }
+  Invoke-Expression $definition.Extent.Text
+}
+$LatestUrl = 'https://example.invalid/a4/latest.json'
+
+foreach ($good in @(@('0.62.1', '0.62.1'), @('v0.62.1', '0.62.1'), @('1.0.0-rc.1', '1.0.0-rc.1'))) {
+  $actual = Get-ValidVersion $good[0]
+  if ($actual -eq $good[1]) { Write-Output "ok   install.ps1 accepts the version '$($good[0])'" }
+  else { Write-Output "FAIL install.ps1 accepts the version '$($good[0])': got '$actual'"; $failures++ }
+}
+foreach ($bad in @('../../../x', ' 0.62.1', '0.62.1 ', "0.62.1`n", '0.62', 'vv0.62.1', '0.62.1/../../x', 'latest')) {
+  try {
+    $actual = Get-ValidVersion $bad
+    Write-Output "FAIL install.ps1 rejects the version '$bad': got '$actual'"
+    $failures++
+  } catch {
+    if ("$_" -like '*is not a semver version*') { Write-Output "ok   install.ps1 rejects the version '$bad'" }
+    else { Write-Output "FAIL install.ps1 rejects the version '$bad': $_"; $failures++ }
+  }
+}
+
+$url = 'https://example.invalid/a4-cli-v9.9.9/a4-win32-x64.exe'
+$messages = @(
+  @('a 404 for the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $url '9.9.9'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
+  @('a 404 for another version does not exist', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0'), 'a4 9.9.9 does not exist (missing *). The latest version is 0.63.0;*'),
+  @('a 404 with latest.json unreadable is not found', (Get-MissingReleaseMessage '9.9.9' $url $null), 'a4 9.9.9 was not found (missing *), and the latest version could not be read*')
+)
+foreach ($case in $messages) {
+  if ($case[1] -like $case[2]) { Write-Output "ok   install.ps1 $($case[0])" }
+  else { Write-Output "FAIL install.ps1 $($case[0]): $($case[1])"; $failures++ }
+}
+
 if ($failures -ne 0) { throw "$failures check(s) failed" }
 Write-Output "All install.ps1 signature checks passed ($($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion))"

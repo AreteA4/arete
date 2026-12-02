@@ -2,7 +2,9 @@
 //! (`A4_LATEST_URL`, `A4_MANIFEST_BASE_URL`). The full swap cannot be
 //! exercised here because release assets must be signed by the production
 //! key; the tests cover receipt gating, `--check` exit codes, the
-//! "still publishing" 404 path and signature rejection (binary untouched).
+//! 404 classification ("still publishing" only for the version `latest.json`
+//! names, "does not exist" otherwise), version validation and signature
+//! rejection (binary untouched).
 
 use std::collections::HashMap;
 use std::fs;
@@ -341,16 +343,64 @@ fn update_rejects_signature_from_another_key_and_keeps_binary() {
 }
 
 #[test]
-fn explicit_version_must_be_semver() {
+fn update_says_a_version_that_is_not_latest_does_not_exist() {
     let server = Server::start();
     let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    for extra in [vec![], vec!["--dry-run"]] {
+        let output = sandbox
+            .a4(&server)
+            .args(["self", "update", "9.9.9"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains("a4 9.9.9 does not exist (HTTP 404 for "),
+            "{err}"
+        );
+        assert!(err.contains("The latest version is 99.0.0"), "{err}");
+        assert!(!err.contains("retry"), "{err}");
+        assert_eq!(fs::read(&sandbox.binary).unwrap(), fs::read(A4).unwrap());
+    }
+
+    // The version latest.json names is the one release that can be in flight.
     let output = sandbox
         .a4(&server)
-        .args(["self", "update", "latest"])
+        .args(["self", "update", "v99.0.0", "--dry-run"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("semver"), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("Release 99.0.0 is still publishing; retry in a few minutes"),
+        "{err}"
+    );
+}
+
+#[test]
+fn explicit_version_must_be_semver() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    for version in ["latest", "../../../x", " 0.62.1", "0.62", "vv0.62.1"] {
+        for check in [false, true] {
+            let mut cmd = sandbox.a4(&server);
+            cmd.args(["self", "update", version]);
+            if check {
+                cmd.arg("--check");
+            }
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{version:?}");
+            let err = stderr(&output);
+            assert!(
+                err.contains(&format!("{version:?} is not a semver version")),
+                "{version:?}: {err}"
+            );
+            assert!(!sandbox.arete_home.join("downloads").exists());
+        }
+    }
 }
 
 /// Mirrors `platform::asset_name(platform_key())` for the host.

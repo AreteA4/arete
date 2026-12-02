@@ -39,6 +39,8 @@ Shells that were already open captured PATH before the install. Use the `A4_BIN`
 | `--install-dir <DIR>`, `A4_INSTALL_DIR`   | Install directory (default `~/.local/bin`; `XDG_BIN_HOME` is honoured)  |
 | `--no-modify-path`, `A4_NO_MODIFY_PATH=1` | Do not edit shell profiles or the Windows user PATH; `CI` also skips it |
 
+`VERSION` must be `x.y.z` (a leading `v` is accepted); anything else, such as `../x` or a version with spaces, is rejected before any download. A version with no published release is reported as `a4 9.9.9 does not exist`, with the latest version. Only the version `latest.json` names gets `Release <version> is still publishing; retry in a few minutes`, because the pointer can move a few minutes before the binaries finish uploading.
+
 Then, in a project:
 
 ```bash
@@ -443,6 +445,8 @@ a4 self update --check            # exit 10 if an update is available, 0 if curr
 a4 self update --check --json     # {"current","latest","updateAvailable"}
 a4 self update --dry-run          # download and verify, print the plan, change nothing
 ```
+
+`VERSION` follows the same rules as the installers: strict semver with an optional leading `v`, and a missing release is reported as `does not exist` with the latest version, unless it is the version `latest.json` names (still publishing).
 
 The download is verified (the minisign signature, for the release's tag, and the SHA-256; mandatory here) before the binary at the receipt path is swapped in place and the receipt updated. Requires the install receipt: a Cargo-built `a4` gets `a4 was not installed by the Arete installer` and must be rebuilt with `cargo install --locked a4-cli --force`.
 

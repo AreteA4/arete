@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde_json::json;
 
-use super::latest::{fetch_latest, is_newer};
+use super::latest::{fetch_latest, is_newer, parse_version_arg};
 use super::manifest::{download_client, download_release_file, fetch_manifest};
 use super::platform::{asset_name, platform_key};
 use super::receipt::Receipt;
@@ -42,13 +42,7 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
     // 2. Target version.
     let explicit = args.version.is_some();
     let target = match args.version.as_deref() {
-        Some(version) => {
-            let version = version.trim().trim_start_matches('v').to_string();
-            semver::Version::parse(&version).with_context(|| {
-                format!("{version:?} is not a semver version (example: 0.13.0)")
-            })?;
-            version
-        }
+        Some(version) => parse_version_arg(version)?,
         None => {
             fetch_latest(LATEST_TIMEOUT)
                 .context("Could not determine the latest a4 version")?

@@ -7,6 +7,9 @@
 #   2. install.sh, served a release whose checksums are not signed by the
 #      release key, stops before running the downloaded binary, and stops when
 #      no verifier is installed at all.
+#   3. install.sh reports a 404 as "still publishing" only for the version
+#      latest.json names, says any other missing version does not exist, and
+#      rejects a version that is not strict semver before downloading.
 #
 # Needs node, python3 and OpenSSL 3 (CI=true makes a missing OpenSSL 3 fail).
 set -euo pipefail
@@ -118,14 +121,15 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-install_sh() { # <PATH>
+install_sh() { # <PATH> [VERSION]
   env -i HOME="$work/home" PATH="$1" A4_MANIFEST_BASE_URL="http://127.0.0.1:$port" \
-    sh docs/public/install.sh 0.0.0-test --no-modify-path
+    A4_LATEST_URL="http://127.0.0.1:$port/latest.json" \
+    sh docs/public/install.sh "${2-0.0.0-test}" --no-modify-path
 }
-expect_refusal() { # <description> <PATH> <message>
+expect_refusal() { # <description> <PATH> <message> [VERSION]
   rm -f "$work/ran"
-  check "$1" 1 install_sh "$2"
-  if ! grep -q "$3" "$work/out"; then
+  check "$1" 1 install_sh "$2" ${4+"$4"}
+  if ! grep -qF -- "$3" "$work/out"; then
     echo "FAIL $1: output does not say '$3'"
     failures=$((failures + 1))
   fi
@@ -134,7 +138,41 @@ expect_refusal() { # <description> <PATH> <message>
     failures=$((failures + 1))
   fi
 }
+expect_no_retry() { # <description>
+  if grep -q "retry" "$work/out"; then
+    echo "FAIL $1: output says retry"
+    sed 's/^/     /' "$work/out"
+    failures=$((failures + 1))
+  fi
+}
+latest() { printf '{ "schemaVersion": 1, "version": "%s" }\n' "$1" >"$work/release/latest.json"; }
+
+latest 0.0.0-test
 expect_refusal "install.sh refuses checksums the release key did not sign" "$PATH" "signature verification of checksums.txt"
+
+# A 404 is "still publishing" only for the version latest.json names.
+expect_refusal "install.sh says a version that is not latest does not exist" "$PATH" \
+  "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/a4-cli-v9.9.9/$asset). The latest version is 0.0.0-test" 9.9.9
+expect_no_retry "install.sh on a version that does not exist"
+latest 9.9.9
+expect_refusal "install.sh says the latest version is still publishing" "$PATH" \
+  "Release 9.9.9 is still publishing; retry in a few minutes" 9.9.9
+expect_refusal "install.sh without a version says the latest is still publishing" "$PATH" \
+  "Release 9.9.9 is still publishing; retry in a few minutes" ""
+rm "$work/release/latest.json"
+expect_refusal "install.sh does not guess when latest.json is unreadable" "$PATH" \
+  "a4 9.9.9 was not found (missing http://127.0.0.1:$port/a4-cli-v9.9.9/$asset), and the latest version could not be read" 9.9.9
+expect_no_retry "install.sh when latest.json is unreadable"
+latest 0.0.0-test
+
+# Versions are validated before they reach a URL.
+for bad in "../../../x" " 0.62.1" "0.62.1 " "0.62" "vv0.62.1" "0.62.1/../../x" "$(printf '0.62.1\n../x')"; do
+  expect_refusal "install.sh rejects the version '$bad'" "$PATH" "is not a semver version" "$bad"
+  if grep -q "Installing a4" "$work/out"; then
+    echo "FAIL install.sh rejects the version '$bad': it started a download"
+    failures=$((failures + 1))
+  fi
+done
 
 # Only the tools install.sh needs besides a verifier.
 bin="$work/bin"

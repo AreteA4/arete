@@ -242,13 +242,49 @@ function Get-HttpStatus($ErrorRecord) {
   return 0
 }
 
+# The version latest.json names, or $null when it cannot be read.
+function Get-LatestVersion {
+  try {
+    $latest = Invoke-WebRequest -Uri $LatestUrl -UseBasicParsing
+  } catch {
+    return $null
+  }
+  $match = [regex]::Match([string]$latest.Content, '"version"\s*:\s*"([^"]+)"')
+  if ($match.Success) { return $match.Groups[1].Value }
+  return $null
+}
+
+# The version goes into the download URL: strict semver, one optional leading v.
+# Returns the version without the v, or throws.
+function Get-ValidVersion([string]$Requested) {
+  $candidate = $Requested
+  if ($candidate.StartsWith('v')) { $candidate = $candidate.Substring(1) }
+  $semver = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z'
+  if (-not [regex]::IsMatch($candidate, $semver)) {
+    throw "'$Requested' is not a semver version (expected x.y.z, for example 0.13.0)"
+  }
+  return $candidate
+}
+
+# A 404 for the version latest.json names is a release still being published;
+# for any other version the release does not exist.
+function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest) {
+  if ($Latest -eq $ReleaseVersion) {
+    return "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
+  }
+  if ($Latest) {
+    return "a4 $ReleaseVersion does not exist (missing $Url). The latest version is $Latest; omit -Version to install it"
+  }
+  return "a4 $ReleaseVersion was not found (missing $Url), and the latest version could not be read from $LatestUrl"
+}
+
 function Get-Download([string]$Url, [string]$Dest, [string]$ReleaseVersion) {
   try {
     Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
   } catch {
     $status = Get-HttpStatus $_
     if ($status -eq 404) {
-      throw "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
+      throw (Get-MissingReleaseMessage $ReleaseVersion $Url (Get-LatestVersion))
     }
     throw "download of $Url failed (HTTP $status): $($_.Exception.Message). Check network/proxy settings and retry"
   }
@@ -280,7 +316,7 @@ if (-not $Version) {
   if (-not $match.Success) { throw "no ""version"" field in $LatestUrl. Pass -Version x.y.z or set A4_VERSION" }
   $Version = $match.Groups[1].Value
 }
-$Version = $Version.TrimStart('v')
+$Version = Get-ValidVersion $Version
 
 # 3. Download asset, checksums.txt, checksums.txt.minisig into a temp dir.
 if ($env:A4_MANIFEST_BASE_URL) {

@@ -75,13 +75,42 @@ http_get() {
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t a4-install)
 trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 
-if [ -z "$version" ]; then
+# fetch_latest: sets latest to the version latest.json names ("" when unreadable).
+fetch_latest() {
+  latest=""
   http_get "$LATEST_URL" "$tmp/latest.json"
+  [ "$http_status" = 200 ] || return 0
+  latest=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
+}
+
+if [ -z "$version" ]; then
+  fetch_latest
   [ "$http_status" = 200 ] || die "could not fetch $LATEST_URL (HTTP $http_status). Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
-  version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
-  [ -n "$version" ] || die "no \"version\" field in $LATEST_URL. Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
+  [ -n "$latest" ] || die "no \"version\" field in $LATEST_URL. Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
+  version=$latest
 fi
+
+# The version goes into the download URL: strict semver, one optional leading v.
+requested=$version
 version=${version#v}
+case "$version" in
+  *[!0-9A-Za-z.+-]*) version_ok=false ;;
+  *) if printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then version_ok=true; else version_ok=false; fi ;;
+esac
+[ "$version_ok" = true ] || die "'$requested' is not a semver version (expected x.y.z, for example 0.13.0)"
+
+# missing_release URL: a 404 for the version latest.json names is a release
+# still being published; for any other version the release does not exist.
+missing_release() {
+  fetch_latest
+  if [ "$latest" = "$version" ]; then
+    die "Release $version is still publishing; retry in a few minutes (missing $1)"
+  elif [ -n "$latest" ]; then
+    die "a4 $version does not exist (missing $1). The latest version is $latest; omit the version to install it"
+  else
+    die "a4 $version was not found (missing $1), and the latest version could not be read from $LATEST_URL"
+  fi
+}
 
 # 3. Download asset, checksums.txt, checksums.txt.minisig.
 if [ -n "${A4_MANIFEST_BASE_URL:-}" ]; then
@@ -101,7 +130,7 @@ for file in "$asset" checksums.txt checksums.txt.minisig; do
   http_get "$base/$file" "$dest"
   case "$http_status" in
     200) ;;
-    404) die "Release $version is still publishing; retry in a few minutes (missing $base/$file)" ;;
+    404) missing_release "$base/$file" ;;
     *) die "download of $base/$file failed (HTTP $http_status). Check network/proxy settings and retry" ;;
   esac
 done

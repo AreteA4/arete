@@ -7,9 +7,10 @@
 //! `minimumVersion` without scraping the GitHub API. Readers must tolerate a
 //! `null`/absent `minimumVersion`.
 //!
-//! A 404 while a release is being cut is expected (the docs site can bump
-//! `latest.json` minutes before the binaries finish uploading), so it maps to
-//! [`DownloadError::StillPublishing`] instead of a generic download error.
+//! A 404 for the version `latest.json` names is a release being cut (the docs
+//! site can bump the pointer minutes before the binaries finish uploading), so
+//! it maps to [`DownloadError::StillPublishing`]. A 404 for any other version
+//! means that release does not exist: [`DownloadError::NotFound`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,7 +21,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::platform::release_base_url;
+use super::latest::fetch_latest;
+use super::platform::{latest_url, release_base_url};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -65,14 +67,42 @@ impl Manifest {
     }
 }
 
+/// How long the 404 classification waits for `latest.json`.
+const LATEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Why a release file could not be fetched.
 #[derive(Debug)]
 pub enum DownloadError {
-    /// HTTP 404: the release exists in `latest.json` but its assets are not
-    /// uploaded yet (or the version does not exist at all).
+    /// HTTP 404 for the version `latest.json` names: its assets are not
+    /// uploaded yet.
     StillPublishing { version: String, url: String },
+    /// HTTP 404 for any other version: no such release. `latest` is `None`
+    /// when `latest.json` could not be read.
+    NotFound {
+        version: String,
+        url: String,
+        latest: Option<String>,
+    },
     /// Any other HTTP status.
     Status { url: String, status: u16 },
+}
+
+impl DownloadError {
+    /// Classify a 404 for `version` against the `latest.json` version.
+    pub fn missing(version: &str, url: String, latest: Option<String>) -> DownloadError {
+        if latest.as_deref() == Some(version) {
+            DownloadError::StillPublishing {
+                version: version.to_string(),
+                url,
+            }
+        } else {
+            DownloadError::NotFound {
+                version: version.to_string(),
+                url,
+                latest,
+            }
+        }
+    }
 }
 
 impl fmt::Display for DownloadError {
@@ -81,6 +111,23 @@ impl fmt::Display for DownloadError {
             DownloadError::StillPublishing { version, url } => write!(
                 f,
                 "Release {version} is still publishing; retry in a few minutes (HTTP 404 for {url})"
+            ),
+            DownloadError::NotFound {
+                version,
+                url,
+                latest: Some(latest),
+            } => write!(
+                f,
+                "a4 {version} does not exist (HTTP 404 for {url}). The latest version is {latest}"
+            ),
+            DownloadError::NotFound {
+                version,
+                url,
+                latest: None,
+            } => write!(
+                f,
+                "a4 {version} was not found (HTTP 404 for {url}), and the latest version could not be read from {}",
+                latest_url()
             ),
             DownloadError::Status { url, status } => write!(f, "{url} returned HTTP {status}"),
         }
@@ -106,7 +153,8 @@ pub fn download_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .context("Failed to build HTTP client")
 }
 
-/// GET a release file into memory. 404 becomes [`DownloadError::StillPublishing`].
+/// GET a release file into memory. A 404 becomes [`DownloadError::StillPublishing`]
+/// or [`DownloadError::NotFound`], decided by reading `latest.json`.
 pub fn fetch_release_bytes(
     client: &reqwest::blocking::Client,
     version: &str,
@@ -119,11 +167,10 @@ pub fn fetch_release_bytes(
         .with_context(|| format!("Failed to download {url}"))?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(DownloadError::StillPublishing {
-            version: version.to_string(),
-            url,
-        }
-        .into());
+        let latest = fetch_latest(LATEST_TIMEOUT)
+            .ok()
+            .map(|pointer| pointer.version);
+        return Err(DownloadError::missing(version, url, latest).into());
     }
     if !status.is_success() {
         return Err(DownloadError::Status {
@@ -182,13 +229,35 @@ mod tests {
     }
 
     #[test]
-    fn still_publishing_message_names_the_version() {
-        let error = DownloadError::StillPublishing {
-            version: "0.13.0".into(),
-            url: "https://example.invalid/manifest.json".into(),
-        };
+    fn a_404_for_the_latest_version_is_still_publishing() {
+        let url = "https://example.invalid/manifest.json".to_string();
+        let error = DownloadError::missing("0.13.0", url, Some("0.13.0".into()));
+        assert!(matches!(error, DownloadError::StillPublishing { .. }));
         assert!(error
             .to_string()
             .starts_with("Release 0.13.0 is still publishing; retry in a few minutes"));
+    }
+
+    #[test]
+    fn a_404_for_any_other_version_does_not_exist() {
+        let url = "https://example.invalid/manifest.json".to_string();
+        for version in ["9.9.9", "0.1.0"] {
+            let error = DownloadError::missing(version, url.clone(), Some("0.13.0".into()));
+            assert!(matches!(error, DownloadError::NotFound { .. }));
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!("a4 {version} does not exist")),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("The latest version is 0.13.0"),
+                "{message}"
+            );
+            assert!(!message.contains("retry"), "{message}");
+        }
+
+        let unknown = DownloadError::missing("9.9.9", url, None).to_string();
+        assert!(unknown.starts_with("a4 9.9.9 was not found"), "{unknown}");
+        assert!(!unknown.contains("retry"), "{unknown}");
     }
 }
