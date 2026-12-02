@@ -29,7 +29,7 @@ A4_BIN=/Users/x/.local/bin/a4
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it. From releases after 0.63.0, it suggests an uninstall command only for a copy that is neither your recorded install nor the binary running the install, and only when that command removes exactly that copy (`cargo uninstall a4-cli` only for the active Cargo home's `bin/a4`). Otherwise it tells you to run the new copy by its full path or put its directory first on PATH.
+Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it. From releases after 0.63.0, it suggests an uninstall command only for a copy that is neither your recorded install nor the binary running the install, and only when that command removes exactly that copy. A copy that `cargo install` put in `<root>/bin` gets `cargo uninstall --root <root> --bin a4 a4-cli`, pinned to that root, because a bare `cargo uninstall` acts on `CARGO_INSTALL_ROOT`, `install.root` or `CARGO_HOME` instead. Otherwise it tells you to run the new copy by its full path or put its directory first on PATH.
 
 **Installer arguments** (`sh -s -- [VERSION] [--no-modify-path] [--install-dir DIR]`):
 

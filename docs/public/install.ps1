@@ -245,7 +245,7 @@ function Get-HttpStatus($ErrorRecord) {
 # The version latest.json names, or $null when it cannot be read.
 function Get-LatestVersion {
   try {
-    $latest = Invoke-WebRequest -Uri $LatestUrl -UseBasicParsing
+    $latest = Invoke-WebRequest -Uri $LatestUrl -UseBasicParsing -TimeoutSec 20
   } catch {
     return $null
   }
@@ -273,7 +273,7 @@ function Get-ReleaseTagState([string]$Url) {
   $m = [regex]::Match($Url, '^(.*)/releases/download/([^/]+)/[^/]+\z')
   if (-not $m.Success) { return 'unknown' }
   try {
-    Invoke-WebRequest -Uri "$($m.Groups[1].Value)/releases/tag/$($m.Groups[2].Value)" -UseBasicParsing | Out-Null
+    Invoke-WebRequest -Uri "$($m.Groups[1].Value)/releases/tag/$($m.Groups[2].Value)" -UseBasicParsing -TimeoutSec 20 | Out-Null
     return 'exists'
   } catch {
     if ((Get-HttpStatus $_) -eq 404) { return 'missing' }

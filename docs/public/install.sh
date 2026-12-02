@@ -62,14 +62,15 @@ done
 
 have curl || have wget || die "need curl or wget on PATH (e.g. apt-get install -y curl ca-certificates)"
 
-# http_get URL DEST: sets http_status to the HTTP status (000 on transport failure).
+# http_get URL DEST [SECONDS]: sets http_status to the HTTP status (000 on
+# transport failure). SECONDS bounds a lookup that only shapes a message.
 http_get() {
   if have curl; then
-    http_status=$(curl -sSL --retry 2 -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
+    http_status=$(curl -sSL --retry 2 ${3:+--max-time "$3"} -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
   else
     # wget exits 8 on any HTTP error response, so read the final status line
     # from its server response (-S). Unknown status: 000 (generic failure).
-    if wget -S -O "$2" "$1" 2>"$tmp/wget.log"; then
+    if wget -S ${3:+--timeout="$3" --tries=1} -O "$2" "$1" 2>"$tmp/wget.log"; then
       http_status=200
     else
       http_status=$(sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$tmp/wget.log" | sed -n '$p')
@@ -81,10 +82,11 @@ http_get() {
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t a4-install)
 trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 
-# fetch_latest: sets latest to the version latest.json names ("" when unreadable).
+# fetch_latest [SECONDS]: sets latest to the version latest.json names ("" when
+# unreadable).
 fetch_latest() {
   latest=""
-  http_get "$LATEST_URL" "$tmp/latest.json"
+  http_get "$LATEST_URL" "$tmp/latest.json" ${1:+"$1"}
   [ "$http_status" = 200 ] || return 0
   latest=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
 }
@@ -110,7 +112,7 @@ esac
 release_tag() {
   tag_state=unknown
   case "$base" in */releases/download/?*) ;; *) return 0 ;; esac
-  http_get "${base%/releases/download/*}/releases/tag/${base##*/releases/download/}" "$tmp/tag.html"
+  http_get "${base%/releases/download/*}/releases/tag/${base##*/releases/download/}" "$tmp/tag.html" 20
   case "$http_status" in 200) tag_state=exists ;; 404) tag_state=missing ;; esac
 }
 
@@ -119,7 +121,7 @@ release_tag() {
 # no tag means the release does not exist; a tag means the release lacks the
 # file, perhaps only until its upload finishes. Files upload in any order.
 missing_release() {
-  fetch_latest
+  fetch_latest 20
   [ "$latest" != "$version" ] || die "Release $version is still publishing; retry in a few minutes (missing $1)"
   if [ -n "$latest" ]; then latest_hint=". The latest version is $latest; omit the version to install it"
   else latest_hint=""; fi

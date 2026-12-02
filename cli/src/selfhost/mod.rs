@@ -229,23 +229,21 @@ pub(crate) fn install_binary(src: &Path, target: &Path) -> Result<()> {
 
 /// The removal command for a shadowing `a4` (never executed, only printed),
 /// or `None` when no command is known to remove exactly that file.
-/// `cargo uninstall` acts on the active Cargo home, so it is offered only for
-/// that home's `bin/a4`; `npm uninstall -g` acts on npm's global prefix, which
-/// is not known here, so npm copies get no command.
+///
+/// A copy that `cargo install` put in `<root>/bin` (its metadata in `<root>`
+/// lists `a4-cli`) gets `cargo uninstall --root <root> --bin a4 a4-cli`.
+/// The command is pinned to that root because without `--root`, Cargo picks
+/// the root from `CARGO_INSTALL_ROOT`, `install.root` or `CARGO_HOME`, which
+/// can hold a different copy, such as the recorded install. Other Cargo
+/// copies get no command. `npm uninstall -g` acts on npm's global prefix,
+/// which is not known here, so npm copies get no command either.
 pub(crate) fn removal_command(other: &Path) -> Option<String> {
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
-    removal_command_for(other, cargo_home.as_deref())
-}
-
-fn removal_command_for(other: &Path, cargo_home: Option<&Path>) -> Option<String> {
     let text = other.to_string_lossy();
-    let active_cargo_a4 =
-        cargo_home.map(|home| home.join("bin").join(platform::binary_file_name()));
-    if active_cargo_a4.is_some_and(|cargo_a4| cargo_a4 == other || same_file(&cargo_a4, other)) {
-        Some("cargo uninstall a4-cli".to_string())
+    if let Some(root) = cargo_install_root(other) {
+        Some(format!(
+            "cargo uninstall --root \"{}\" --bin a4 a4-cli",
+            root.display()
+        ))
     } else if text.contains(".cargo")
         || text.contains("node_modules")
         || text.contains("npm")
@@ -257,6 +255,21 @@ fn removal_command_for(other: &Path, cargo_home: Option<&Path>) -> Option<String
     } else {
         Some(format!("rm \"{text}\""))
     }
+}
+
+/// The Cargo install root that holds `binary` as `a4-cli`'s binary: its
+/// directory is `<root>/bin` and `<root>/.crates2.json` or `.crates.toml`
+/// records `a4-cli`.
+fn cargo_install_root(binary: &Path) -> Option<PathBuf> {
+    let bin = binary.parent()?;
+    if bin.file_name()? != "bin" || binary.file_name()? != platform::binary_file_name() {
+        return None;
+    }
+    let root = absolute(bin.parent()?).ok()?;
+    [".crates2.json", ".crates.toml"]
+        .iter()
+        .any(|file| fs::read_to_string(root.join(file)).is_ok_and(|text| text.contains("a4-cli")))
+        .then_some(root)
 }
 
 /// The two stdout lines every install prints last, even with `--json`.
@@ -310,33 +323,43 @@ mod tests {
 
     #[test]
     fn removal_commands_match_origin() {
-        let cargo_home = Path::new("/Users/x/.cargo");
-        let cargo_a4 = cargo_home.join("bin").join(platform::binary_file_name());
+        let dir = tempfile::tempdir().unwrap();
+        let a4 = platform::binary_file_name();
+
+        // A Cargo install root that records a4-cli: pinned to that root.
+        let cargo_home = dir.path().join(".cargo");
+        fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        fs::write(
+            cargo_home.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            removal_command_for(&cargo_a4, Some(cargo_home)).as_deref(),
-            Some("cargo uninstall a4-cli")
+            removal_command(&cargo_home.join("bin").join(a4)),
+            Some(format!(
+                "cargo uninstall --root \"{}\" --bin a4 a4-cli",
+                cargo_home.display()
+            ))
         );
-        // Another Cargo home: `cargo uninstall` would act on the active one.
-        assert_eq!(
-            removal_command_for(Path::new("/opt/other/.cargo/bin/a4"), Some(cargo_home)),
-            None
-        );
-        assert_eq!(
-            removal_command_for(Path::new("/Users/x/.cargo/bin/a4"), None),
-            None
-        );
+
+        // A `.cargo/bin` copy without that metadata: no command.
+        let other = dir.path().join("other/.cargo");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        assert_eq!(removal_command(&other.join("bin").join(a4)), None);
+        fs::write(
+            other.join(".crates.toml"),
+            "[v1]\n\"ripgrep 14.0.0\" = [\"rg\"]\n",
+        )
+        .unwrap();
+        assert_eq!(removal_command(&other.join("bin").join(a4)), None);
+
         // `npm uninstall -g` acts on npm's global prefix, not this path.
         assert_eq!(
-            removal_command_for(
-                Path::new("/usr/local/lib/node_modules/.bin/a4"),
-                Some(cargo_home)
-            ),
+            removal_command(Path::new("/usr/local/lib/node_modules/.bin/a4")),
             None
         );
-        assert!(
-            removal_command_for(Path::new("/opt/bin/a4"), Some(cargo_home))
-                .unwrap()
-                .contains("/opt/bin/a4")
-        );
+        assert!(removal_command(Path::new("/opt/bin/a4"))
+            .unwrap()
+            .contains("/opt/bin/a4"));
     }
 }
