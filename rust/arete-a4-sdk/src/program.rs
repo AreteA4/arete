@@ -69,6 +69,8 @@ pub struct ProgramBuilder {
     dev: Option<DevMode>,
     /// Stack queries in dev mode, built by the client.
     dev_queries: Option<QueryExecutor>,
+    /// Caller-supplied bearer tokens for hosted program reads.
+    read_tokens: Option<Arc<dyn BearerTokenSource>>,
 }
 
 impl ProgramBuilder {
@@ -94,6 +96,7 @@ impl ProgramBuilder {
             wallet: None,
             dev: None,
             dev_queries: None,
+            read_tokens: None,
         }
     }
 
@@ -177,6 +180,89 @@ impl ProgramBuilder {
         self
     }
 
+    /// Authenticate hosted program reads with bearer tokens from `source`.
+    ///
+    /// Every account transport this context builds for a `hosted-binding`
+    /// program asks `source` for its `Authorization: Bearer …` token, with
+    /// the `read` scope and the binding as the target. The source replaces
+    /// the context's own hosted auth: no session is minted from the
+    /// binding's `sessionEndpoint`, whether or not the binding requires
+    /// auth. An error from the source fails the read; the SDK does not fall
+    /// back to minting a session or to an unauthenticated request. A source
+    /// that returns `Ok(None)` sends the read without a token.
+    ///
+    /// When a read is refused with HTTP 401 and a refresh-worthy error code,
+    /// the transport calls [`BearerTokenSource::invalidate`] and asks once
+    /// more with `force_refresh` set.
+    ///
+    /// Local HTTP reads carry no auth and stack queries keep the client's
+    /// auth, so neither uses `source`. Neither do program reads in a dev
+    /// environment ([`Self::with_environment`]): the environment
+    /// authenticates them.
+    ///
+    /// # Where tokens are sent
+    ///
+    /// A token is sent to the `endpoint` of the binding in each descriptor
+    /// passed to [`Self::account_transport`] or
+    /// [`Self::account_transport_of`]. The [`ReadAuthTarget`] the source
+    /// receives names the binding and release but not that endpoint. Use a
+    /// builder with a source only with descriptors whose endpoints you
+    /// trust, such as those in the generated program crates you depend on.
+    /// If you accept descriptors from elsewhere, check each binding's
+    /// endpoint yourself before building a transport for it. Have the source
+    /// issue a token only for the bindings and releases it is meant for, and
+    /// return an error for any other target.
+    ///
+    /// [`ReadAuthTarget`]: crate::ReadAuthTarget
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use arete_a4_sdk::{AreteError, BearerTokenSource, ProgramBuilder, ReadAuthTarget};
+    ///
+    /// /// Issues one token, for one program read binding and release only.
+    /// struct BindingToken {
+    ///     binding_id: String,
+    ///     release_hash: String,
+    ///     token: String,
+    /// }
+    ///
+    /// #[async_trait::async_trait]
+    /// impl BearerTokenSource for BindingToken {
+    ///     async fn bearer_token(
+    ///         &self,
+    ///         _scopes: &[&str],
+    ///         target: Option<&ReadAuthTarget>,
+    ///         _force_refresh: bool,
+    ///     ) -> Result<Option<String>, AreteError> {
+    ///         match target {
+    ///             Some(target)
+    ///                 if target.target_kind == "program-read-binding"
+    ///                     && target.target_id == self.binding_id
+    ///                     && target.program_release_hash.as_deref()
+    ///                         == Some(self.release_hash.as_str()) =>
+    ///             {
+    ///                 Ok(Some(self.token.clone()))
+    ///             }
+    ///             _ => Err(AreteError::InvalidConfig(
+    ///                 "no read token for this program read binding".into(),
+    ///             )),
+    ///         }
+    ///     }
+    ///
+    ///     fn invalidate(&self, _scopes: &[&str], _target: Option<&ReadAuthTarget>) {}
+    /// }
+    ///
+    /// let builder = ProgramBuilder::new().with_token_source(Arc::new(BindingToken {
+    ///     binding_id: "prb_...".into(),
+    ///     release_hash: "arete:h1:...".into(),
+    ///     token: "my-read-token".into(),
+    /// }));
+    /// ```
+    pub fn with_token_source(mut self, source: Arc<dyn BearerTokenSource>) -> Self {
+        self.read_tokens = Some(source);
+        self
+    }
+
     /// Use `wallet` as the wallet handed to program contexts.
     pub fn with_wallet(mut self, wallet: Option<Arc<dyn WalletAdapter>>) -> Self {
         self.wallet = Some(Arc::new(RwLock::new(wallet)));
@@ -210,7 +296,8 @@ impl ProgramBuilder {
     }
 
     /// The client's shared token machinery, usable as
-    /// [`crate::http::TokenSource`] or [`BearerTokenSource`].
+    /// [`crate::http::TokenSource`] or [`BearerTokenSource`]. This is not
+    /// the source set with [`Self::with_token_source`].
     pub fn token_source(&self) -> Option<Arc<HttpAuthClient>> {
         self.auth.clone()
     }
@@ -390,6 +477,7 @@ impl ProgramBuilder {
         Ok(executor)
     }
 
+    /// A token source set with [`Self::with_token_source`] wins. Otherwise
     /// TS `hostedAuthConfig`: runtime strategy wins; `required == false`
     /// falls back to whatever runtime auth exists (which may mint nothing);
     /// otherwise mint from the binding session endpoint.
@@ -398,6 +486,9 @@ impl ProgramBuilder {
         required: Option<bool>,
         session_endpoint: &str,
     ) -> Option<Arc<dyn BearerTokenSource>> {
+        if let Some(source) = &self.read_tokens {
+            return Some(source.clone());
+        }
         let runtime_strategy_configured = self.auth_config.as_ref().is_some_and(|auth| {
             auth.token.is_some() || auth.get_token.is_some() || auth.token_endpoint.is_some()
         });
@@ -901,5 +992,258 @@ mod tests {
             None,
         );
         assert!(builder.query_executor().is_ok());
+    }
+
+    mod hosted_read_tokens {
+        use super::*;
+        use crate::program_read_transport::test_support::{
+            test_binding, test_release, CannedResponse, MockTokenSource, TestServer,
+            TEST_BINDING_ID,
+        };
+        use crate::program_read_transport::{ProgramReadRequest, ReadAuthTarget};
+        use crate::read::ReadError;
+
+        const FETCH_PATH: &str = "/v1/releases/release-alpha/accounts/State/present";
+
+        /// A hosted descriptor whose binding endpoint and session endpoint
+        /// are both on `server`, so a minted session shows up in its log.
+        fn hosted(server: &TestServer, required: Option<bool>) -> ProgramReadDescriptor {
+            let mut binding = test_binding(&server.base_url, required);
+            binding.auth.session_endpoint = format!("{}/session", server.base_url);
+            ProgramReadDescriptor::HostedBinding {
+                release: test_release(),
+                binding,
+            }
+        }
+
+        fn fetch() -> ProgramReadRequest<'static> {
+            ProgramReadRequest::Fetch {
+                account: "State",
+                address: "present",
+            }
+        }
+
+        struct FailingTokens;
+
+        #[async_trait::async_trait]
+        impl BearerTokenSource for FailingTokens {
+            async fn bearer_token(
+                &self,
+                _scopes: &[&str],
+                _target: Option<&ReadAuthTarget>,
+                _force_refresh: bool,
+            ) -> Result<Option<String>, AreteError> {
+                Err(AreteError::InvalidConfig("token source unavailable".into()))
+            }
+
+            fn invalidate(&self, _scopes: &[&str], _target: Option<&ReadAuthTarget>) {}
+        }
+
+        #[tokio::test]
+        async fn without_a_source_hosted_reads_mint_a_session() {
+            let server = TestServer::spawn(vec![
+                CannedResponse::json(r#"{"token":"session-token"}"#),
+                CannedResponse::json(r#"{"value":1}"#),
+            ])
+            .await;
+            let transport = ProgramBuilder::new()
+                .account_transport("ore", &hosted(&server, None))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2, "requests: {requests:?}");
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, "/session");
+            assert_eq!(requests[1].path, FETCH_PATH);
+            assert_eq!(
+                requests[1].authorization.as_deref(),
+                Some("Bearer session-token")
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_source_optional_auth_reads_go_out_anonymous() {
+            let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)]).await;
+            let transport = ProgramBuilder::new()
+                .account_transport("ore", &hosted(&server, Some(false)))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1, "requests: {requests:?}");
+            assert_eq!(requests[0].path, FETCH_PATH);
+            assert!(requests[0].authorization.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_source_authenticates_hosted_reads_without_minting_a_session() {
+            for required in [None, Some(true), Some(false)] {
+                let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)]).await;
+                let tokens = MockTokenSource::new();
+                let transport = ProgramBuilder::new()
+                    .with_token_source(tokens.clone())
+                    .account_transport("ore", &hosted(&server, required))
+                    .unwrap();
+
+                transport.read(&fetch()).await.unwrap();
+
+                let requests = server.requests();
+                assert_eq!(requests.len(), 1, "required {required:?}: {requests:?}");
+                assert_eq!(requests[0].path, FETCH_PATH);
+                assert_eq!(requests[0].authorization.as_deref(), Some("Bearer token-1"));
+
+                let calls = tokens.bearer_calls();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].scopes, vec!["read".to_string()]);
+                assert!(!calls[0].force_refresh);
+                let target = calls[0].target.as_ref().expect("binding target");
+                assert_eq!(target.target_kind, "program-read-binding");
+                assert_eq!(target.target_id, TEST_BINDING_ID);
+                assert_eq!(
+                    target.program_release_hash.as_deref(),
+                    Some("release-alpha")
+                );
+            }
+        }
+
+        struct NoToken {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BearerTokenSource for NoToken {
+            async fn bearer_token(
+                &self,
+                _scopes: &[&str],
+                _target: Option<&ReadAuthTarget>,
+                _force_refresh: bool,
+            ) -> Result<Option<String>, AreteError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            }
+
+            fn invalidate(&self, _scopes: &[&str], _target: Option<&ReadAuthTarget>) {}
+        }
+
+        #[tokio::test]
+        async fn a_source_without_a_token_wins_over_runtime_auth_and_required_bindings() {
+            let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)]).await;
+            let http = reqwest::Client::new();
+            let config = AuthConfig::default().with_token("runtime-token");
+            let runtime = Arc::new(HttpAuthClient::new(
+                Some(config.clone()),
+                None,
+                http.clone(),
+            ));
+            let source = Arc::new(NoToken {
+                calls: Default::default(),
+            });
+            let transport = ProgramBuilder::for_client(http, None, Some(runtime), Some(config))
+                .with_token_source(source.clone())
+                .account_transport("ore", &hosted(&server, Some(true)))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            assert_eq!(source.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1, "requests: {requests:?}");
+            assert_eq!(requests[0].path, FETCH_PATH);
+            assert!(requests[0].authorization.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_source_is_asked_again_after_a_refreshable_401() {
+            let server = TestServer::spawn(vec![
+                CannedResponse::json(r#"{"error":{"code":"TOKEN_EXPIRED"}}"#).with_status(401),
+                CannedResponse::json(r#"{"value":1}"#),
+            ])
+            .await;
+            let tokens = MockTokenSource::new();
+            let transport = ProgramBuilder::new()
+                .with_token_source(tokens.clone())
+                .account_transport("ore", &hosted(&server, None))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            assert_eq!(tokens.invalidations().len(), 1);
+            let calls = tokens.bearer_calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].force_refresh);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|request| request.path == FETCH_PATH));
+            assert_eq!(requests[1].authorization.as_deref(), Some("Bearer token-2"));
+        }
+
+        #[tokio::test]
+        async fn a_source_error_fails_the_read_without_falling_back() {
+            for required in [None, Some(false)] {
+                let server = TestServer::spawn(Vec::new()).await;
+                let transport = ProgramBuilder::new()
+                    .with_token_source(Arc::new(FailingTokens))
+                    .account_transport("ore", &hosted(&server, required))
+                    .unwrap();
+
+                let error = transport.read(&fetch()).await.err().unwrap();
+                match error {
+                    ReadError::Auth(AreteError::InvalidConfig(message)) => {
+                        assert_eq!(message, "token source unavailable");
+                    }
+                    other => panic!("expected the source's error, got {other:?}"),
+                }
+                // Nothing was sent: no session mint, no anonymous read.
+                assert!(
+                    server.requests().is_empty(),
+                    "required {required:?}: {:?}",
+                    server.requests()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_source_does_not_authenticate_local_reads() {
+            let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)]).await;
+            let tokens = MockTokenSource::new();
+            let descriptor = ProgramReadDescriptor::LocalHttpEndpoint {
+                release: test_release(),
+                endpoint: server.base_url.clone(),
+            };
+            let transport = ProgramBuilder::new()
+                .with_token_source(tokens.clone())
+                .account_transport("ore", &descriptor)
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            assert!(server.requests()[0].authorization.is_none());
+            assert!(tokens.bearer_calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_source_does_not_change_dev_edge_reads() {
+            let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)
+                .with_header(dev_environment::DEV_EDGE_HEADER, "1")])
+            .await;
+            let tokens = MockTokenSource::new();
+            let transport = ProgramBuilder::new()
+                .with_token_source(tokens.clone())
+                .with_environment(EnvironmentOption::dev_edge(server.base_url.clone()))
+                .unwrap()
+                .account_transport("ore", &hosted(&server, None))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1, "requests: {requests:?}");
+            assert_eq!(requests[0].path, FETCH_PATH);
+            assert!(requests[0].authorization.is_none());
+            assert!(tokens.bearer_calls().is_empty());
+        }
     }
 }
