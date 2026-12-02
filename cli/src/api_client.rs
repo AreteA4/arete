@@ -2642,7 +2642,7 @@ impl ApiClient {
     fn response_error(response: reqwest::blocking::Response) -> ApiClientError {
         let status = response.status();
         let headers = response.headers().clone();
-        let route = response.url().path().to_string();
+        let route = transport::api_route(response.url());
         let body = response.text().unwrap_or_default();
         let problem = serde_json::from_str::<ApiProblemV1>(&body)
             .or_else(|_| problem_from_message(&body))

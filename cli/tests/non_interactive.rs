@@ -323,6 +323,177 @@ fn auth_status_shows_api_urls_without_their_credentials() {
     assert!(stdout.contains("[human] https://example.test"), "{stdout}");
 }
 
+/// A local HTTP server answering every request with `route(path)` as
+/// `(status, JSON body)`. It serves until the test process ends.
+fn mock_api(route: fn(&str) -> (u16, &'static str)) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            // Skip the headers; these requests have no body.
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let (status, body) = route(path);
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+/// `a4 <args>` with `credentials` stored. Returns stdout, then stdout and
+/// stderr together.
+fn a4_with_credentials(credentials: &str, args: &[&str], env: &[(&str, &str)]) -> (Run, String) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let credentials_dir = home.path().join(".arete");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(credentials_dir.join("credentials.toml"), credentials).unwrap();
+    let mut cmd = a4(home.path());
+    cmd.args(args)
+        .env_remove("ARETE_API_URL")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    let run = run_with_timeout(cmd, &format!("a4 {}", args.join(" ")));
+    let all = format!("{}{}", run.stdout, run.stderr);
+    (run, all)
+}
+
+#[test]
+fn auth_whoami_for_a_human_key_prints_no_part_of_it() {
+    const KEY: &str = "a4_sk_HUMANSECRETPart5678";
+    let base = mock_api(|path| match path {
+        "/api/specs" => (200, "[]"),
+        _ => (404, r#"{"error":"Not found"}"#),
+    });
+    let (run, all) = a4_with_credentials(
+        &format!("[profiles.human.keys]\n\"{base}\" = \"{KEY}\"\n"),
+        &["--profile", "human", "--api-url", &base, "auth", "whoami"],
+        &[],
+    );
+
+    let code = run.status.code();
+    assert_eq!(code, Some(0), "auth whoami exited {code:?}");
+    assert!(
+        !all.contains("SECRET") && !all.contains(&KEY[..8]) && !all.contains(&KEY[KEY.len() - 4..]),
+        "auth whoami printed part of the key"
+    );
+    assert!(run.stdout.contains("Authenticated"), "{}", run.stdout);
+    assert!(run.stdout.contains("Stacks: 0"), "{}", run.stdout);
+}
+
+#[test]
+fn auth_whoami_failures_never_print_credentials_in_the_api_url() {
+    // A base path and query that carry credentials. Port 1 refuses the
+    // connection; the mock answers with a body that is not JSON.
+    let refused = "http://user:pass-SECRET@127.0.0.1:1/base-SECRET?token=SECRET";
+    let served = mock_api(|_| (200, "not json"));
+    let served = format!("{served}/t/SECRET");
+    for (api_url, key, profile) in [
+        (refused, "a4_ak_synthetic-agent-key", "agent"),
+        (refused, "a4_sk_synthetic-human-key", "human"),
+        (served.as_str(), "a4_ak_synthetic-agent-key", "agent"),
+    ] {
+        for verbose in [false, true] {
+            let mut args = vec!["--profile", profile, "auth", "whoami"];
+            if verbose {
+                args.insert(0, "--verbose");
+            }
+            let (_, all) = a4_with_credentials(
+                &format!("[profiles.{profile}.keys]\n\"{api_url}\" = \"{key}\"\n"),
+                &args,
+                &[("ARETE_API_URL", api_url)],
+            );
+            // Only the output matters here; see the exit-code tests above.
+            assert!(
+                !all.contains("SECRET"),
+                "{profile} (verbose {verbose}) printed a credential from the API URL"
+            );
+            assert!(all.contains("127.0.0.1"), "{profile} {verbose}: {all}");
+        }
+    }
+}
+
+#[test]
+fn credential_file_errors_never_print_api_urls_or_keys() {
+    const URL: &str = "http://user:pass-SECRET@127.0.0.1:1/base-SECRET?token=SECRET";
+    // Two profiles hold a key for the target and none is selected.
+    let ambiguous = format!(
+        "[profiles.agent.keys]\n\"{URL}\" = \"a4_ak_AGENTSECRETkey1\"\n\n\
+         [profiles.human.keys]\n\"{URL}\" = \"a4_sk_HUMANSECRETkey1\"\n"
+    );
+    // An unselected profile lists the same API twice.
+    let duplicate = "[profiles.agent.keys]\n\"http://127.0.0.1:1\" = \"a4_ak_AGENTSECRETkey1\"\n\n\
+         [profiles.human.keys]\n\"https://ops:hunter2-SECRET@example.test/x\" = \"a4_sk_HUMANSECRETkey1\"\n\
+         \"https://ops:hunter2-SECRET@example.test/x\" = \"a4_sk_HUMANSECRETkey2\"\n";
+    for (credentials, target, profile, expected) in [
+        (ambiguous.as_str(), URL, None, "No profile selected"),
+        (
+            duplicate,
+            "http://127.0.0.1:1",
+            Some("agent"),
+            "not valid TOML",
+        ),
+    ] {
+        for command in [
+            &["auth", "status"][..],
+            &["auth", "status", "--json"],
+            &["auth", "whoami", "--json"],
+        ] {
+            let mut args: Vec<&str> = profile.map(|p| vec!["--profile", p]).unwrap_or_default();
+            args.extend_from_slice(command);
+            let (_, all) = a4_with_credentials(credentials, &args, &[("ARETE_API_URL", target)]);
+            assert!(
+                !all.contains("SECRET") && !all.contains("hunter2"),
+                "a4 {} printed a credential from the credentials file",
+                args.join(" ")
+            );
+            assert!(all.contains(expected), "a4 {}: {all}", args.join(" "));
+        }
+    }
+}
+
+#[test]
+fn auth_whoami_hint_keeps_an_explicit_api_url_that_selects_the_default() {
+    let home = tempfile::tempdir().expect("tempdir");
+
+    // The flag picks the built-in default over a different ARETE_API_URL; no
+    // key is stored, so nothing is sent.
+    let mut cmd = a4(home.path());
+    cmd.args([
+        "--profile",
+        "agent",
+        "--api-url",
+        "https://api.arete.run",
+        "auth",
+        "whoami",
+        "--json",
+    ])
+    .env("ARETE_API_URL", "http://127.0.0.1:1")
+    .env_remove("ARETE_PROFILE")
+    .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --api-url <default> auth whoami --json");
+
+    assert_eq!(run.status.code(), Some(1), "stdout:\n{}", run.stdout);
+    let body: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
+    let hint = body["hint"].as_str().expect("hint");
+    assert!(hint.contains("the same `--api-url`"), "{hint}");
+}
+
 #[test]
 fn init_yes_json_succeeds_in_an_empty_directory_without_a_tty() {
     let home = tempfile::tempdir().expect("tempdir");

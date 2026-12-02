@@ -233,7 +233,7 @@ pub fn status(json: bool) -> Result<()> {
                 "Cannot use stored credentials".red().bold()
             );
             println!();
-            println!("{}", error.to_string().replace(&api_url, &shown_api_url));
+            println!("{error}");
         }
         Ok(None) => {
             println!(
@@ -289,12 +289,13 @@ fn display_api_url(api_url: &str) -> String {
 }
 
 /// What to run to store a key for the selected profile: an agent creates or
-/// reuses its own account, a human logs in with a key. For a non-default
-/// API the command must target the same API; the URL itself is not
-/// repeated, as it may carry credentials.
+/// reuses its own account, a human logs in with a key. When `--api-url` or
+/// a non-default API chose the target, the command must target the same
+/// API (an explicit default can override a different ARETE_API_URL); the
+/// URL itself is not repeated, as it may carry credentials.
 fn sign_in_hint(profile: Option<&str>, api_url: &str) -> String {
     let command = sign_in_command(profile);
-    if api_url == config::DEFAULT_API_URL {
+    if api_url == config::DEFAULT_API_URL && !config::api_url_from_flag() {
         command
     } else {
         format!("{command} Pass the same `--api-url` (or ARETE_API_URL) as this command.")
@@ -446,11 +447,6 @@ pub fn whoami(json: bool) -> Result<()> {
                 "Authenticated".green().bold()
             );
             println!();
-            println!(
-                "  API key: {}...{}",
-                &api_key[..8.min(api_key.len())],
-                &api_key[api_key.len().saturating_sub(4)..]
-            );
             println!("  Stacks: {}", specs.len());
             if let Some(plan) = entitlements.as_ref().and_then(|e| e.plan.as_deref()) {
                 println!("  Plan: {plan}");

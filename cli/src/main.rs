@@ -1207,6 +1207,7 @@ fn main() {
     // This ensures all ApiClient instances use the correct URL
     if let Some(ref api_url) = cli.api_url {
         std::env::set_var("ARETE_API_URL", api_url);
+        config::note_api_url_flag();
     }
 
     let inherited_profile = std::env::var(arete_mcp::credentials::ENV_VAR_PROFILE).ok();
