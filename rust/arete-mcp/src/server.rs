@@ -151,9 +151,10 @@ pub struct AreteMcp {
 /// How many `describe_sdk` jobs may be queued or running on the blocking
 /// pool at once, across sessions. A job reads the project's SDKs from disk,
 /// which cannot be interrupted, so one whose call is cancelled still runs
-/// to its end; the bound keeps cancelled calls from leaving more than this
-/// many such jobs behind, although their handlers have given their places
-/// back.
+/// to its end, and one aborted while queued stays on the pool's queue until
+/// a thread takes it off. The bound keeps cancelled calls from leaving more
+/// than this many such jobs behind, although their handlers have given
+/// their places back.
 pub const MAX_RUNNING_DESCRIPTIONS: usize = 4;
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
@@ -6125,52 +6126,37 @@ fn narrow_for(tool: &str) -> &'static str {
 
 /// `source.describe(request)` on the blocking pool, in one of the places
 /// `places` holds ([`MAX_RUNNING_DESCRIPTIONS`]). The place is taken before
-/// the job is spawned. A job claims it as it starts and gives it back when
-/// it ends. A call dropped while it waits for a place leaves nothing
-/// behind. One dropped while its job is still queued on the pool takes the
-/// place back at once, and aborts the job, which never reads anything,
-/// even if the pool gets to it first. A job that has started reads the
-/// filesystem, which cannot be interrupted, so it runs to its end in its
-/// place.
+/// the job is spawned and moves into the job, so it is given back only
+/// when the pool lets go of the job: when the job has run, or when the
+/// pool takes an aborted job off its queue. A call dropped while it waits
+/// for a place leaves nothing behind. One dropped while its job is still
+/// queued aborts the job, which then never runs, but holds its place until
+/// a pool thread dequeues it, so jobs queued or running never pass the
+/// bound. A job that has started reads the filesystem, which cannot be
+/// interrupted, and runs to its end in its place.
 async fn describe_off_thread(
     places: &Arc<tokio::sync::Semaphore>,
     source: Arc<dyn SdkReferenceSource>,
     request: DescribeRequest,
 ) -> Result<anyhow::Result<String>, McpError> {
-    type Place = Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
-
-    /// The call's hold on its job: dropped, it aborts the job and takes
-    /// back the place of a job that has not started.
-    struct Job<T> {
-        handle: tokio::task::JoinHandle<T>,
-        place: Place,
-    }
+    /// Aborts its job when dropped; a job that has started is not stopped.
+    struct Job<T>(tokio::task::JoinHandle<T>);
 
     impl<T> Drop for Job<T> {
         fn drop(&mut self) {
-            self.handle.abort();
-            if let Ok(mut place) = self.place.lock() {
-                place.take();
-            }
+            self.0.abort();
         }
     }
 
-    let permit = Arc::clone(places)
+    let place = Arc::clone(places)
         .acquire_owned()
         .await
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-    let place: Place = Arc::new(std::sync::Mutex::new(Some(permit)));
-    let claimed = Arc::clone(&place);
-    let mut job = Job {
-        handle: tokio::task::spawn_blocking(move || {
-            let Some(_place) = claimed.lock().ok().and_then(|mut place| place.take()) else {
-                return Err(anyhow::anyhow!("the description was cancelled"));
-            };
-            source.describe(&request)
-        }),
-        place,
-    };
-    (&mut job.handle)
+    let mut job = Job(tokio::task::spawn_blocking(move || {
+        let _place = place;
+        source.describe(&request)
+    }));
+    (&mut job.0)
         .await
         .map_err(|error| McpError::internal_error(error.to_string(), None))
 }
@@ -12113,6 +12099,9 @@ mod describe_tests {
         started: AtomicUsize,
         running: AtomicUsize,
         most: AtomicUsize,
+        /// The sources alive: one per call waiting for a place, and per
+        /// job queued or running.
+        held: AtomicUsize,
     }
 
     impl Stalled {
@@ -12123,6 +12112,10 @@ mod describe_tests {
 
         fn started(&self) -> usize {
             self.started.load(Ordering::SeqCst)
+        }
+
+        fn held(&self) -> usize {
+            self.held.load(Ordering::SeqCst)
         }
     }
 
@@ -12137,6 +12130,19 @@ mod describe_tests {
     }
 
     struct Source(Arc<Stalled>);
+
+    impl Source {
+        fn new(stalled: &Arc<Stalled>) -> Self {
+            stalled.held.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(stalled))
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.0.held.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     impl SdkReferenceSource for Source {
         fn describe(&self, _: &DescribeRequest) -> anyhow::Result<String> {
@@ -12162,7 +12168,7 @@ mod describe_tests {
         cancel: &watch::Sender<bool>,
     ) -> tokio::task::JoinHandle<Option<Result<anyhow::Result<String>, McpError>>> {
         let (places, mut cancel) = (Arc::clone(places), cancel.subscribe());
-        let source: Arc<dyn SdkReferenceSource> = Arc::new(Source(Arc::clone(stalled)));
+        let source: Arc<dyn SdkReferenceSource> = Arc::new(Source::new(stalled));
         tokio::spawn(async move {
             let call = describe_off_thread(&places, source, DescribeRequest::default());
             let cancelled = async move {
@@ -12250,11 +12256,15 @@ mod describe_tests {
         .await;
     }
 
-    // A description whose job is still queued on the blocking pool (here a
-    // pool of one thread, which a stalled job holds) is aborted when its
-    // call is cancelled: its place comes back at once, and it never runs.
+    // Descriptions whose jobs are queued on a saturated blocking pool (here
+    // a pool of one thread, which a stalled job holds) are aborted when
+    // their calls are cancelled, and never run. An aborted job keeps its
+    // place until a pool thread takes it off the queue, so however many
+    // calls are made and cancelled meanwhile, no more jobs than the bound
+    // are queued or running; once the thread is free, every place comes
+    // back.
     #[test]
-    fn a_cancelled_description_queued_on_the_pool_is_aborted_and_gives_its_place_back() {
+    fn cancelled_descriptions_queued_on_a_saturated_pool_never_run_or_pass_the_bound() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -12265,30 +12275,41 @@ mod describe_tests {
             let places = Arc::new(Semaphore::new(MAX_RUNNING_DESCRIPTIONS));
             let stalled = Arc::new(Stalled::default());
             let _open = OpenOnDrop(Arc::clone(&stalled));
-            let (stays, goes) = (watch::channel(false).0, watch::channel(false).0);
+            let stays = watch::channel(false).0;
             let running = describe(&places, &stalled, &stays);
             within(Duration::from_secs(5), "the first job started", || {
                 stalled.started() == 1
             })
             .await;
-            let queued = describe(&places, &stalled, &goes);
-            within(Duration::from_secs(5), "the second job queued", || {
-                places.available_permits() == MAX_RUNNING_DESCRIPTIONS - 2
-            })
-            .await;
 
-            goes.send_replace(true);
-            let output = tokio::time::timeout(Duration::from_secs(1), queued)
-                .await
-                .expect("the cancelled description stops at once")
-                .unwrap();
-            assert!(output.is_none());
-            within(
-                Duration::from_secs(1),
-                "the queued job's place back",
-                || places.available_permits() == MAX_RUNNING_DESCRIPTIONS - 1,
-            )
-            .await;
+            for round in 1..=3 {
+                let cancel = watch::channel(false).0;
+                let calls: Vec<_> = (0..2 * MAX_RUNNING_DESCRIPTIONS)
+                    .map(|_| describe(&places, &stalled, &cancel))
+                    .collect();
+                within(Duration::from_secs(5), "the places taken", || {
+                    places.available_permits() == 0
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.send_replace(true);
+                for call in calls {
+                    let output = tokio::time::timeout(Duration::from_secs(1), call)
+                        .await
+                        .expect("a cancelled description stops at once")
+                        .unwrap();
+                    assert!(output.is_none());
+                }
+                // Only the jobs in places are left: the running one, and
+                // the aborted ones still on the queue.
+                assert!(
+                    stalled.held() <= MAX_RUNNING_DESCRIPTIONS,
+                    "round {round}: {} jobs held",
+                    stalled.held()
+                );
+                assert_eq!(places.available_permits(), 0, "round {round}");
+                assert_eq!(stalled.started(), 1, "round {round}: no queued job ran");
+            }
 
             stalled.open();
             let output = tokio::time::timeout(Duration::from_secs(5), running)
@@ -12296,9 +12317,12 @@ mod describe_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(output.unwrap().unwrap().unwrap(), "described");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(stalled.started(), 1, "the aborted job never ran");
-            assert_eq!(places.available_permits(), MAX_RUNNING_DESCRIPTIONS);
+            within(Duration::from_secs(1), "every place back", || {
+                places.available_permits() == MAX_RUNNING_DESCRIPTIONS
+            })
+            .await;
+            assert_eq!(stalled.started(), 1, "the aborted jobs never ran");
+            assert_eq!(stalled.held(), 0);
         });
     }
 }
