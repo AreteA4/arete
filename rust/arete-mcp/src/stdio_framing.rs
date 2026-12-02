@@ -1196,9 +1196,10 @@ fn too_large() -> String {
 }
 
 /// How long a key of the top-level object is kept while it is read: one
-/// byte past `method`, the longest key looked for, so that a longer key is
-/// not taken for it.
-const SCANNED_KEY_BYTES: usize = "method".len() + 1;
+/// byte past the longest spelling of `method`, the longest key looked for,
+/// with every character escaped (`\u006d`), so that a longer key is not
+/// taken for it.
+const SCANNED_KEY_BYTES: usize = 6 * "method".len() + 1;
 
 /// The id of a request, read from its bytes as they pass rather than
 /// parsed, for a message too long to be parsed. Only the top level of a
@@ -1217,14 +1218,58 @@ struct IdScan {
     depth: usize,
     in_string: bool,
     escaped: bool,
-    /// The key of the member being read, up to [`SCANNED_KEY_BYTES`].
+    /// The key of the member being read, as written (escapes and all), up
+    /// to [`SCANNED_KEY_BYTES`].
     key: Vec<u8>,
+    /// The member whose key was read last.
+    member: Member,
     /// The bytes of the `id` value being read, while they fit.
     value: Option<Vec<u8>>,
     /// The bytes of the `id` value, once read.
     id: Option<Vec<u8>>,
     /// Whether the object has a `method`, as a request does.
     method: bool,
+}
+
+/// A member of the top-level object, by its key once decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Member {
+    Id,
+    Method,
+    #[default]
+    Other,
+}
+
+impl Member {
+    /// The member named by `key`, a key's bytes as written between its
+    /// quotes: decoded first, so an escaped key (`"\u0069d"`) names the
+    /// same member as a plain one.
+    fn of(key: &[u8]) -> Self {
+        if key.len() >= SCANNED_KEY_BYTES {
+            return Self::Other;
+        }
+        let decoded;
+        let name = if key.contains(&b'\\') {
+            let mut quoted = Vec::with_capacity(key.len() + 2);
+            quoted.push(b'"');
+            quoted.extend_from_slice(key);
+            quoted.push(b'"');
+            match serde_json::from_slice::<String>(&quoted) {
+                Ok(name) => {
+                    decoded = name;
+                    decoded.as_bytes()
+                }
+                Err(_) => return Self::Other,
+            }
+        } else {
+            key
+        };
+        match name {
+            b"id" => Self::Id,
+            b"method" => Self::Method,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Where an [`IdScan`] stands in the top-level object.
@@ -1275,7 +1320,8 @@ impl IdScan {
                     }
                 }
                 Scan::InKey => {
-                    self.method |= self.key == b"method";
+                    self.member = Member::of(&self.key);
+                    self.method |= self.member == Member::Method;
                     self.at = Scan::Colon;
                 }
                 Scan::InValue if self.depth == 0 => {
@@ -1308,7 +1354,7 @@ impl IdScan {
             (Scan::Value, b'}' | b']' | b',' | b':') => Scan::Stopped,
             (Scan::Value, _) => {
                 self.in_string = byte == b'"';
-                self.value = (self.key == b"id").then(Vec::new);
+                self.value = (self.member == Member::Id).then(Vec::new);
                 self.keep(byte);
                 Scan::InValue
             }
@@ -2514,6 +2560,16 @@ mod tests {
             ),
             (r#"{"params":{"id":1},"method":"m"}"#, None),
             (r#"{"identifier":7,"methods":"m"}"#, None),
+            // Keys are compared decoded, escapes and all.
+            (r#"{"\u0069d":7,"\u006dethod":"m"}"#, number.clone()),
+            (
+                r#"{"\u0069\u0064":7,"\u006D\u0065\u0074\u0068\u006f\u0064":"m"}"#,
+                number.clone(),
+            ),
+            (r#"{"\q":1,"id":7,"method":"m"}"#, number.clone()),
+            (r#"{"i\u0064x":7,"method":"m"}"#, None),
+            (r#"{"id\u0000":7,"method":"m"}"#, None),
+            (r#"{"id":7,"\u006dethods":"m"}"#, None),
             (r#"{"id":7.5,"method":"m"}"#, None),
             (r#"{"id":{"a":1},"method":"m"}"#, None),
             (r#"{"id":true,"method":"m"}"#, None),
