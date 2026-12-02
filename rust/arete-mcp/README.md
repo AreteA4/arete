@@ -89,12 +89,12 @@ taken, and its bytes counted, until its handler has stopped and its reply is
 dropped (at once for a call that has sent no change), and a request
 repeating it is answered with `Duplicate request id` until then. A handler
 that panics is answered with an `Internal error` (`-32603`) and gives its
-place back. A cancelled `read_view` stops its stream connection's task at
-once, even mid-way through a token refresh. A `describe_sdk` reads the
-project's SDKs from disk, which cannot be interrupted: cancelled while still
-queued, the read never runs; once started, it runs to its end. At most 4 of
-these reads are queued or running at once, so cancelled calls cannot pile
-them up.
+place back. A `read_view` that is cancelled, or fails (its snapshot not in
+by its deadline, say), stops its stream connection's task at once, even
+mid-way through a token refresh. A `describe_sdk` reads the project's SDKs
+from disk, which cannot be interrupted: cancelled while still queued, the
+read never runs; once started, it runs to its end. At most 4 of these reads
+are queued or running at once, so cancelled calls cannot pile them up.
 
 Once stdin ends, the server goes on passing on the requests it holds for as
 long as stdout takes bytes. When stdout has taken none for 5 seconds,

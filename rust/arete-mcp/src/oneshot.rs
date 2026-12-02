@@ -4,9 +4,12 @@
 //! This backs the `read_view` tool, for an agent that wants the current
 //! value of a view ("the current ORE round") without managing a connection
 //! and a subscription across several calls. Nothing it opens outlives the
-//! call: a read dropped part way (its call cancelled, or cut off by its
+//! call: a read that fails (the snapshot not in by its deadline, say) or
+//! is dropped part way (its call cancelled, or cut off by the tool's
 //! deadline) stops its connection's task at once, a token request or socket
-//! write in flight included ([`ConnectionManager::abort`]).
+//! write in flight included ([`ConnectionManager::abort`]). A read that
+//! succeeds closes the connection the usual way, and stops its task after
+//! [`CLOSE_GRACE`] if it has not stopped by then.
 
 use arete_sdk::{
     AreteError, AuthConfig, ConnectionConfig, ConnectionManager, SharedStore, SocketIssue,
@@ -67,16 +70,22 @@ pub async fn read_view_with(
 
     let read = Read(Some(manager));
     let result = read_on(read.manager(), &store, view, key, take, deadline).await;
-    // Read to its end: the connection is closed the usual way.
-    read.finish().await;
+    if result.is_ok() {
+        read.finish().await;
+    }
+    // Otherwise `read` is dropped here, and the connection aborted.
     result
 }
 
+/// How long a read that succeeded gives its connection to close the usual
+/// way before its task is stopped.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The connection of one read. Dropped before [`Read::finish`], it aborts
-/// the connection's task: the task only reads the closing of its command
-/// channel between its steps, so a refresh of its token or a write it is
-/// waiting on would otherwise keep the socket, the request and the task
-/// past the read.
+/// the connection's task: the task only reads its commands, a disconnect
+/// or the closing of its command channel, between its steps, so a refresh
+/// of its token or a write it is waiting on would otherwise keep the
+/// socket, the request and the task past the read.
 struct Read(Option<ConnectionManager>);
 
 impl Read {
@@ -86,9 +95,15 @@ impl Read {
             .expect("a read's connection until it finishes")
     }
 
+    /// Close the connection the usual way, with a close frame, and stop
+    /// its task after [`CLOSE_GRACE`] if it is still waiting on a step then.
     async fn finish(mut self) {
         if let Some(manager) = self.0.take() {
             manager.disconnect().await;
+            tokio::spawn(async move {
+                tokio::time::sleep(CLOSE_GRACE).await;
+                manager.abort();
+            });
         }
     }
 }
@@ -267,49 +282,97 @@ mod tests {
             .num_alive_tasks()
     }
 
-    /// A read cancelled while its connection waits on a token refresh
-    /// that never answers: the socket, the refresh's request and the
-    /// connection's task all go within the bound, although the task never
-    /// gets back to reading its commands.
+    /// A read whose connection waits on a token refresh that never
+    /// answers: connected and subscribed, with a snapshot that never comes,
+    /// until its token (4 s long) is due a refresh, which stalls. The read
+    /// gives up at `deadline` (from its start), or when `cancel` is
+    /// notified.
+    struct StalledRefresh {
+        stream: Arc<Seen>,
+        tokens: Arc<Seen>,
+        tasks_before: usize,
+        cancel: Arc<Notify>,
+        read: tokio::task::JoinHandle<Option<Result<Vec<Value>, ReadError>>>,
+    }
+
+    impl StalledRefresh {
+        async fn start(deadline: Duration) -> Self {
+            let (stream_url, stream) = stream_server().await;
+            let (token_url, tokens) = token_server(4).await;
+            let tasks_before = alive_tasks();
+            let cancel = Arc::new(Notify::new());
+            let read = tokio::spawn({
+                let cancel = Arc::clone(&cancel);
+                async move {
+                    let auth = AuthConfig::default().with_token_endpoint(token_url);
+                    let deadline = Instant::now() + deadline;
+                    let read =
+                        read_view_with(stream_url, Some(auth), "Round/list", None, None, deadline);
+                    crate::cancel::unless_cancelled(cancel.notified(), read).await
+                }
+            });
+            within(Duration::from_secs(10), "the refresh", || {
+                tokens.accepted() == 2
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(stream.open(), 1, "the read's socket is open");
+            assert_eq!(tokens.open(), 1, "the refresh is waiting");
+            Self {
+                stream,
+                tokens,
+                tasks_before,
+                cancel,
+                read,
+            }
+        }
+
+        /// What the read ended with, once it has; then that the socket, the
+        /// refresh's request and the connection's task all go within the
+        /// bound, although the task never gets back to reading its
+        /// commands.
+        async fn ended(self, limit: Duration) -> Option<Result<Vec<Value>, ReadError>> {
+            let output = tokio::time::timeout(limit, self.read)
+                .await
+                .expect("the read ends")
+                .unwrap();
+            let bound = Duration::from_secs(1);
+            within(bound, "the socket closed", || self.stream.open() == 0).await;
+            within(bound, "the refresh's request closed", || {
+                self.tokens.open() == 0
+            })
+            .await;
+            within(bound, "the connection's task gone", || {
+                alive_tasks() <= self.tasks_before
+            })
+            .await;
+            output
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_cancelled_during_a_stalled_token_refresh_releases_its_connections_and_task() {
-        let (stream_url, stream) = stream_server().await;
-        let (token_url, tokens) = token_server(4).await;
-        let tasks_before = alive_tasks();
+        let read = StalledRefresh::start(Duration::from_secs(30)).await;
+        read.cancel.notify_one();
+        let output = read.ended(Duration::from_secs(1)).await;
+        assert!(output.is_none(), "cancelled");
+    }
 
-        let cancel = Arc::new(Notify::new());
-        let read = tokio::spawn({
-            let cancel = Arc::clone(&cancel);
-            async move {
-                let auth = AuthConfig::default().with_token_endpoint(token_url);
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let read =
-                    read_view_with(stream_url, Some(auth), "Round/list", None, None, deadline);
-                crate::cancel::unless_cancelled(cancel.notified(), read).await
-            }
-        });
-        // Connected and subscribed, waiting on a snapshot that never comes,
-        // until the token is due a refresh, which stalls.
-        within(Duration::from_secs(10), "the refresh", || {
-            tokens.accepted() == 2
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(stream.open(), 1, "the read's socket is open");
-        assert_eq!(tokens.open(), 1, "the refresh is waiting");
-
-        cancel.notify_one();
-        let bound = Duration::from_secs(1);
-        let output = tokio::time::timeout(bound, read)
-            .await
-            .expect("the cancelled read stops")
-            .unwrap();
-        assert!(output.is_none());
-        within(bound, "the socket closed", || stream.open() == 0).await;
-        within(bound, "the refresh's request closed", || tokens.open() == 0).await;
-        within(bound, "the connection's task gone", || {
-            alive_tasks() <= tasks_before
-        })
-        .await;
+    // The read's own deadline passes while the refresh stalls: the read
+    // fails as timed out, and lets go of everything all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_whose_snapshot_times_out_during_a_stalled_token_refresh_releases_its_connections_and_task(
+    ) {
+        let read = StalledRefresh::start(Duration::from_millis(3500)).await;
+        let output = read.ended(Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                output,
+                Some(Err(ReadError::TimedOut {
+                    waiting_for: "the snapshot"
+                }))
+            ),
+            "{output:?}"
+        );
     }
 }
