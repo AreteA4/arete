@@ -346,7 +346,7 @@ impl ProgramReadTransport {
             _ => self.http.get(url),
         };
         if let Some(token) = token {
-            builder = builder.header("authorization", format!("Bearer {token}"));
+            builder = builder.bearer_auth(token);
         }
         let edge = self.auth.as_ref().and_then(|auth| auth.edge_policy());
         if let Some(edge) = edge {

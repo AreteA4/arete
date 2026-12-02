@@ -200,28 +200,63 @@ impl ProgramBuilder {
     /// environment ([`Self::with_environment`]): the environment
     /// authenticates them.
     ///
+    /// # Where tokens are sent
+    ///
+    /// A token is sent to the `endpoint` of the binding in each descriptor
+    /// passed to [`Self::account_transport`] or
+    /// [`Self::account_transport_of`]. The [`ReadAuthTarget`] the source
+    /// receives names the binding and release but not that endpoint. Use a
+    /// builder with a source only with descriptors whose endpoints you
+    /// trust, such as those in the generated program crates you depend on.
+    /// If you accept descriptors from elsewhere, check each binding's
+    /// endpoint yourself before building a transport for it. Have the source
+    /// issue a token only for the bindings and releases it is meant for, and
+    /// return an error for any other target.
+    ///
+    /// [`ReadAuthTarget`]: crate::ReadAuthTarget
+    ///
     /// ```no_run
     /// use std::sync::Arc;
     /// use arete_a4_sdk::{AreteError, BearerTokenSource, ProgramBuilder, ReadAuthTarget};
     ///
-    /// struct StaticToken(String);
+    /// /// Issues one token, for one program read binding and release only.
+    /// struct BindingToken {
+    ///     binding_id: String,
+    ///     release_hash: String,
+    ///     token: String,
+    /// }
     ///
     /// #[async_trait::async_trait]
-    /// impl BearerTokenSource for StaticToken {
+    /// impl BearerTokenSource for BindingToken {
     ///     async fn bearer_token(
     ///         &self,
     ///         _scopes: &[&str],
-    ///         _target: Option<&ReadAuthTarget>,
+    ///         target: Option<&ReadAuthTarget>,
     ///         _force_refresh: bool,
     ///     ) -> Result<Option<String>, AreteError> {
-    ///         Ok(Some(self.0.clone()))
+    ///         match target {
+    ///             Some(target)
+    ///                 if target.target_kind == "program-read-binding"
+    ///                     && target.target_id == self.binding_id
+    ///                     && target.program_release_hash.as_deref()
+    ///                         == Some(self.release_hash.as_str()) =>
+    ///             {
+    ///                 Ok(Some(self.token.clone()))
+    ///             }
+    ///             _ => Err(AreteError::InvalidConfig(
+    ///                 "no read token for this program read binding".into(),
+    ///             )),
+    ///         }
     ///     }
     ///
     ///     fn invalidate(&self, _scopes: &[&str], _target: Option<&ReadAuthTarget>) {}
     /// }
     ///
-    /// let builder = ProgramBuilder::new()
-    ///     .with_token_source(Arc::new(StaticToken("my-read-token".into())));
+    /// let builder = ProgramBuilder::new().with_token_source(Arc::new(BindingToken {
+    ///     binding_id: "prb_...".into(),
+    ///     release_hash: "arete:h1:...".into(),
+    ///     token: "my-read-token".into(),
+    /// }));
     /// ```
     pub fn with_token_source(mut self, source: Arc<dyn BearerTokenSource>) -> Self {
         self.read_tokens = Some(source);
@@ -1072,6 +1107,52 @@ mod tests {
                     Some("release-alpha")
                 );
             }
+        }
+
+        struct NoToken {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BearerTokenSource for NoToken {
+            async fn bearer_token(
+                &self,
+                _scopes: &[&str],
+                _target: Option<&ReadAuthTarget>,
+                _force_refresh: bool,
+            ) -> Result<Option<String>, AreteError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            }
+
+            fn invalidate(&self, _scopes: &[&str], _target: Option<&ReadAuthTarget>) {}
+        }
+
+        #[tokio::test]
+        async fn a_source_without_a_token_wins_over_runtime_auth_and_required_bindings() {
+            let server = TestServer::spawn(vec![CannedResponse::json(r#"{"value":1}"#)]).await;
+            let http = reqwest::Client::new();
+            let config = AuthConfig::default().with_token("runtime-token");
+            let runtime = Arc::new(HttpAuthClient::new(
+                Some(config.clone()),
+                None,
+                http.clone(),
+            ));
+            let source = Arc::new(NoToken {
+                calls: Default::default(),
+            });
+            let transport = ProgramBuilder::for_client(http, None, Some(runtime), Some(config))
+                .with_token_source(source.clone())
+                .account_transport("ore", &hosted(&server, Some(true)))
+                .unwrap();
+
+            transport.read(&fetch()).await.unwrap();
+
+            assert_eq!(source.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let requests = server.requests();
+            assert_eq!(requests.len(), 1, "requests: {requests:?}");
+            assert_eq!(requests[0].path, FETCH_PATH);
+            assert!(requests[0].authorization.is_none());
         }
 
         #[tokio::test]
