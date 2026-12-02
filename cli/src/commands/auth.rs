@@ -190,9 +190,10 @@ pub fn status(json: bool) -> Result<()> {
         return Ok(());
     }
 
+    let shown_api_url = display_api_url(&api_url);
     println!("{}", "Authentication Status".bold());
     println!();
-    println!("Current target API: {}", api_url.yellow());
+    println!("Current target API: {}", shown_api_url.yellow());
     println!(
         "Credential profile: {}",
         selected_profile.as_deref().unwrap_or("auto").yellow()
@@ -200,8 +201,8 @@ pub fn status(json: bool) -> Result<()> {
     println!();
 
     // Try to load key for current URL
-    match ApiClient::load_api_key_for_url(&api_url) {
-        Ok(api_key) => {
+    match ApiClient::load_optional_api_key_for_url(&api_url) {
+        Ok(Some(api_key)) => {
             println!(
                 "{} {}",
                 ui::symbols::SUCCESS.green().bold(),
@@ -223,23 +224,25 @@ pub fn status(json: bool) -> Result<()> {
                 "a4 auth whoami".cyan()
             );
         }
-        Err(error) if is_credentials_file_error(&error) => {
+        // An unreadable, unsafe or ambiguous credentials file is not a
+        // missing key: say what to fix instead of "Not authenticated".
+        Err(error) => {
             println!(
                 "{} {}",
                 ui::symbols::FAILURE.red().bold(),
                 "Cannot use stored credentials".red().bold()
             );
             println!();
-            println!("{error}");
+            println!("{}", error.to_string().replace(&api_url, &shown_api_url));
         }
-        Err(_) => {
+        Ok(None) => {
             println!(
                 "{} {}",
                 ui::symbols::FAILURE.red().bold(),
                 "Not authenticated".red().bold()
             );
             println!();
-            println!("{}", sign_in_hint(selected_profile.as_deref()));
+            println!("{}", sign_in_hint(selected_profile.as_deref(), &api_url));
         }
     }
 
@@ -260,7 +263,7 @@ pub fn status(json: bool) -> Result<()> {
                     "{}[{}] {} {}",
                     marker,
                     profile,
-                    credential.api_url,
+                    display_api_url(&credential.api_url),
                     if is_current {
                         "(current)".green()
                     } else {
@@ -275,17 +278,30 @@ pub fn status(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A malformed credentials file or an ambiguous profile: say what to fix
-/// instead of "Not authenticated".
-fn is_credentials_file_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<arete_mcp::credentials::CredentialsFileError>()
-        .is_some()
+/// An API URL as status output shows it: its origin (scheme, host and
+/// port) only, so credentials in the userinfo, path or query never reach
+/// logs.
+fn display_api_url(api_url: &str) -> String {
+    match url::Url::parse(api_url) {
+        Ok(url) if url.origin().is_tuple() => url.origin().ascii_serialization(),
+        _ => "(unrecognised URL, not shown)".to_string(),
+    }
 }
 
 /// What to run to store a key for the selected profile: an agent creates or
-/// reuses its own account, a human logs in with a key.
-fn sign_in_hint(profile: Option<&str>) -> String {
+/// reuses its own account, a human logs in with a key. For a non-default
+/// API the command must target the same API; the URL itself is not
+/// repeated, as it may carry credentials.
+fn sign_in_hint(profile: Option<&str>, api_url: &str) -> String {
+    let command = sign_in_command(profile);
+    if api_url == config::DEFAULT_API_URL {
+        command
+    } else {
+        format!("{command} Pass the same `--api-url` (or ARETE_API_URL) as this command.")
+    }
+}
+
+fn sign_in_command(profile: Option<&str>) -> String {
     use arete_mcp::credentials::{AGENT_PROFILE, HUMAN_PROFILE};
     match profile {
         Some(AGENT_PROFILE) => {
@@ -302,9 +318,9 @@ fn sign_in_hint(profile: Option<&str>) -> String {
 
 /// No key for the selected profile and API: report it (as JSON with
 /// `--json`) and exit 1, so a script never reads success.
-fn not_authenticated(json: bool) -> Result<()> {
+fn not_authenticated(json: bool, api_url: &str) -> Result<()> {
     let profile = ApiClient::selected_profile()?;
-    let hint = sign_in_hint(profile.as_deref());
+    let hint = sign_in_hint(profile.as_deref(), api_url);
     if json {
         println!(
             "{}",
@@ -328,10 +344,12 @@ fn not_authenticated(json: bool) -> Result<()> {
 pub fn whoami(json: bool) -> Result<()> {
     let api_url = config::get_api_url(None);
 
-    let api_key = match ApiClient::load_api_key_for_url(&api_url) {
-        Ok(key) => key,
-        Err(error) if is_credentials_file_error(&error) => return Err(error),
-        Err(_) => return not_authenticated(json),
+    // Only a confirmed missing key gets the sign-in hint: an unreadable or
+    // invalid credentials file is an error, so a script never provisions an
+    // account because of a configuration fault.
+    let api_key = match ApiClient::load_optional_api_key_for_url(&api_url)? {
+        Some(key) => key,
+        None => return not_authenticated(json, &api_url),
     };
 
     let spinner = (!json).then(|| ui::create_spinner("Verifying authentication..."));
@@ -396,7 +414,7 @@ pub fn whoami(json: bool) -> Result<()> {
             }
         }
         print_entitlements(entitlements.as_ref(), entitlements_error, "  ");
-        println!("  Target API:  {}", api_url.yellow());
+        println!("  Target API:  {}", display_api_url(&api_url).yellow());
         println!("  Credentials: {}", credentials_path().dimmed());
         return Ok(());
     }
@@ -438,7 +456,7 @@ pub fn whoami(json: bool) -> Result<()> {
                 println!("  Plan: {plan}");
             }
             print_entitlements(entitlements.as_ref(), entitlements_error, "  ");
-            println!("  Target API: {}", api_url.yellow());
+            println!("  Target API: {}", display_api_url(&api_url).yellow());
             println!("  Credentials: {}", credentials_path().dimmed());
         }
         Err(e) => {

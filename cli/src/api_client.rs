@@ -215,11 +215,12 @@ pub struct ApiClient {
     client: reqwest::blocking::Client,
 }
 
+/// A stored credential's profile and API. It deliberately carries no part
+/// of the key, so listing credentials can never print one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCredential {
     pub profile: Option<String>,
     pub api_url: String,
-    pub masked_key: String,
 }
 
 /// A process-scoped exclusive lock for credentials mutations. The lock file
@@ -232,13 +233,6 @@ impl Drop for CredentialsLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.file);
     }
-}
-
-fn mask_api_key(api_key: &str) -> String {
-    if api_key.len() <= 12 {
-        return "****".to_string();
-    }
-    format!("{}...{}", &api_key[..8], &api_key[api_key.len() - 4..])
 }
 
 fn remove_url_key(keys: &mut toml::map::Map<String, toml::Value>, api_url: &str) -> bool {
@@ -2943,11 +2937,10 @@ impl ApiClient {
                     continue;
                 };
                 for (url, key_value) in keys {
-                    if let Some(key) = key_value.as_str() {
+                    if key_value.is_str() {
                         result.push(StoredCredential {
                             profile: Some(profile.clone()),
                             api_url: url.clone(),
-                            masked_key: mask_api_key(key),
                         });
                     }
                 }
@@ -2957,21 +2950,19 @@ impl ApiClient {
         // Preserve visibility into legacy URL-keyed entries during migration.
         if let Some(keys) = creds.get("keys").and_then(|k| k.as_table()) {
             for (url, key_value) in keys.iter() {
-                if let Some(key) = key_value.as_str() {
+                if key_value.is_str() {
                     result.push(StoredCredential {
                         profile: None,
                         api_url: url.clone(),
-                        masked_key: mask_api_key(key),
                     });
                 }
             }
         }
 
-        if let Some(key) = creds.get("api_key").and_then(toml::Value::as_str) {
+        if creds.get("api_key").is_some_and(toml::Value::is_str) {
             result.push(StoredCredential {
                 profile: None,
                 api_url: DEFAULT_API_URL.to_string(),
-                masked_key: mask_api_key(key),
             });
         }
 

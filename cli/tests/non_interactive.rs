@@ -152,11 +152,19 @@ fn auth_whoami_json_without_a_key_prints_json_and_exits_1() {
     std::fs::write(credentials_dir.join("credentials.toml"), "").unwrap();
 
     let mut cmd = a4(home.path());
-    cmd.args(["--profile", "agent", "auth", "whoami", "--json"])
-        .env("ARETE_API_URL", "http://127.0.0.1:1")
-        .env_remove("ARETE_PROFILE")
-        .current_dir(home.path());
-    let run = run_with_timeout(cmd, "a4 --profile agent auth whoami --json");
+    cmd.args([
+        "--profile",
+        "agent",
+        "--api-url",
+        "http://127.0.0.1:1",
+        "auth",
+        "whoami",
+        "--json",
+    ])
+    .env_remove("ARETE_API_URL")
+    .env_remove("ARETE_PROFILE")
+    .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile agent --api-url ... auth whoami --json");
 
     assert_eq!(run.status.code(), Some(1), "stdout:\n{}", run.stdout);
     let body: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap_or_else(|e| {
@@ -175,15 +183,19 @@ fn auth_whoami_json_without_a_key_prints_json_and_exits_1() {
         "{hint}"
     );
     assert!(!hint.contains("auth login"), "{hint}");
+    // A non-default API must be carried over, without repeating the URL.
+    assert!(hint.contains("the same `--api-url`"), "{hint}");
+    assert!(!hint.contains("127.0.0.1"), "{hint}");
 }
 
 #[test]
 fn auth_whoami_without_a_key_points_a_human_profile_at_login_and_exits_1() {
     let home = tempfile::tempdir().expect("tempdir");
 
+    // The default API: no key is stored, so nothing is sent to it.
     let mut cmd = a4(home.path());
     cmd.args(["--profile", "human", "auth", "whoami"])
-        .env("ARETE_API_URL", "http://127.0.0.1:1")
+        .env_remove("ARETE_API_URL")
         .env_remove("ARETE_PROFILE")
         .current_dir(home.path());
     let run = run_with_timeout(cmd, "a4 --profile human auth whoami");
@@ -192,23 +204,29 @@ fn auth_whoami_without_a_key_points_a_human_profile_at_login_and_exits_1() {
     assert!(run.stdout.contains("Not authenticated"), "{}", run.stdout);
     assert!(run.stdout.contains("a4 auth login"), "{}", run.stdout);
     assert!(!run.stdout.contains("signup"), "{}", run.stdout);
+    assert!(!run.stdout.contains("--api-url"), "{}", run.stdout);
 }
 
 #[test]
-fn auth_status_prints_no_key_material_for_any_stored_profile() {
-    const AGENT_KEY: &str = "a4_ak_AGENTsecretPart1234";
-    const HUMAN_KEY: &str = "a4_sk_HUMANsecretPart5678";
+fn auth_whoami_reports_an_unreadable_credentials_file_as_an_error_not_a_missing_key() {
     let home = tempfile::tempdir().expect("tempdir");
-    let credentials_dir = home.path().join(".arete");
-    std::fs::create_dir_all(&credentials_dir).unwrap();
-    std::fs::write(
-        credentials_dir.join("credentials.toml"),
-        format!(
-            "[profiles.agent.keys]\n\"http://127.0.0.1:1\" = \"{AGENT_KEY}\"\n\n\
-             [keys]\n\"http://127.0.0.1:1\" = \"{HUMAN_KEY}\"\n"
-        ),
-    )
-    .unwrap();
+    // The credentials path is a directory.
+    std::fs::create_dir_all(home.path().join(".arete").join("credentials.toml")).unwrap();
+
+    let mut cmd = a4(home.path());
+    cmd.args(["--profile", "agent", "auth", "whoami", "--json"])
+        .env("ARETE_API_URL", "http://127.0.0.1:1")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile agent auth whoami --json");
+
+    assert_eq!(run.status.code(), Some(1), "stderr:\n{}", run.stderr);
+    assert!(
+        !run.stdout.contains("authenticated") && !run.stdout.contains("signup"),
+        "a credentials fault must not read as a missing key:\n{}",
+        run.stdout
+    );
+    assert!(run.stderr.contains("regular file"), "{}", run.stderr);
 
     let mut cmd = a4(home.path());
     cmd.args(["--profile", "agent", "auth", "status"])
@@ -218,21 +236,91 @@ fn auth_status_prints_no_key_material_for_any_stored_profile() {
     let run = run_with_timeout(cmd, "a4 --profile agent auth status");
 
     assert_eq!(run.status.code(), Some(0), "stderr:\n{}", run.stderr);
-    assert!(run.stdout.contains("Authenticated"), "{}", run.stdout);
-    // Both profiles are still listed, by name and API only.
-    assert!(run.stdout.contains("[agent]"), "{}", run.stdout);
-    assert!(run.stdout.contains("[legacy]"), "{}", run.stdout);
-    for key in [AGENT_KEY, HUMAN_KEY] {
-        // The masked form showed the first 8 and the last 4 characters.
+    assert!(
+        run.stdout.contains("Cannot use stored credentials"),
+        "{}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("Not authenticated"), "{}", run.stdout);
+}
+
+/// `a4 auth status` with `credentials` stored and `api_url` as the target.
+/// Returns stdout and stderr together, after checking the exit code without
+/// printing them: a failure message must not echo a leaked secret.
+fn auth_status_output(credentials: &str, api_url: &str) -> (String, String) {
+    let home = tempfile::tempdir().expect("tempdir");
+    let credentials_dir = home.path().join(".arete");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(credentials_dir.join("credentials.toml"), credentials).unwrap();
+
+    let mut cmd = a4(home.path());
+    cmd.args(["--profile", "agent", "auth", "status"])
+        .env("ARETE_API_URL", api_url)
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile agent auth status");
+    let code = run.status.code();
+    assert_eq!(code, Some(0), "auth status exited {code:?}");
+    let all = format!("{}{}", run.stdout, run.stderr);
+    (run.stdout, all)
+}
+
+#[test]
+fn auth_status_prints_no_key_material_for_any_stored_profile() {
+    // Every synthetic key contains SECRET. The unselected human key is
+    // non-ASCII, so slicing it at a fixed byte offset would panic, and a
+    // panic message prints the sliced string.
+    const AGENT_KEY: &str = "a4_ak_AGENTSECRETPart1234";
+    const HUMAN_KEY: &str = "a4_sk_xéééSECRETééé";
+    const LEGACY_KEY: &str = "a4_sk_LEGACYSECRETPart5678";
+    let (stdout, all) = auth_status_output(
+        &format!(
+            "[profiles.agent.keys]\n\"http://127.0.0.1:1\" = \"{AGENT_KEY}\"\n\n\
+             [profiles.human.keys]\n\"https://example.test\" = \"{HUMAN_KEY}\"\n\n\
+             [keys]\n\"http://127.0.0.1:1\" = \"{LEGACY_KEY}\"\n"
+        ),
+        "http://127.0.0.1:1",
+    );
+
+    assert!(!all.contains("SECRET"), "auth status printed a stored key");
+    for key in [AGENT_KEY, LEGACY_KEY] {
+        // The old masked form showed the first 8 and the last 4 characters.
         for fragment in [&key[..8], &key[key.len() - 4..]] {
             assert!(
-                !run.stdout.contains(fragment) && !run.stderr.contains(fragment),
-                "`{fragment}` of a stored key leaked:\n{}{}",
-                run.stdout,
-                run.stderr
+                !all.contains(fragment),
+                "auth status printed part of a stored key"
             );
         }
     }
+    assert!(stdout.contains("Authenticated"), "{stdout}");
+    // Every stored profile is still listed, by name and API only.
+    assert!(stdout.contains("[agent] http://127.0.0.1:1"), "{stdout}");
+    assert!(stdout.contains("[human] https://example.test"), "{stdout}");
+    assert!(stdout.contains("[legacy] http://127.0.0.1:1"), "{stdout}");
+}
+
+#[test]
+fn auth_status_shows_api_urls_without_their_credentials() {
+    const TARGET: &str = "http://user:pass-SECRET@127.0.0.1:1/path-SECRET?token=SECRET";
+    let (stdout, all) = auth_status_output(
+        &format!(
+            "[profiles.agent.keys]\n\"{TARGET}\" = \"a4_ak_synthetic-agent-key\"\n\n\
+             [profiles.human.keys]\n\"https://ops:hunter2-SECRET@example.test/x?key=SECRET\" = \"a4_sk_synthetic-human-key\"\n"
+        ),
+        TARGET,
+    );
+
+    assert!(
+        !all.contains("SECRET") && !all.contains("hunter2"),
+        "auth status printed a credential from an API URL"
+    );
+    // The target and the stored APIs are shown by origin.
+    assert!(
+        stdout.contains("Current target API: http://127.0.0.1:1\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[agent] http://127.0.0.1:1"), "{stdout}");
+    assert!(stdout.contains("[human] https://example.test"), "{stdout}");
 }
 
 #[test]
