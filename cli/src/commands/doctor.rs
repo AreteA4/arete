@@ -1824,14 +1824,13 @@ fn agent_checks(env: &Env, detection: &Detection, skill_names: &[&'static str]) 
             }
             Some(BlockState::Stale(token)) => Check::warn(
                 "agents.agents-md",
-                format!(
-                    "AGENTS.md block is stale ({})",
-                    if token.is_empty() {
-                        "no version".to_string()
-                    } else {
-                        token
-                    }
-                ),
+                if token == agents_md::BLOCK_VERSION {
+                    format!("AGENTS.md block differs from the {token} block this a4 writes")
+                } else if token.is_empty() {
+                    "AGENTS.md block is stale (no version)".to_string()
+                } else {
+                    format!("AGENTS.md block is stale ({token})")
+                },
                 Some("a4 doctor --fix".to_string()),
             ),
             Some(BlockState::Missing) => Check::warn(
