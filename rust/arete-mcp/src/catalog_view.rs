@@ -482,6 +482,7 @@ pub const CATALOG_FIELDS: &FieldSchema = &[
     ("delivery.status", FieldKind::Value),
     ("delivery.health", FieldKind::Value),
     ("knowledge", FieldKind::Object),
+    // An `arete.package-release-notes/v1` object.
     ("releaseNotes", FieldKind::Object),
     ("deprecation", FieldKind::Object),
 ];
@@ -591,14 +592,17 @@ enum Walk {
     Reaches,
     /// The result lacks the path's first key.
     Missing,
-    /// An object (or a null optional object) on the way lacks the next
-    /// key: the member is optional and may be there on another result.
+    /// An object on the way lacks the next key, or an optional object on
+    /// the way is null: the member may be there on another result.
     Absent,
     /// A scalar or array on the way: nothing inside it can be selected.
     Blocked,
 }
 
-fn walk(row: &Value, segments: &[&str]) -> Walk {
+/// `segments` walked through `row`. A null on the way is an optional
+/// object unless `schema` says the field there holds a scalar or an array
+/// (a null `description` is still a string field).
+fn walk(row: &Value, segments: &[&str], schema: &FieldSchema) -> Walk {
     let mut current = row;
     for (index, segment) in segments.iter().enumerate() {
         match current {
@@ -607,11 +611,28 @@ fn walk(row: &Value, segments: &[&str]) -> Walk {
                 None if index == 0 => return Walk::Missing,
                 None => return Walk::Absent,
             },
+            Value::Null if schema_kind(&segments[..index], schema) == Some(FieldKind::Value) => {
+                return Walk::Blocked
+            }
             Value::Null => return Walk::Absent,
             _ => return Walk::Blocked,
         }
     }
     Walk::Reaches
+}
+
+/// What `schema` says the field at `prefix` holds: its own entry's kind,
+/// or an object when it is the parent of a listed path.
+fn schema_kind(prefix: &[&str], schema: &FieldSchema) -> Option<FieldKind> {
+    let mut parent = false;
+    for (path, kind) in schema {
+        let listed: Vec<&str> = path.split('.').collect();
+        if listed == prefix {
+            return Some(*kind);
+        }
+        parent |= listed.len() > prefix.len() && listed[..prefix.len()] == *prefix;
+    }
+    parent.then_some(FieldKind::Object)
 }
 
 /// Whether `schema` says `segments` can select something: it lists the
@@ -646,7 +667,10 @@ fn selectable(field: &str, rows: &[Value], schema: &FieldSchema) -> bool {
     if segments.iter().any(|segment| segment.is_empty()) {
         return false;
     }
-    let walks: Vec<Walk> = rows.iter().map(|row| walk(row, &segments)).collect();
+    let walks: Vec<Walk> = rows
+        .iter()
+        .map(|row| walk(row, &segments, schema))
+        .collect();
     if walks
         .iter()
         .any(|walk| matches!(walk, Walk::Reaches | Walk::Absent))
@@ -1086,6 +1110,62 @@ mod tests {
         assert_eq!(check_fields(&entry, &shape, CATALOG_FIELDS, false), Ok(()));
         let shape = Shape::Fields(parse_fields(&["slugg"]));
         assert!(check_fields(&entry, &shape, CATALOG_FIELDS, false).is_err());
+    }
+
+    #[test]
+    fn a_null_scalar_field_is_still_a_scalar_and_a_null_object_still_an_object() {
+        const SCHEMA: &FieldSchema = &[
+            ("description", FieldKind::Value),
+            ("websocket_auth", FieldKind::Object),
+        ];
+        let check = |rows: Value, field: &str| {
+            check_fields(&rows, &Shape::Fields(parse_fields(&[field])), SCHEMA, true).is_ok()
+        };
+        // Populated, null and missing: the schema's kind decides the same way.
+        for rows in [
+            json!([{ "description": "ORE.", "websocket_auth": { "required": true } }]),
+            json!([{ "description": null, "websocket_auth": null }]),
+            json!([]),
+        ] {
+            assert!(!check(rows.clone(), "description.extra"), "{rows}");
+            assert!(check(rows.clone(), "websocket_auth.mode"), "{rows}");
+            assert!(check(rows, "description"));
+        }
+        // A null of a field the schema does not list may be an object.
+        assert!(check(json!([{ "added": null }]), "added.inner"));
+    }
+
+    #[test]
+    fn release_notes_are_an_object_whether_populated_null_or_missing() {
+        let notes = json!({ "schema": "arete.package-release-notes/v1",
+            "classification": "rebuild", "previousVersion": "1.0.2" });
+        let check = |rows: Value, field: &str| {
+            check_fields(
+                &json!({ "results": rows }),
+                &Shape::Fields(parse_fields(&[field])),
+                CATALOG_FIELDS,
+                true,
+            )
+            .is_ok()
+        };
+        for rows in [
+            json!([{ "slug": "ore", "releaseNotes": notes }]),
+            json!([{ "slug": "ore", "releaseNotes": null }]),
+            json!([]),
+        ] {
+            assert!(check(rows.clone(), "releaseNotes.classification"), "{rows}");
+        }
+        let page = json!({ "results": [{ "slug": "ore", "releaseNotes": notes }] });
+        let shape = Shape::Fields(parse_fields(&["releaseNotes.classification"]));
+        assert_eq!(
+            shape_search(&page, &shape)["results"][0],
+            json!({ "releaseNotes": { "classification": "rebuild" } })
+        );
+        // A server that sends a string there: nothing inside it to select.
+        assert!(!check(
+            json!([{ "slug": "ore", "releaseNotes": "text" }]),
+            "releaseNotes.classification"
+        ));
     }
 
     #[test]

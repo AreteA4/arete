@@ -520,11 +520,35 @@ pub fn list(json: bool, service_class: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `a4 explore programs --fields`: the chosen fields of each program as the
+/// registry sent it, so a key the typed list does not model is checked and
+/// selected like the ones it does, as the MCP `explore_programs` tool does.
+fn chosen_program_fields(client: &ApiClient, shape: &catalog_view::Shape) -> Result<Value> {
+    let programs = Value::Array(client.list_registry_program_rows()?);
+    let empty = catalog_view::is_empty_listing(&programs);
+    catalog_view::check_fields(&programs, shape, catalog_view::PROGRAM_LIST_FIELDS, true)
+        .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
+    let mut output = serde_json::json!({
+        "schemaVersion": EXPLORE_SCHEMA_VERSION,
+        "programs": catalog_view::shape_search(&programs, shape),
+    });
+    output = catalog_view::with_hint(output, FIELDS_HINT);
+    if let Some(access) = signed_out_access(client, empty) {
+        output["access"] = access;
+    }
+    Ok(output)
+}
+
 const PROGRAM_LIST_BRIEF_HINT: &str = "Release and spec hashes omitted; use --full for every \
      field or --fields a,b to choose keys. `a4 explore program <ref>` shows one program.";
 
 pub fn list_programs(json: bool, shape: &catalog_view::Shape) -> Result<()> {
     let client = ApiClient::new()?;
+    if catalog_view::chosen_fields(shape) {
+        let output = chosen_program_fields(&client, shape)?;
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
     let programs = client.list_registry_programs()?;
     let access = signed_out_access(&client, programs.is_empty());
     let full = *shape == catalog_view::Shape::Full;
@@ -534,20 +558,8 @@ pub fn list_programs(json: bool, shape: &catalog_view::Shape) -> Result<()> {
             programs,
         })?;
         if !full {
-            catalog_view::check_fields(
-                &output["programs"],
-                shape,
-                catalog_view::PROGRAM_LIST_FIELDS,
-                true,
-            )
-            .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
             output["programs"] = catalog_view::shape_search(&output["programs"], shape);
-            let hint = if catalog_view::chosen_fields(shape) {
-                FIELDS_HINT
-            } else {
-                PROGRAM_LIST_BRIEF_HINT
-            };
-            output = catalog_view::with_hint(output, hint);
+            output = catalog_view::with_hint(output, PROGRAM_LIST_BRIEF_HINT);
         }
         if let Some(access) = access {
             output["access"] = access;
@@ -3741,6 +3753,33 @@ fn render_catalog_entry(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn program_fields_select_registry_keys_the_typed_list_does_not_model() {
+        let rows = serde_json::json!([{
+            "installName": "spl-token", "displayName": "SPL Token", "programId": "Tok",
+            "programReleaseHash": "h1", "programSpecHash": "h2", "sdkTargets": ["rust"],
+            "status": "active"
+        }])
+        .to_string();
+        let server = crate::api_client::test_support::MockServer::json(200, &rows);
+        let client = crate::api_client::ApiClient::with_base_url(server.base_url());
+        let shape = program_list_shape(&["installName,status".to_string()], false);
+        let output = super::chosen_program_fields(&client, &shape).unwrap();
+        assert_eq!(
+            output["programs"],
+            serde_json::json!([{ "installName": "spl-token", "status": "active" }])
+        );
+        assert!(output["hint"].as_str().unwrap().contains("--fields chose"));
+
+        let server = crate::api_client::test_support::MockServer::json(200, &rows);
+        let client = crate::api_client::ApiClient::with_base_url(server.base_url());
+        let shape = program_list_shape(&["installName,statuss".to_string()], false);
+        let error = super::chosen_program_fields(&client, &shape)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field `statuss`"), "{error}");
+        assert!(error.contains("`status`"), "{error}");
+    }
 
     #[test]
     fn explore_protocol_summarises_the_spec_and_checks_its_hash() {

@@ -8524,6 +8524,19 @@ mod ergonomics_tests {
         assert!(shaped(None).is_ok());
         // An auth key no stack on the page has is not an error.
         assert!(shaped(Some("websocketUrl,websocket_auth.jwks_url")).is_ok());
+        // `description` is a string even where a stack's is null.
+        for description in [serde_json::json!("ORE."), serde_json::Value::Null] {
+            let stacks = serde_json::json!([{ "name": "ore", "description": description,
+                "websocket_auth": null }])
+            .to_string();
+            let fields = |fields: &str| {
+                let args: ExploreStacksArgs =
+                    serde_json::from_value(serde_json::json!({ "fields": fields })).unwrap();
+                stack_list_body(stacks.clone(), &stack_list_shape(args.fields, args.full))
+            };
+            assert!(fields("description.extra").is_err(), "{description}");
+            assert!(fields("websocketAuth.mode").is_ok(), "{description}");
+        }
         let error = shaped(Some("name,websocket")).unwrap_err();
         assert!(error.message.contains("`websocket`"), "{}", error.message);
         assert!(
