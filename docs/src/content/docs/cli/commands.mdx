@@ -29,7 +29,7 @@ A4_BIN=/Users/x/.local/bin/a4
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it. It suggests an uninstall command only for a copy that is neither your recorded install nor the binary running the install; for those it tells you to run the new copy by its full path or put its directory first on PATH.
+Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it. From releases after 0.63.0, it suggests an uninstall command only for a copy that is neither your recorded install nor the binary running the install; for those it tells you to run the new copy by its full path or put its directory first on PATH.
 
 **Installer arguments** (`sh -s -- [VERSION] [--no-modify-path] [--install-dir DIR]`):
 
@@ -39,7 +39,9 @@ Shells that were already open captured PATH before the install. Use the `A4_BIN`
 | `--install-dir <DIR>`, `A4_INSTALL_DIR`   | Install directory (default `~/.local/bin`; `XDG_BIN_HOME` is honoured)  |
 | `--no-modify-path`, `A4_NO_MODIFY_PATH=1` | Do not edit shell profiles or the Windows user PATH; `CI` also skips it |
 
-`VERSION` must be `x.y.z` (a leading `v` is accepted); anything else, such as `../x` or a version with spaces, is rejected before any download. A version with no published release is reported as `a4 9.9.9 does not exist`, with the latest version. Only the version `latest.json` names gets `Release <version> is still publishing; retry in a few minutes`, because the pointer can move a few minutes before the binaries finish uploading.
+`VERSION` must be `x.y.z` (a leading `v` is accepted); anything else, such as `../x` or a version with spaces, is rejected before any download. A version with no published release is reported as `a4 9.9.9 does not exist`, with the latest version. A release that exists but lacks a file (for example, no build for your platform) is reported as `Release <version> exists but has no <file>`. Only the version `latest.json` names gets `Release <version> is still publishing; retry in a few minutes`, because the pointer can move a few minutes before the binaries finish uploading. Any other HTTP error is a download failure with its status.
+
+The installer hands over to the downloaded binary's `self install`, so the receipt rules under [a4 self install](#a4-self-install) apply only when the pinned `VERSION` is newer than 0.63.0. Pinning 0.63.0 or older to a second directory still replaces the receipt.
 
 Then, in a project:
 
@@ -432,7 +434,7 @@ a4 self install [--install-dir <DIR>] [--no-modify-path] [--source <sh|ps1|npm|m
 | `--source <name>`                       | Recorded in the receipt                                                                                                                                         |
 | `--force`                               | Copy even when the target is already this binary (a re-run normally skips the copy)                                                                             |
 
-Writes `~/.arete/receipt.json` (`version`, `binary`, `installDir`, `platform`, `source`, `verified`, `modifyPath`, `installedAt`), adds `~/.local/bin` to `~/.profile` and your shell's rc file (or `HKCU\Environment\Path` on Windows, and `$GITHUB_PATH` in Actions) when it is not already there, and always ends stdout with the `A4_BIN=` and `export PATH=` lines. There is one receipt, and `a4 self update`, `a4 doctor` and `a4 init` use the binary it names. Installing a second copy to another `--install-dir` leaves the receipt pointing at the existing install, so updates keep targeting it. The receipt moves to the new copy when it is installed to the default directory, when it replaces the recorded binary, or when the recorded binary no longer exists. With `--json` the receipt plus `receiptUpdated` (whether this install now owns the receipt), `pathModified` and `shadowedBy` (another `a4` earlier on PATH; the `@usearete/a4` npm launcher is not one, since it runs the installed binary) precede them.
+Writes `~/.arete/receipt.json` (`version`, `binary`, `installDir`, `platform`, `source`, `verified`, `modifyPath`, `installedAt`), adds `~/.local/bin` to `~/.profile` and your shell's rc file (or `HKCU\Environment\Path` on Windows, and `$GITHUB_PATH` in Actions) when it is not already there, and always ends stdout with the `A4_BIN=` and `export PATH=` lines. There is one receipt, and `a4 self update`, `a4 doctor` and `a4 init` use the binary it names. From releases after 0.63.0, installing a second copy to another `--install-dir` leaves the receipt pointing at the existing install, so updates keep targeting it. The receipt moves to the new copy when it is installed to the default directory, when it replaces the recorded binary, or when the recorded binary no longer exists. With `--json` the receipt plus `receiptUpdated` (whether this install now owns the receipt), `pathModified` and `shadowedBy` (another `a4` earlier on PATH; the `@usearete/a4` npm launcher is not one, since it runs the installed binary) precede them.
 
 ### a4 self update
 
@@ -447,9 +449,9 @@ a4 self update --check 0.14.0     # exit 10 only if 0.14.0 is published and newe
 a4 self update --dry-run          # download and verify, print the plan, change nothing
 ```
 
-`--check` reports an update (exit `10`, `"updateAvailable": true`) only when the version it checks is newer than the installed binary. Without `VERSION` that is the `latest.json` version. With `VERSION` the release must also exist: a published older or equal version exits `0` with `"updateAvailable": false`, and a version with no release fails with `does not exist`. JSON `latest` is the version that was checked.
+`--check` reports an update (exit `10`, `"updateAvailable": true`) only when the version it checks is newer than the installed binary: the one the receipt names, which is the binary `self update` replaces, even when you run another copy. Without `VERSION` that is the `latest.json` version. With `VERSION` the release must also exist: a published older or equal version exits `0` with `"updateAvailable": false`, and a version with no release fails with `does not exist`. JSON `latest` is the version that was checked.
 
-`VERSION` follows the same rules as the installers: strict semver with an optional leading `v`, and a missing release is reported as `does not exist` with the latest version, unless it is the version `latest.json` names (still publishing).
+`VERSION` follows the same rules as the installers: strict semver with an optional leading `v`, and a missing release is reported as `does not exist` with the latest version, unless it is the version `latest.json` names (still publishing). Versions are compared by SemVer precedence, so build metadata (`+…`) does not make a release newer.
 
 The download is verified (the minisign signature, for the release's tag, and the SHA-256; mandatory here) before the binary at the receipt path is swapped in place and the receipt updated. Requires the install receipt: a Cargo-built `a4` gets `a4 was not installed by the Arete installer` and must be rebuilt with `cargo install --locked a4-cli --force`.
 

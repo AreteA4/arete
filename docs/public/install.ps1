@@ -259,18 +259,24 @@ function Get-LatestVersion {
 function Get-ValidVersion([string]$Requested) {
   $candidate = $Requested
   if ($candidate.StartsWith('v')) { $candidate = $candidate.Substring(1) }
-  $semver = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z'
+  $pre = '(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+  $semver = "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-$pre(\.$pre)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z"
   if (-not [regex]::IsMatch($candidate, $semver)) {
     throw "'$Requested' is not a semver version (expected x.y.z, for example 0.13.0)"
   }
   return $candidate
 }
 
-# A 404 for the version latest.json names is a release still being published;
-# for any other version the release does not exist.
-function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest) {
+# A 404 for the version latest.json names is a release still being published.
+# For any other version, a missing checksums.txt (fetched first; every release
+# has one) means the release does not exist, and a later missing file means
+# the release lacks it.
+function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest, [string]$File) {
   if ($Latest -eq $ReleaseVersion) {
     return "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
+  }
+  if ($File -ne 'checksums.txt') {
+    return "Release $ReleaseVersion exists but has no $File (missing $Url); install another version"
   }
   if ($Latest) {
     return "a4 $ReleaseVersion does not exist (missing $Url). The latest version is $Latest; omit -Version to install it"
@@ -284,7 +290,7 @@ function Get-Download([string]$Url, [string]$Dest, [string]$ReleaseVersion) {
   } catch {
     $status = Get-HttpStatus $_
     if ($status -eq 404) {
-      throw (Get-MissingReleaseMessage $ReleaseVersion $Url (Get-LatestVersion))
+      throw (Get-MissingReleaseMessage $ReleaseVersion $Url (Get-LatestVersion) ($Url -replace '^.*/', ''))
     }
     throw "download of $Url failed (HTTP $status): $($_.Exception.Message). Check network/proxy settings and retry"
   }
@@ -333,9 +339,9 @@ try {
   $checksums = Join-Path $tmp 'checksums.txt'
   $signature = Join-Path $tmp 'checksums.txt.minisig'
   Write-Log "Installing a4 $Version ($platform) from $base"
-  Get-Download "$base/$asset" $exe $Version
   Get-Download "$base/checksums.txt" $checksums $Version
   Get-Download "$base/checksums.txt.minisig" $signature $Version
+  Get-Download "$base/$asset" $exe $Version
 
   # 4. minisign signature over checksums.txt, bound to this release's tag, so
   #    neither a tampered file nor another release's signed checksums pass.

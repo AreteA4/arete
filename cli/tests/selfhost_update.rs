@@ -96,6 +96,12 @@ struct Sandbox {
 impl Sandbox {
     /// A sandbox with a receipt pointing at a private copy of the test binary.
     fn with_receipt() -> Sandbox {
+        Sandbox::with_receipt_version(VERSION)
+    }
+
+    /// Like [`Sandbox::with_receipt`], with `version` recorded for the copy.
+    /// The tests run the build's binary, which is not the recorded copy.
+    fn with_receipt_version(version: &str) -> Sandbox {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let install_dir = home.join(".local").join("bin");
@@ -106,7 +112,7 @@ impl Sandbox {
         fs::create_dir_all(&arete_home).unwrap();
         let receipt = serde_json::json!({
             "schemaVersion": 1,
-            "version": VERSION,
+            "version": version,
             "binary": binary,
             "installDir": install_dir,
             "platform": "test",
@@ -451,11 +457,112 @@ fn update_says_a_version_that_is_not_latest_does_not_exist() {
 }
 
 #[test]
+fn another_copy_compares_against_the_recorded_version() {
+    let server = Server::start();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    publish_manifest(&server, "99.0.0");
+    publish_manifest(&server, VERSION);
+
+    // Recorded install older than the running copy: this binary's version
+    // is still an update for it, pinned or via latest.
+    let older = Sandbox::with_receipt_version("0.0.1");
+    let (code, out, err) = check_json(&older, &server, VERSION);
+    assert_eq!(code, Some(10), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["current"], "0.0.1");
+    assert_eq!(json["updateAvailable"], true);
+    let output = older
+        .a4(&server)
+        .args(["self", "update", VERSION, "--dry-run"])
+        .output()
+        .unwrap();
+    let err = stderr(&output);
+    assert!(err.contains(&format!("Downloading a4 {VERSION}")), "{err}");
+    assert!(!err.contains("up to date"), "{err}");
+    // The test release has a manifest but no binary for this platform.
+    assert!(
+        err.contains(&format!(
+            "Release {VERSION} exists but has no {}",
+            platform_asset_name()
+        )),
+        "{err}"
+    );
+
+    // Recorded install newer than latest: no implicit downgrade.
+    let newer = Sandbox::with_receipt_version("99.5.0");
+    let output = newer
+        .a4(&server)
+        .args(["self", "update", "--check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["current"], "99.5.0");
+    assert_eq!(json["updateAvailable"], false);
+    let output = newer
+        .a4(&server)
+        .args(["self", "update", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("a4 99.5.0 is up to date"), "{err}");
+    assert!(!err.contains("Downloading"), "{err}");
+    assert_eq!(fs::read(&newer.binary).unwrap(), fs::read(A4).unwrap());
+}
+
+#[test]
+fn check_ignores_build_metadata() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    let rebuild = format!("{VERSION}+rebuild");
+    publish_manifest(&server, &rebuild);
+    let (code, out, err) = check_json(&sandbox, &server, &rebuild);
+    assert_eq!(code, Some(0), "{err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["updateAvailable"], false);
+}
+
+#[test]
+fn update_names_a_missing_file_of_an_existing_release() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    publish_manifest(&server, "98.0.0");
+    server.route(
+        &format!("/releases/a4-cli-v98.0.0/{}", platform_asset_name()),
+        200,
+        fs::read(fixture("a4-linux-x64")).unwrap(),
+    );
+    let output = sandbox
+        .a4(&server)
+        .args(["self", "update", "98.0.0", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("Release 98.0.0 exists but has no checksums.txt (HTTP 404 for "),
+        "{err}"
+    );
+    assert!(!err.contains("does not exist"), "{err}");
+    assert!(!sandbox.arete_home.join("downloads").join("98.0.0").exists());
+}
+
+#[test]
 fn explicit_version_must_be_semver() {
     let server = Server::start();
     let sandbox = Sandbox::with_receipt();
     server.route("/a4/latest.json", 200, latest_body("99.0.0"));
-    for version in ["latest", "../../../x", " 0.62.1", "0.62", "vv0.62.1"] {
+    for version in [
+        "latest",
+        "../../../x",
+        " 0.62.1",
+        "0.62",
+        "vv0.62.1",
+        "1.0.0-01",
+    ] {
         for check in [false, true] {
             let mut cmd = sandbox.a4(&server);
             cmd.args(["self", "update", version]);

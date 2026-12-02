@@ -67,8 +67,14 @@ http_get() {
   if have curl; then
     http_status=$(curl -sSL --retry 2 -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
   else
-    # wget exits 8 on an HTTP error response (treated as 404) and 4 on a network failure.
-    if wget -qO "$2" "$1" 2>/dev/null; then http_status=200; elif [ $? -eq 8 ]; then http_status=404; else http_status=000; fi
+    # wget exits 8 on any HTTP error response, so read the final status line
+    # from its server response (-S). Unknown status: 000 (generic failure).
+    if wget -S -O "$2" "$1" 2>"$tmp/wget.log"; then
+      http_status=200
+    else
+      http_status=$(sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$tmp/wget.log" | sed -n '$p')
+      [ -n "$http_status" ] || http_status=000
+    fi
   fi
 }
 
@@ -95,16 +101,20 @@ requested=$version
 version=${version#v}
 case "$version" in
   *[!0-9A-Za-z.+-]*) version_ok=false ;;
-  *) if printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then version_ok=true; else version_ok=false; fi ;;
+  *) if printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then version_ok=true; else version_ok=false; fi ;;
 esac
 [ "$version_ok" = true ] || die "'$requested' is not a semver version (expected x.y.z, for example 0.13.0)"
 
-# missing_release URL: a 404 for the version latest.json names is a release
-# still being published; for any other version the release does not exist.
+# missing_release URL FILE: a 404 for the version latest.json names is a
+# release still being published. For any other version, a missing
+# checksums.txt (fetched first; every release has one) means the release
+# does not exist, and a later missing file means the release lacks it.
 missing_release() {
   fetch_latest
   if [ "$latest" = "$version" ]; then
     die "Release $version is still publishing; retry in a few minutes (missing $1)"
+  elif [ "$2" != checksums.txt ]; then
+    die "Release $version exists but has no $2 (missing $1); install another version"
   elif [ -n "$latest" ]; then
     die "a4 $version does not exist (missing $1). The latest version is $latest; omit the version to install it"
   else
@@ -112,7 +122,7 @@ missing_release() {
   fi
 }
 
-# 3. Download asset, checksums.txt, checksums.txt.minisig.
+# 3. Download checksums.txt, checksums.txt.minisig, asset.
 if [ -n "${A4_MANIFEST_BASE_URL:-}" ]; then
   base=${A4_MANIFEST_BASE_URL%/}
   case "$base" in
@@ -124,13 +134,13 @@ else
 fi
 
 log "Installing a4 $version ($platform) from $base"
-for file in "$asset" checksums.txt checksums.txt.minisig; do
+for file in checksums.txt checksums.txt.minisig "$asset"; do
   dest="$tmp/$file"
   [ "$file" = "$asset" ] && dest="$tmp/a4"
   http_get "$base/$file" "$dest"
   case "$http_status" in
     200) ;;
-    404) missing_release "$base/$file" ;;
+    404) missing_release "$base/$file" "$file" ;;
     *) die "download of $base/$file failed (HTTP $http_status). Check network/proxy settings and retry" ;;
   esac
 done

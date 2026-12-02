@@ -9,6 +9,7 @@
 //! `self-replace` crate so it works while this very binary is running, on
 //! Windows too.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde_json::json;
 
-use super::latest::{fetch_latest, is_newer, parse_version_arg};
+use super::latest::{compare_versions, fetch_latest, is_newer, parse_version_arg};
 use super::manifest::{download_client, download_release_file, fetch_manifest};
 use super::platform::{asset_name, platform_key};
 use super::receipt::Receipt;
@@ -37,7 +38,16 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
         Some(receipt) => receipt,
         None => bail!("{}", not_installed_message()),
     };
-    let current = current_version();
+    // The version being replaced. The swap targets `receipt.binary`, so when
+    // another copy runs this command, compare against the recorded install,
+    // not this binary.
+    let running_is_recorded =
+        std::env::current_exe().is_ok_and(|exe| same_file(&exe, &receipt.binary));
+    let current = if running_is_recorded {
+        current_version()
+    } else {
+        receipt.version.as_str()
+    };
 
     // 2. Target version.
     let explicit = args.version.is_some();
@@ -56,8 +66,8 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
     };
 
     // 3. --check. An explicit VERSION is reported as available only when its
-    //    release exists (its manifest downloads) and it is newer than this
-    //    binary; a missing release is an error, never "available".
+    //    release exists (its manifest downloads) and it is newer than the
+    //    installed version; a missing release is an error, never "available".
     if args.check {
         if explicit {
             fetch_manifest(&download_client(LATEST_TIMEOUT)?, &target)?;
@@ -80,7 +90,7 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
                 "a4 self update".to_string()
             };
             eprintln!("a4 {target} is available (you have {current}). Run: {command}");
-        } else if explicit && target != current {
+        } else if explicit && compare_versions(&target, current) == Some(Ordering::Less) {
             eprintln!("a4 {target} is older than the installed a4 {current}; not an update");
         } else {
             eprintln!("a4 {current} is up to date");

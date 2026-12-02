@@ -9,8 +9,10 @@
 //!
 //! A 404 for the version `latest.json` names is a release being cut (the docs
 //! site can bump the pointer minutes before the binaries finish uploading), so
-//! it maps to [`DownloadError::StillPublishing`]. A 404 for any other version
-//! means that release does not exist: [`DownloadError::NotFound`].
+//! it maps to [`DownloadError::StillPublishing`]. For any other version, a 404
+//! for `manifest.json` means that release does not exist
+//! ([`DownloadError::NotFound`]), and a 404 for a file after the manifest was
+//! found means the release lacks that file ([`DownloadError::MissingFile`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,21 +85,40 @@ pub enum DownloadError {
         url: String,
         latest: Option<String>,
     },
+    /// HTTP 404 for one file of a release whose manifest was found, for a
+    /// version other than `latest.json`'s: the release does not include it.
+    MissingFile {
+        version: String,
+        file: String,
+        url: String,
+    },
     /// Any other HTTP status.
     Status { url: String, status: u16 },
 }
 
 impl DownloadError {
-    /// Classify a 404 for `version` against the `latest.json` version.
-    pub fn missing(version: &str, url: String, latest: Option<String>) -> DownloadError {
-        if latest.as_deref() == Some(version) {
-            DownloadError::StillPublishing {
-                version: version.to_string(),
+    /// Classify a 404 for `file` of `version` against the `latest.json`
+    /// version. `release_exists` is true once that release's manifest was
+    /// downloaded.
+    pub fn missing(
+        version: &str,
+        file: &str,
+        url: String,
+        latest: Option<String>,
+        release_exists: bool,
+    ) -> DownloadError {
+        let version = version.to_string();
+        if latest.as_deref() == Some(version.as_str()) {
+            DownloadError::StillPublishing { version, url }
+        } else if release_exists {
+            DownloadError::MissingFile {
+                version,
+                file: file.to_string(),
                 url,
             }
         } else {
             DownloadError::NotFound {
-                version: version.to_string(),
+                version,
                 url,
                 latest,
             }
@@ -129,6 +150,10 @@ impl fmt::Display for DownloadError {
                 "a4 {version} was not found (HTTP 404 for {url}), and the latest version could not be read from {}",
                 latest_url()
             ),
+            DownloadError::MissingFile { version, file, url } => write!(
+                f,
+                "Release {version} exists but has no {file} (HTTP 404 for {url}); install another version"
+            ),
             DownloadError::Status { url, status } => write!(f, "{url} returned HTTP {status}"),
         }
     }
@@ -153,12 +178,13 @@ pub fn download_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .context("Failed to build HTTP client")
 }
 
-/// GET a release file into memory. A 404 becomes [`DownloadError::StillPublishing`]
-/// or [`DownloadError::NotFound`], decided by reading `latest.json`.
-pub fn fetch_release_bytes(
+/// GET a release file into memory. A 404 is classified by
+/// [`DownloadError::missing`], which reads `latest.json`.
+fn fetch_release_bytes(
     client: &reqwest::blocking::Client,
     version: &str,
     file_name: &str,
+    release_exists: bool,
 ) -> Result<Vec<u8>> {
     let url = release_file_url(version, file_name);
     let response = client
@@ -170,7 +196,7 @@ pub fn fetch_release_bytes(
         let latest = fetch_latest(LATEST_TIMEOUT)
             .ok()
             .map(|pointer| pointer.version);
-        return Err(DownloadError::missing(version, url, latest).into());
+        return Err(DownloadError::missing(version, file_name, url, latest, release_exists).into());
     }
     if !status.is_success() {
         return Err(DownloadError::Status {
@@ -185,21 +211,22 @@ pub fn fetch_release_bytes(
     Ok(bytes.to_vec())
 }
 
-/// GET a release file to `dest` (parent directory must exist).
+/// GET a file of a release whose manifest was already fetched to `dest`
+/// (parent directory must exist).
 pub fn download_release_file(
     client: &reqwest::blocking::Client,
     version: &str,
     file_name: &str,
     dest: &Path,
 ) -> Result<()> {
-    let bytes = fetch_release_bytes(client, version, file_name)?;
+    let bytes = fetch_release_bytes(client, version, file_name, true)?;
     fs::write(dest, bytes).with_context(|| format!("Failed to write {}", dest.display()))?;
     Ok(())
 }
 
 /// Fetch and parse `manifest.json` for a version.
 pub fn fetch_manifest(client: &reqwest::blocking::Client, version: &str) -> Result<Manifest> {
-    let bytes = fetch_release_bytes(client, version, "manifest.json")?;
+    let bytes = fetch_release_bytes(client, version, "manifest.json", false)?;
     let text = String::from_utf8(bytes).map_err(|_| anyhow!("manifest.json is not UTF-8"))?;
     Manifest::parse(&text)
 }
@@ -231,8 +258,18 @@ mod tests {
     #[test]
     fn a_404_for_the_latest_version_is_still_publishing() {
         let url = "https://example.invalid/manifest.json".to_string();
-        let error = DownloadError::missing("0.13.0", url, Some("0.13.0".into()));
-        assert!(matches!(error, DownloadError::StillPublishing { .. }));
+        for release_exists in [false, true] {
+            let error = DownloadError::missing(
+                "0.13.0",
+                "manifest.json",
+                url.clone(),
+                Some("0.13.0".into()),
+                release_exists,
+            );
+            assert!(matches!(error, DownloadError::StillPublishing { .. }));
+        }
+        let error =
+            DownloadError::missing("0.13.0", "manifest.json", url, Some("0.13.0".into()), false);
         assert!(error
             .to_string()
             .starts_with("Release 0.13.0 is still publishing; retry in a few minutes"));
@@ -242,7 +279,13 @@ mod tests {
     fn a_404_for_any_other_version_does_not_exist() {
         let url = "https://example.invalid/manifest.json".to_string();
         for version in ["9.9.9", "0.1.0"] {
-            let error = DownloadError::missing(version, url.clone(), Some("0.13.0".into()));
+            let error = DownloadError::missing(
+                version,
+                "manifest.json",
+                url.clone(),
+                Some("0.13.0".into()),
+                false,
+            );
             assert!(matches!(error, DownloadError::NotFound { .. }));
             let message = error.to_string();
             assert!(
@@ -256,8 +299,26 @@ mod tests {
             assert!(!message.contains("retry"), "{message}");
         }
 
-        let unknown = DownloadError::missing("9.9.9", url, None).to_string();
+        let unknown =
+            DownloadError::missing("9.9.9", "manifest.json", url, None, false).to_string();
         assert!(unknown.starts_with("a4 9.9.9 was not found"), "{unknown}");
         assert!(!unknown.contains("retry"), "{unknown}");
+    }
+
+    #[test]
+    fn a_404_for_a_file_of_an_existing_release_names_the_file() {
+        let url = "https://example.invalid/a4-cli-v0.12.0/checksums.txt".to_string();
+        for latest in [Some("0.13.0".to_string()), None] {
+            let error =
+                DownloadError::missing("0.12.0", "checksums.txt", url.clone(), latest, true);
+            assert!(matches!(error, DownloadError::MissingFile { .. }));
+            let message = error.to_string();
+            assert!(
+                message.starts_with("Release 0.12.0 exists but has no checksums.txt"),
+                "{message}"
+            );
+            assert!(!message.contains("does not exist"), "{message}");
+            assert!(!message.contains("retry"), "{message}");
+        }
     }
 }

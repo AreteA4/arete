@@ -2,8 +2,9 @@
 # accepts the fixture signature for its tag and rejects another tag, another
 # key, another key under the release key id, a tampered file and a forged
 # trusted comment. Also checks that install.ps1 rejects a version that is not
-# strict semver before it reaches a URL, and reports a 404 as "still
-# publishing" only for the version latest.json names. Runs under Windows
+# strict semver before it reaches a URL, reports a 404 as "still publishing"
+# only for the version latest.json names, and names a missing file of an
+# existing release. Runs under Windows
 # PowerShell 5.1 and PowerShell 7.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -56,12 +57,12 @@ foreach ($name in @('Get-ValidVersion', 'Get-MissingReleaseMessage')) {
 }
 $LatestUrl = 'https://example.invalid/a4/latest.json'
 
-foreach ($good in @(@('0.62.1', '0.62.1'), @('v0.62.1', '0.62.1'), @('1.0.0-rc.1', '1.0.0-rc.1'))) {
+foreach ($good in @(@('0.62.1', '0.62.1'), @('v0.62.1', '0.62.1'), @('1.0.0-rc.1', '1.0.0-rc.1'), @('1.0.0-0', '1.0.0-0'), @('1.0.0-0a', '1.0.0-0a'), @('1.0.0+01', '1.0.0+01'))) {
   $actual = Get-ValidVersion $good[0]
   if ($actual -eq $good[1]) { Write-Output "ok   install.ps1 accepts the version '$($good[0])'" }
   else { Write-Output "FAIL install.ps1 accepts the version '$($good[0])': got '$actual'"; $failures++ }
 }
-foreach ($bad in @('../../../x', ' 0.62.1', '0.62.1 ', "0.62.1`n", '0.62', 'vv0.62.1', '0.62.1/../../x', 'latest')) {
+foreach ($bad in @('../../../x', ' 0.62.1', '0.62.1 ', "0.62.1`n", '0.62', 'vv0.62.1', '0.62.1/../../x', 'latest', '1.0.0-01', '1.0.0-rc.01')) {
   try {
     $actual = Get-ValidVersion $bad
     Write-Output "FAIL install.ps1 rejects the version '$bad': got '$actual'"
@@ -72,11 +73,14 @@ foreach ($bad in @('../../../x', ' 0.62.1', '0.62.1 ', "0.62.1`n", '0.62', 'vv0.
   }
 }
 
-$url = 'https://example.invalid/a4-cli-v9.9.9/a4-win32-x64.exe'
+$url = 'https://example.invalid/a4-cli-v9.9.9/checksums.txt'
+$exeUrl = 'https://example.invalid/a4-cli-v9.9.9/a4-win32-x64.exe'
 $messages = @(
-  @('a 404 for the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $url '9.9.9'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
-  @('a 404 for another version does not exist', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0'), 'a4 9.9.9 does not exist (missing *). The latest version is 0.63.0;*'),
-  @('a 404 with latest.json unreadable is not found', (Get-MissingReleaseMessage '9.9.9' $url $null), 'a4 9.9.9 was not found (missing *), and the latest version could not be read*')
+  @('a 404 for the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $url '9.9.9' 'checksums.txt'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
+  @('a 404 for a file of the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $exeUrl '9.9.9' 'a4-win32-x64.exe'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
+  @('a 404 for another version does not exist', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0' 'checksums.txt'), 'a4 9.9.9 does not exist (missing *). The latest version is 0.63.0;*'),
+  @('a 404 with latest.json unreadable is not found', (Get-MissingReleaseMessage '9.9.9' $url $null 'checksums.txt'), 'a4 9.9.9 was not found (missing *), and the latest version could not be read*'),
+  @('a 404 for a later file names the missing file', (Get-MissingReleaseMessage '9.9.9' $exeUrl '0.63.0' 'a4-win32-x64.exe'), 'Release 9.9.9 exists but has no a4-win32-x64.exe (missing *); install another version')
 )
 foreach ($case in $messages) {
   if ($case[1] -like $case[2]) { Write-Output "ok   install.ps1 $($case[0])" }

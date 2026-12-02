@@ -55,12 +55,18 @@ pub fn parse_version_arg(input: &str) -> Result<String> {
     Ok(version.to_string())
 }
 
-/// Compare two semver strings: `Some(true)` when `latest` is newer than
-/// `current`, `None` when either fails to parse.
+/// SemVer precedence of `a` against `b` (build metadata ignored), `None`
+/// when either fails to parse.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let a = semver::Version::parse(a).ok()?;
+    let b = semver::Version::parse(b).ok()?;
+    Some(a.cmp_precedence(&b))
+}
+
+/// Compare two semver strings: `Some(true)` when `latest` has higher SemVer
+/// precedence than `current`, `None` when either fails to parse.
 pub fn is_newer(latest: &str, current: &str) -> Option<bool> {
-    let latest = semver::Version::parse(latest).ok()?;
-    let current = semver::Version::parse(current).ok()?;
-    Some(latest > current)
+    compare_versions(latest, current).map(|order| order == std::cmp::Ordering::Greater)
 }
 
 #[cfg(test)]
@@ -74,6 +80,13 @@ mod tests {
         assert_eq!(is_newer("0.13.0", "0.14.0"), Some(false));
         assert_eq!(is_newer("0.13.0", "0.13.0-rc.1"), Some(true));
         assert_eq!(is_newer("latest", "0.13.0"), None);
+        // Build metadata does not affect precedence.
+        assert_eq!(is_newer("0.13.0+rebuild", "0.13.0"), Some(false));
+        assert_eq!(is_newer("0.13.0", "0.13.0+rebuild"), Some(false));
+        assert_eq!(
+            compare_versions("0.13.0+rebuild", "0.13.0"),
+            Some(std::cmp::Ordering::Equal)
+        );
     }
 
     #[test]
@@ -81,6 +94,7 @@ mod tests {
         assert_eq!(parse_version_arg("0.13.0").unwrap(), "0.13.0");
         assert_eq!(parse_version_arg("v0.13.0").unwrap(), "0.13.0");
         assert_eq!(parse_version_arg("1.0.0-rc.1").unwrap(), "1.0.0-rc.1");
+        assert_eq!(parse_version_arg("1.0.0+01").unwrap(), "1.0.0+01");
         for bad in [
             "../../../x",
             " 0.62.1",
@@ -89,6 +103,7 @@ mod tests {
             "vv0.62.1",
             "latest",
             "0.62.1/../x",
+            "1.0.0-01",
             "",
         ] {
             let error = parse_version_arg(bad).unwrap_err().to_string();
