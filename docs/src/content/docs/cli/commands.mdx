@@ -29,7 +29,7 @@ A4_BIN=/Users/x/.local/bin/a4
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it.
+Shells that were already open captured PATH before the install. Use the `A4_BIN` path or run the `export` line in that shell. If another `a4` is earlier on PATH (`~/.cargo/bin/a4`, an npm shim), the installer warns and names the file; it never deletes it. It suggests an uninstall command only for a copy that is neither your recorded install nor the binary running the install; for those it tells you to run the new copy by its full path or put its directory first on PATH.
 
 **Installer arguments** (`sh -s -- [VERSION] [--no-modify-path] [--install-dir DIR]`):
 
@@ -432,7 +432,7 @@ a4 self install [--install-dir <DIR>] [--no-modify-path] [--source <sh|ps1|npm|m
 | `--source <name>`                       | Recorded in the receipt                                                                                                                                         |
 | `--force`                               | Copy even when the target is already this binary (a re-run normally skips the copy)                                                                             |
 
-Writes `~/.arete/receipt.json` (`version`, `binary`, `installDir`, `platform`, `source`, `verified`, `modifyPath`, `installedAt`), adds `~/.local/bin` to `~/.profile` and your shell's rc file (or `HKCU\Environment\Path` on Windows, and `$GITHUB_PATH` in Actions) when it is not already there, and always ends stdout with the `A4_BIN=` and `export PATH=` lines. With `--json` the receipt plus `pathModified` and `shadowedBy` (another `a4` earlier on PATH; the `@usearete/a4` npm launcher is not one, since it runs the installed binary) precede them.
+Writes `~/.arete/receipt.json` (`version`, `binary`, `installDir`, `platform`, `source`, `verified`, `modifyPath`, `installedAt`), adds `~/.local/bin` to `~/.profile` and your shell's rc file (or `HKCU\Environment\Path` on Windows, and `$GITHUB_PATH` in Actions) when it is not already there, and always ends stdout with the `A4_BIN=` and `export PATH=` lines. There is one receipt, and `a4 self update`, `a4 doctor` and `a4 init` use the binary it names. Installing a second copy to another `--install-dir` leaves the receipt pointing at the existing install, so updates keep targeting it. The receipt moves to the new copy when it is installed to the default directory, when it replaces the recorded binary, or when the recorded binary no longer exists. With `--json` the receipt plus `receiptUpdated` (whether this install now owns the receipt), `pathModified` and `shadowedBy` (another `a4` earlier on PATH; the `@usearete/a4` npm launcher is not one, since it runs the installed binary) precede them.
 
 ### a4 self update
 
