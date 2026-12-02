@@ -693,6 +693,10 @@ Check local authentication status.
 a4 auth status
 ```
 
+It shows the target API, the selected profile and whether a key is stored for
+them, then lists every stored profile by name and API. It never prints key
+material, not even a shortened key, so its output is safe to log.
+
 ### a4 auth whoami
 
 Verify authentication with server.
@@ -700,6 +704,16 @@ Verify authentication with server.
 ```bash
 a4 auth whoami
 ```
+
+With no key for the selected profile and API, whoami exits `1` and says what to
+run: `a4 --profile agent auth signup --if-missing` for the `agent` profile,
+`a4 auth login` for a human key. `--json` then prints one object on stdout:
+
+```json
+{ "authenticated": false, "credentialSource": "none", "hint": "Run `a4 --profile agent auth signup --if-missing` to create or reuse the agent account.", "principalKind": "unknown", "profile": "agent", "schemaVersion": 1 }
+```
+
+`profile` is `null` when no profile is selected.
 
 It shows the account's plan, its dev environment tier, the surfaces the
 account can use and, for each one it can't, the reason and how to unlock it.

@@ -145,6 +145,97 @@ fn auth_status_reports_a_stored_agent_credential_while_offline() {
 }
 
 #[test]
+fn auth_whoami_json_without_a_key_prints_json_and_exits_1() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let credentials_dir = home.path().join(".arete");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(credentials_dir.join("credentials.toml"), "").unwrap();
+
+    let mut cmd = a4(home.path());
+    cmd.args(["--profile", "agent", "auth", "whoami", "--json"])
+        .env("ARETE_API_URL", "http://127.0.0.1:1")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile agent auth whoami --json");
+
+    assert_eq!(run.status.code(), Some(1), "stdout:\n{}", run.stdout);
+    let body: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON object ({e}); stdout:\n{}",
+            run.stdout
+        )
+    });
+    assert_eq!(body["schemaVersion"], 1);
+    assert_eq!(body["authenticated"], false);
+    assert_eq!(body["credentialSource"], "none");
+    assert_eq!(body["profile"], "agent");
+    let hint = body["hint"].as_str().expect("hint");
+    assert!(
+        hint.contains("a4 --profile agent auth signup --if-missing"),
+        "{hint}"
+    );
+    assert!(!hint.contains("auth login"), "{hint}");
+}
+
+#[test]
+fn auth_whoami_without_a_key_points_a_human_profile_at_login_and_exits_1() {
+    let home = tempfile::tempdir().expect("tempdir");
+
+    let mut cmd = a4(home.path());
+    cmd.args(["--profile", "human", "auth", "whoami"])
+        .env("ARETE_API_URL", "http://127.0.0.1:1")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile human auth whoami");
+
+    assert_eq!(run.status.code(), Some(1), "stdout:\n{}", run.stdout);
+    assert!(run.stdout.contains("Not authenticated"), "{}", run.stdout);
+    assert!(run.stdout.contains("a4 auth login"), "{}", run.stdout);
+    assert!(!run.stdout.contains("signup"), "{}", run.stdout);
+}
+
+#[test]
+fn auth_status_prints_no_key_material_for_any_stored_profile() {
+    const AGENT_KEY: &str = "a4_ak_AGENTsecretPart1234";
+    const HUMAN_KEY: &str = "a4_sk_HUMANsecretPart5678";
+    let home = tempfile::tempdir().expect("tempdir");
+    let credentials_dir = home.path().join(".arete");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(
+        credentials_dir.join("credentials.toml"),
+        format!(
+            "[profiles.agent.keys]\n\"http://127.0.0.1:1\" = \"{AGENT_KEY}\"\n\n\
+             [keys]\n\"http://127.0.0.1:1\" = \"{HUMAN_KEY}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = a4(home.path());
+    cmd.args(["--profile", "agent", "auth", "status"])
+        .env("ARETE_API_URL", "http://127.0.0.1:1")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path());
+    let run = run_with_timeout(cmd, "a4 --profile agent auth status");
+
+    assert_eq!(run.status.code(), Some(0), "stderr:\n{}", run.stderr);
+    assert!(run.stdout.contains("Authenticated"), "{}", run.stdout);
+    // Both profiles are still listed, by name and API only.
+    assert!(run.stdout.contains("[agent]"), "{}", run.stdout);
+    assert!(run.stdout.contains("[legacy]"), "{}", run.stdout);
+    for key in [AGENT_KEY, HUMAN_KEY] {
+        // The masked form showed the first 8 and the last 4 characters.
+        for fragment in [&key[..8], &key[key.len() - 4..]] {
+            assert!(
+                !run.stdout.contains(fragment) && !run.stderr.contains(fragment),
+                "`{fragment}` of a stored key leaked:\n{}{}",
+                run.stdout,
+                run.stderr
+            );
+        }
+    }
+}
+
+#[test]
 fn init_yes_json_succeeds_in_an_empty_directory_without_a_tty() {
     let home = tempfile::tempdir().expect("tempdir");
     let project = tempfile::tempdir().expect("tempdir");

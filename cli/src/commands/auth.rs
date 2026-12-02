@@ -208,15 +208,6 @@ pub fn status(json: bool) -> Result<()> {
                 "Authenticated".green().bold()
             );
             println!();
-            println!(
-                "  API key: {}...{}",
-                &api_key[..8.min(api_key.len())],
-                if api_key.len() > 12 {
-                    &api_key[api_key.len() - 4..]
-                } else {
-                    ""
-                }
-            );
             println!("  Credentials: {}", credentials_path().dimmed());
             println!(
                 "  Principal:   {}",
@@ -248,11 +239,12 @@ pub fn status(json: bool) -> Result<()> {
                 "Not authenticated".red().bold()
             );
             println!();
-            println!("Run 'a4 auth login' to authenticate.");
+            println!("{}", sign_in_hint(selected_profile.as_deref()));
         }
     }
 
-    // List all stored credentials
+    // List the stored profiles without any key material: this output ends
+    // up in logs, and the other profiles may hold someone else's key.
     match ApiClient::list_credentials() {
         Ok(creds) if !creds.is_empty() => {
             println!();
@@ -265,7 +257,7 @@ pub fn status(json: bool) -> Result<()> {
                 let marker = if is_current { "→ " } else { "  " };
                 let profile = credential.profile.as_deref().unwrap_or("legacy");
                 println!(
-                    "{}[{}] {} {} ({})",
+                    "{}[{}] {} {}",
                     marker,
                     profile,
                     credential.api_url,
@@ -274,7 +266,6 @@ pub fn status(json: bool) -> Result<()> {
                     } else {
                         "".normal()
                     },
-                    credential.masked_key,
                 );
             }
         }
@@ -292,18 +283,55 @@ fn is_credentials_file_error(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+/// What to run to store a key for the selected profile: an agent creates or
+/// reuses its own account, a human logs in with a key.
+fn sign_in_hint(profile: Option<&str>) -> String {
+    use arete_mcp::credentials::{AGENT_PROFILE, HUMAN_PROFILE};
+    match profile {
+        Some(AGENT_PROFILE) => {
+            "Run `a4 --profile agent auth signup --if-missing` to create or reuse the agent account."
+                .to_string()
+        }
+        Some(HUMAN_PROFILE) => "Run `a4 auth login` to store a human API key.".to_string(),
+        Some(profile) => {
+            format!("Run `a4 --profile {profile} auth login` to store a key for this profile.")
+        }
+        None => "Run `a4 --profile agent auth signup --if-missing` for an agent, or `a4 auth login` for a human API key.".to_string(),
+    }
+}
+
+/// No key for the selected profile and API: report it (as JSON with
+/// `--json`) and exit 1, so a script never reads success.
+fn not_authenticated(json: bool) -> Result<()> {
+    let profile = ApiClient::selected_profile()?;
+    let hint = sign_in_hint(profile.as_deref());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schemaVersion": 1,
+                "authenticated": false,
+                "principalKind": "unknown",
+                "credentialSource": "none",
+                "profile": profile,
+                "hint": hint,
+            }))?
+        );
+    } else {
+        ui::print_error("Not authenticated");
+        println!();
+        println!("  {hint}");
+    }
+    Err(ui::ExitCode(1).into())
+}
+
 pub fn whoami(json: bool) -> Result<()> {
     let api_url = config::get_api_url(None);
 
     let api_key = match ApiClient::load_api_key_for_url(&api_url) {
         Ok(key) => key,
         Err(error) if is_credentials_file_error(&error) => return Err(error),
-        Err(_) => {
-            ui::print_error("Not authenticated");
-            println!();
-            println!("  Run {} to authenticate.", "a4 auth login".cyan());
-            return Ok(());
-        }
+        Err(_) => return not_authenticated(json),
     };
 
     let spinner = (!json).then(|| ui::create_spinner("Verifying authentication..."));
