@@ -256,11 +256,14 @@ pub(crate) fn removal_command(other: &Path) -> Option<String> {
 }
 
 /// `text` as one literal word for the shell the hint is pasted into
-/// (PowerShell on Windows, a POSIX shell elsewhere), so `$`, backticks,
-/// quotes and spaces in a path are not expanded or split. `None` when it has
-/// control characters, which a pasted line cannot carry safely.
+/// (PowerShell on Windows, a POSIX shell or fish elsewhere), so `$`,
+/// backticks, quotes and spaces in a path are not expanded or split. `None`
+/// when it has control characters, which a pasted line cannot carry safely,
+/// or, outside Windows, a backslash: fish reads `\\` and `\'` inside single
+/// quotes as escapes, so no single-quoted form means the same path in every
+/// supported shell.
 fn shell_literal(text: &str) -> Option<String> {
-    if text.chars().any(char::is_control) {
+    if text.chars().any(char::is_control) || (!cfg!(windows) && text.contains('\\')) {
         return None;
     }
     Some(if cfg!(windows) {
@@ -393,14 +396,13 @@ mod tests {
     }
 
     /// A pasted hint must name exactly the verified path: `$PROFILE`,
-    /// `$(...)`, backticks, quotes and spaces stay literal in a POSIX shell.
+    /// `$(...)`, backticks, quotes and spaces stay literal in a POSIX shell,
+    /// and in fish when it is installed.
     #[cfg(unix)]
     #[test]
     fn removal_hints_round_trip_through_the_shell() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir
-            .path()
-            .join("we'ird $PROFILE $(echo x) `id` \\ \"q\" root");
+        let root = dir.path().join("we'ird $PROFILE $(echo x) `id` \"q\" root");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(
             root.join(".crates2.json"),
@@ -412,28 +414,67 @@ mod tests {
             .strip_prefix("cargo uninstall --root ")
             .and_then(|rest| rest.strip_suffix(" --bin a4 a4-cli"))
             .unwrap_or_else(|| panic!("{command}"));
-        let printed = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("printf %s {args}"))
-            .env("PROFILE", "/elsewhere")
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(printed.stdout).unwrap(),
-            root.to_str().unwrap()
-        );
+        for shell in shells() {
+            let printed = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("printf %s {args}"))
+                .env("PROFILE", "/elsewhere")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(printed.stdout).unwrap(),
+                root.to_str().unwrap(),
+                "{shell}"
+            );
+        }
 
         let other = dir.path().join("opt $HOME/bin/a4");
         let command = removal_command(&other).unwrap();
         let word = command.strip_prefix("rm -- ").unwrap();
-        let printed = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("printf %s {word}"))
+        for shell in shells() {
+            let printed = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("printf %s {word}"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(printed.stdout).unwrap(),
+                other.to_str().unwrap(),
+                "{shell}"
+            );
+        }
+    }
+
+    /// `sh`, plus fish when it is on PATH.
+    #[cfg(unix)]
+    fn shells() -> Vec<&'static str> {
+        let fish = std::process::Command::new("fish")
+            .args(["-c", "true"])
             .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(printed.stdout).unwrap(),
-            other.to_str().unwrap()
-        );
+            .is_ok_and(|out| out.status.success());
+        if fish {
+            vec!["sh", "fish"]
+        } else {
+            vec!["sh"]
+        }
+    }
+
+    /// Fish reads `\\` and `\'` inside single quotes as escapes, so a path
+    /// with a backslash has no literal that means the same path in both
+    /// shells: the hint falls back to the neutral PATH advice.
+    #[cfg(unix)]
+    #[test]
+    fn backslash_paths_get_no_removal_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("back\\\\slash");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(removal_command(&root.join("bin/a4")), None);
+        assert_eq!(removal_command(Path::new("/opt/a\\b/a4")), None);
+        assert_eq!(shell_literal("/opt/a\\b"), None);
     }
 }
