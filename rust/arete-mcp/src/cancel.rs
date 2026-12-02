@@ -25,10 +25,16 @@
 //! marks its point has not been cancelled as far as this task could tell.
 //! A cancellation that arrives while the call is being polled is acted on
 //! at the next poll, before the call runs on, unless the call marked its
-//! point in that poll. Work a call has handed to a task of its own is not
-//! dropped with it, just as when the tool's deadline cuts the call off:
-//! the stream connection `connect` and `read_view` open runs in a task the
-//! SDK spawns, and `describe_sdk` reads its reference on a blocking thread.
+//! point in that poll. Work a call has handed to a task of its own is
+//! stopped with it where that can be done, as when the tool's deadline
+//! cuts the call off. The stream connection `read_view` opens runs in a
+//! task the SDK spawns, which the read aborts when it is dropped
+//! ([`crate::oneshot`]); a `connect` dropped before it connects does the
+//! same. `describe_sdk` reads its reference on a blocking thread, which
+//! cannot be interrupted: a job still queued for one is aborted, one that
+//! has started runs to its end, and at most
+//! [`crate::server::MAX_RUNNING_DESCRIPTIONS`] such jobs are queued or
+//! running at once.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
