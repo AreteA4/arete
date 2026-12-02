@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/a4-npm-v0.62.1...a4-npm-v0.63.0) (2026-12-02)
+
+
+### Bug Fixes
+
+* **npm:** accept --source as a self-install option in the a4 installer shim ([#598](https://github.com/AreteA4/arete/issues/598)) ([741e41a](https://github.com/AreteA4/arete/commit/741e41ab07651f1650c813d201755d4d35304aa9))
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/a4-npm-v0.62.0...a4-npm-v0.62.1) (2026-11-26)
 
 

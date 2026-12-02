@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/arete-server-v0.62.1...arete-server-v0.63.0) (2026-12-02)
+
+
+### Miscellaneous Chores
+
+* **arete-server:** Synchronize arete versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * arete-interpreter bumped from 0.62.1 to 0.63.0
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/arete-server-v0.62.0...arete-server-v0.62.1) (2026-11-26)
 
 

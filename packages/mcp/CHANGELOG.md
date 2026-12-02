@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/arete-mcp-npm-v0.62.1...arete-mcp-npm-v0.63.0) (2026-12-02)
+
+
+### Miscellaneous Chores
+
+* **arete-mcp-npm:** Synchronize arete versions
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/arete-mcp-npm-v0.62.0...arete-mcp-npm-v0.62.1) (2026-11-26)
 
 

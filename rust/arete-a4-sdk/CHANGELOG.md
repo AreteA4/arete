@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/arete-sdk-v0.62.1...arete-sdk-v0.63.0) (2026-12-02)
+
+
+### Features
+
+* **rust-sdk:** let a ProgramBuilder authenticate hosted program reads with a caller's token source ([424d18b](https://github.com/AreteA4/arete/commit/424d18b07d58e7aebabf453ffcbe4d8e76730e73))
+* **rust-sdk:** let a ProgramBuilder authenticate hosted program reads with a caller's token source ([190a9df](https://github.com/AreteA4/arete/commit/190a9dfd16bb9be979eabf5d382b0d1c1094aa3a))
+
+
+### Bug Fixes
+
+* **mcp:** stop reading stdin while replies wait on a stalled stdout ([#603](https://github.com/AreteA4/arete/issues/603)) ([b619b08](https://github.com/AreteA4/arete/commit/b619b08ccb1f3f6b79122e91fcd6328301bad4aa))
+* **rust-sdk:** scope program read tokens to their binding and redact them in request debug output ([bbdd336](https://github.com/AreteA4/arete/commit/bbdd33690b7421c904e1209816068954634b6049))
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/arete-sdk-v0.62.0...arete-sdk-v0.62.1) (2026-11-26)
 
 
