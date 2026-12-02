@@ -493,20 +493,20 @@ jobs:
             fi
             gh --version
             if [[ "$RUNNER_OS" == "Windows" ]]; then
-              # Fetch and cache the Sigstore trusted root before verifying, so
-              # a failure to get it is reported on its own instead of as a bare
-              # verify error.
-              if ! trusted_root_output="$(gh attestation trusted-root 2>&1)"; then
-                echo "gh attestation trusted-root failed; cannot verify $BINARY_NAME:"
+              # Diagnostic only: report whether the Sigstore trusted root can be
+              # fetched. A failure here does not decide reuse; only the verify
+              # below does.
+              if trusted_root_output="$(gh attestation trusted-root 2>&1)"; then
+                echo "Fetched the Sigstore trusted root"
+              else
+                echo "::warning::gh attestation trusted-root failed; continuing to gh attestation verify"
                 printf '%s\n' "$trusted_root_output"
-                exit 1
               fi
-              echo "Fetched the Sigstore trusted root"
             fi
             repo_pattern="${GITHUB_REPOSITORY//./\\.}"
             verified=""
             for source_digest in "$tag_sha" "$SOURCE_SHA"; do
-              # gh's full output goes to the log, so a failure says why.
+              # Label each attempt with its digest and log its exit status.
               echo "Verifying the build provenance of $BINARY_NAME for source digest $source_digest:"
               if gh attestation verify "$BINARY_NAME" \
                 --repo "$GITHUB_REPOSITORY" \
