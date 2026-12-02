@@ -21,8 +21,14 @@ and logs go to stderr. Input that is not JSON gets a `Parse error`
 8 KiB, a header line that starts with whitespace, a line that is not a
 header, or a `Content-Length` that is missing, repeated or not a byte
 count), so that where the message ends is unknown, gets a `Parse error` and
-the stream is closed. A line (newline included) or framed body over 16 MiB
-is dropped without a reply and logged. A request that repeats the id of one
+the stream is closed. A message may be at most 16 MiB (16,777,216 bytes): a
+line, its newline included, or a framed body. A longer one is skipped as it
+arrives, never buffered past that limit, and answered once it ends with an
+`Invalid request` error (`-32600`), `Message too large`, whose `data` states
+the limit, in the message's framing: with the request's id when the server
+can read it from the message (a request whose top-level `id` is a number or
+a string, wherever it sits in the object), and with no id otherwise. The
+stream then goes on with the next message. A request that repeats the id of one
 awaiting a reply is answered with a `Duplicate request id` error
 (`-32600`), and one that takes the string ids of the requests awaiting a
 reply past 64 KiB between them with a `Server busy` error (`-32000`), each

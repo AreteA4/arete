@@ -124,9 +124,17 @@
 //! replies still to come or to be written a fixed time of its own.
 //!
 //! A line longer than [`MAX_MESSAGE_BYTES`], newline included, is dropped
-//! and logged, and so is a framed body longer than that: its bytes are
-//! skipped as they arrive, never buffered, and the frame after it is read as
-//! usual. A header block that cannot be used leaves the end of the message
+//! and logged, and so is a framed body longer than that: no more of it is
+//! buffered than the limit (none of a framed body past what arrived with
+//! its headers), the rest is skipped as it arrives, and the frame after it
+//! is read as usual. Each such message is answered once it has ended,
+//! before any further input is decoded, with an `Invalid request` error
+//! (code -32600), `Message too large`, in its framing: with its id when the
+//! message is a request whose id can be read from it, else without one.
+//! The id is read from the bytes as they pass, not parsed: the top level
+//! of the JSON object is followed and only the `id` value's bytes are kept,
+//! at most [`MAX_OUTSTANDING_ID_BYTES`] of them; see [`IdScan`]. A header
+//! block that cannot be used leaves the end of the message
 //! unknown, and the bytes after it cannot be told from its body: rather than
 //! guess, the transport answers with a `Parse error` and closes the stream,
 //! reporting its end once the requests held back are passed on.
@@ -255,7 +263,8 @@ pub struct StdioTransport<R, W> {
     buf: Vec<u8>,
     /// How far `buf` is decoded.
     cursor: Cursor,
-    /// Bytes to drop from the stream before buffering again.
+    /// A message longer than the limit, dropped from the stream as it
+    /// arrives, until it is answered.
     skip: Option<Skip>,
     /// Bytes at the front of `buf` kept from a message that was dropped,
     /// from where the header of a frame seems to start; dropped too unless
@@ -305,13 +314,59 @@ pub struct StdioTransport<R, W> {
     last_seen: Framing,
 }
 
-/// What `fill` drops from the stream before buffering again.
+/// A message longer than the limit: what `fill` drops of it from the stream
+/// before buffering again, scanning it for its id on the way, until it has
+/// ended and `receive` answers it.
+#[derive(Debug)]
+struct Skip {
+    left: Left,
+    framing: Framing,
+    scan: IdScan,
+}
+
+/// What is left of a message longer than the limit.
 #[derive(Debug, PartialEq, Eq)]
-enum Skip {
-    /// The rest of a line longer than the limit, through its newline.
+enum Left {
+    /// The rest of a line, through its newline.
     Line,
-    /// This many bytes: the body of a framed message longer than the limit.
+    /// This many bytes of a framed body.
     Bytes(usize),
+    /// Nothing: the message has ended, and is still to be answered.
+    Done,
+}
+
+impl Skip {
+    /// The message, `framing` framed, whose first bytes, `head`, are buffered
+    /// and whose end is `left` on from them.
+    fn new(framing: Framing, head: &[u8], left: Left) -> Self {
+        let mut scan = IdScan::default();
+        scan.feed(head);
+        Self {
+            left,
+            framing,
+            scan,
+        }
+    }
+
+    /// Drop what of `chunk` belongs to the message, scanning it: where
+    /// buffering resumes in `chunk`, if the message has ended by then.
+    fn take(&mut self, chunk: &[u8]) -> Option<usize> {
+        let end = match self.left {
+            Left::Done => return Some(0),
+            Left::Line => chunk
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|newline| newline + 1),
+            Left::Bytes(left) => (left <= chunk.len()).then_some(left),
+        };
+        self.scan.feed(&chunk[..end.unwrap_or(chunk.len())]);
+        match (&mut self.left, end) {
+            (left, Some(_)) => *left = Left::Done,
+            (Left::Bytes(left), None) => *left -= chunk.len(),
+            (_, None) => {}
+        }
+        end
+    }
 }
 
 /// A reply the transport sends on its own behalf, until it is written.
@@ -524,18 +579,9 @@ where
             // Where buffering resumes in this chunk, if the skip ends in it.
             let resume = match skip {
                 None => Some(0),
-                Some(Skip::Line) => chunk
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .map(|newline| newline + 1),
-                Some(Skip::Bytes(left)) if *left <= chunk.len() => Some(*left),
-                Some(Skip::Bytes(left)) => {
-                    *left -= chunk.len();
-                    None
-                }
+                Some(skip) => skip.take(chunk),
             };
             if let Some(from) = resume {
-                *skip = None;
                 buf.extend_from_slice(&chunk[from..]);
             }
             chunk.len()
@@ -710,6 +756,19 @@ where
             Ok(frame) => self.pending = Some(Pending::Queued(frame)),
             Err(error) => tracing::error!("cannot encode an error reply: {error}"),
         }
+    }
+
+    /// Answer a message longer than the limit, now that it has ended, with
+    /// its id if it is a request whose id was read; see the module docs.
+    fn answer_too_large(&mut self, skip: Skip) {
+        let id = skip.scan.request_id();
+        tracing::debug!(
+            ?id,
+            "answering a message longer than the limit with an error"
+        );
+        let too_large = ErrorData::invalid_request("Message too large", Some(too_large().into()));
+        self.fail(skip.framing, too_large, id);
+        self.last_seen = skip.framing;
     }
 
     /// Drop a message that does not parse, answering it with an error; see
@@ -944,6 +1003,14 @@ where
             if !self.flush_pending().await {
                 return None;
             }
+            // A message longer than the limit that has ended is answered
+            // before what follows it is decoded.
+            if matches!(&self.skip, Some(skip) if skip.left == Left::Done) {
+                if let Some(skip) = self.skip.take() {
+                    self.answer_too_large(skip);
+                }
+                continue;
+            }
             // The oldest request held back goes first, once a place is
             // free. It is taken with no await before it is passed on: a
             // call dropped while it waited left the request held.
@@ -1021,15 +1088,13 @@ where
                         max_bytes = MAX_MESSAGE_BYTES,
                         "dropping a line longer than the limit"
                     );
-                    match end {
-                        Some(end) => {
-                            self.buf.drain(..end);
-                        }
-                        None => {
-                            self.buf.clear();
-                            self.skip = Some(Skip::Line);
-                        }
-                    }
+                    let (buffered, left) = match end {
+                        Some(end) => (end, Left::Done),
+                        None => (self.buf.len(), Left::Line),
+                    };
+                    let skip = Skip::new(Framing::Ndjson, &self.buf[..buffered], left);
+                    self.skip = Some(skip);
+                    self.buf.drain(..buffered);
                     self.cursor = Cursor::START;
                 }
                 Decoded::OversizedBody { start, len } => {
@@ -1038,10 +1103,13 @@ where
                         "skipping a framed body longer than the limit"
                     );
                     let buffered = len.min(self.buf.len() - start);
+                    let left = match len - buffered {
+                        0 => Left::Done,
+                        left => Left::Bytes(left),
+                    };
+                    let body = &self.buf[start..start + buffered];
+                    self.skip = Some(Skip::new(Framing::ContentLength, body, left));
                     self.buf.drain(..start + buffered);
-                    if buffered < len {
-                        self.skip = Some(Skip::Bytes(len - buffered));
-                    }
                     self.cursor = Cursor::START;
                 }
                 Decoded::Malformed(reason) => {
@@ -1116,6 +1184,187 @@ fn parse_error(reason: impl Into<String>) -> ErrorData {
         "Parse error",
         Some(serde_json::Value::String(reason.into())),
     )
+}
+
+/// Why a message longer than [`MAX_MESSAGE_BYTES`] is answered with an
+/// error, as reported to the client: the limit, and how it is counted.
+fn too_large() -> String {
+    format!(
+        "the message is above the size limit of {MAX_MESSAGE_BYTES} bytes (16 MiB): a line, its \
+         newline included, or a framed body"
+    )
+}
+
+/// How long a key of the top-level object is kept while it is read: one
+/// byte past `method`, the longest key looked for, so that a longer key is
+/// not taken for it.
+const SCANNED_KEY_BYTES: usize = "method".len() + 1;
+
+/// The id of a request, read from its bytes as they pass rather than
+/// parsed, for a message too long to be parsed. Only the top level of a
+/// JSON object is followed: the keys of its members, and the bytes of the
+/// value of its `id`, at most [`MAX_OUTSTANDING_ID_BYTES`] of them (an id
+/// longer than that is not read). Nested values are walked past, their
+/// strings and escapes included, without keeping any of them, so a key or
+/// a `"` inside one is never taken for the object's own. The scan stops at
+/// the end of the object, or at the first byte that cannot be part of it
+/// there; an id read before that still counts.
+#[derive(Debug, Default)]
+struct IdScan {
+    at: Scan,
+    /// How deep the scan is inside the value of a member, in objects and
+    /// arrays: 0 at the top level.
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// The key of the member being read, up to [`SCANNED_KEY_BYTES`].
+    key: Vec<u8>,
+    /// The bytes of the `id` value being read, while they fit.
+    value: Option<Vec<u8>>,
+    /// The bytes of the `id` value, once read.
+    id: Option<Vec<u8>>,
+    /// Whether the object has a `method`, as a request does.
+    method: bool,
+}
+
+/// Where an [`IdScan`] stands in the top-level object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scan {
+    /// Before the object.
+    #[default]
+    Start,
+    /// Where a key, or the end of the object, is next.
+    Key,
+    /// In a key.
+    InKey,
+    /// After a key, before its colon.
+    Colon,
+    /// Before a member's value.
+    Value,
+    /// In a member's value.
+    InValue,
+    /// After a member's value, before a comma or the end of the object.
+    Comma,
+    /// Past the end of the object, or at a byte it cannot hold.
+    Stopped,
+}
+
+impl IdScan {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.at == Scan::Stopped {
+                return;
+            }
+            self.step(byte);
+        }
+    }
+
+    fn step(&mut self, byte: u8) {
+        if self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'"' {
+                self.in_string = false;
+            }
+            match self.at {
+                Scan::InKey if self.in_string => {
+                    if self.key.len() < SCANNED_KEY_BYTES {
+                        self.key.push(byte);
+                    }
+                }
+                Scan::InKey => {
+                    self.method |= self.key == b"method";
+                    self.at = Scan::Colon;
+                }
+                Scan::InValue if self.depth == 0 => {
+                    self.keep(byte);
+                    if !self.in_string {
+                        self.end_value(Scan::Comma);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+        self.at = match (self.at, byte) {
+            (Scan::Start, b'{') => Scan::Key,
+            (Scan::Start, _) if space || UTF8_BOM.contains(&byte) => Scan::Start,
+            (Scan::Key, b'"') => {
+                self.in_string = true;
+                self.key.clear();
+                Scan::InKey
+            }
+            (Scan::Key | Scan::Comma, b'}') => Scan::Stopped,
+            (Scan::Comma, b',') => Scan::Key,
+            (Scan::Colon, b':') => Scan::Value,
+            (Scan::Key | Scan::Colon | Scan::Value | Scan::Comma, _) if space => self.at,
+            (Scan::Value, b'{' | b'[') => {
+                self.depth = 1;
+                Scan::InValue
+            }
+            (Scan::Value, b'}' | b']' | b',' | b':') => Scan::Stopped,
+            (Scan::Value, _) => {
+                self.in_string = byte == b'"';
+                self.value = (self.key == b"id").then(Vec::new);
+                self.keep(byte);
+                Scan::InValue
+            }
+            (Scan::InValue, _) if self.depth > 0 => {
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth -= 1,
+                    _ => {}
+                }
+                if self.depth == 0 {
+                    Scan::Comma
+                } else {
+                    Scan::InValue
+                }
+            }
+            // The end of a number or a literal at the top level.
+            (Scan::InValue, b',') => self.end_value(Scan::Key),
+            (Scan::InValue, b'}') => self.end_value(Scan::Stopped),
+            (Scan::InValue, _) if space => self.end_value(Scan::Comma),
+            (Scan::InValue, _) => {
+                self.keep(byte);
+                Scan::InValue
+            }
+            _ => Scan::Stopped,
+        };
+    }
+
+    /// Keep `byte` of the `id` value, unless it is too long to be read.
+    fn keep(&mut self, byte: u8) {
+        if let Some(value) = &mut self.value {
+            if value.len() < MAX_OUTSTANDING_ID_BYTES {
+                value.push(byte);
+            } else {
+                self.value = None;
+            }
+        }
+    }
+
+    /// The value just read is whole: it is the id if it was `id`'s.
+    fn end_value(&mut self, next: Scan) -> Scan {
+        if let Some(value) = self.value.take() {
+            self.id = Some(value);
+        }
+        self.at = next;
+        next
+    }
+
+    /// The id read, if the message is a request (it has a `method`) and its
+    /// `id` is a number or a string.
+    fn request_id(&self) -> Option<RequestId> {
+        if !self.method {
+            return None;
+        }
+        serde_json::from_slice(self.id.as_deref()?).ok()
+    }
 }
 
 /// Where decoding stands in `buf`, kept across reads so that a message
@@ -1577,6 +1826,20 @@ mod tests {
                     error["code"].as_i64().unwrap(),
                     reason.unwrap().into(),
                 )
+            })
+            .collect()
+    }
+
+    /// The `Message too large` replies that make up `bytes`: the framing
+    /// and id of each.
+    fn too_large_in(bytes: &[u8]) -> Vec<(Framing, Value)> {
+        messages_in(bytes)
+            .into_iter()
+            .map(|(framing, reply)| {
+                assert_eq!(reply["error"]["code"], json!(INVALID_REQUEST), "{reply}");
+                assert_eq!(reply["error"]["message"], json!("Message too large"));
+                assert_eq!(reply["error"]["data"], json!(too_large()));
+                (framing, reply["id"].clone())
             })
             .collect()
     }
@@ -2086,8 +2349,21 @@ mod tests {
         }
     }
 
+    /// The id of every request of `read`, with the framing it arrived in,
+    /// and the framing and id of each `Message too large` reply written.
+    async fn ids_and_too_large<R: AsyncRead + Send + Unpin>(
+        read: R,
+    ) -> (Vec<(Framing, i64)>, Vec<(Framing, Value)>) {
+        let (messages, written) = drive(read).await;
+        let ids = messages
+            .iter()
+            .map(|(framing, message)| (*framing, request_id(message)))
+            .collect();
+        (ids, too_large_in(&written))
+    }
+
     #[tokio::test]
-    async fn a_line_at_the_limit_is_delivered_and_one_byte_over_is_dropped() {
+    async fn a_line_at_the_limit_is_delivered_and_one_byte_over_is_answered_as_too_large() {
         let at_limit = sized_line(1, MAX_MESSAGE_BYTES);
         let over = sized_line(2, MAX_MESSAGE_BYTES + 1);
         let input = [at_limit.clone(), over, line(&ping(3))].concat();
@@ -2096,10 +2372,9 @@ mod tests {
         // line past the limit holds its newline too.
         let split = at_limit.len() + MAX_MESSAGE_BYTES - 100;
         let read = (&input[..split]).chain(&input[split..]);
-        assert_eq!(
-            ids_from(read).await,
-            [(Framing::Ndjson, 1), (Framing::Ndjson, 3)]
-        );
+        let (ids, too_large) = ids_and_too_large(read).await;
+        assert_eq!(ids, [(Framing::Ndjson, 1), (Framing::Ndjson, 3)]);
+        assert_eq!(too_large, [(Framing::Ndjson, json!(2))]);
     }
 
     #[tokio::test]
@@ -2112,7 +2387,155 @@ mod tests {
         let read = (&input[..crossing - 100])
             .chain(&input[crossing - 100..crossing])
             .chain(&input[crossing..]);
-        assert_eq!(ids_from(read).await, [(Framing::Ndjson, 2)]);
+        let (ids, too_large) = ids_and_too_large(read).await;
+        assert_eq!(ids, [(Framing::Ndjson, 2)]);
+        assert_eq!(too_large, [(Framing::Ndjson, json!(1))]);
+    }
+
+    /// A ping request with `id` and a `params` string `size` bytes long, its
+    /// id before or after its params, framed or a line.
+    fn large_request(id: &Value, size: usize, id_first: bool, framed: bool) -> Vec<u8> {
+        let pad = "x".repeat(size);
+        let json = if id_first {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping","params":{{"pad":"{pad}"}}}}"#)
+        } else {
+            format!(r#"{{"jsonrpc":"2.0","method":"ping","params":{{"pad":"{pad}"}},"id":{id}}}"#)
+        };
+        frame_of(&json, framed)
+    }
+
+    fn frame_of(json: &str, framed: bool) -> Vec<u8> {
+        if framed {
+            self::framed(json)
+        } else {
+            line(json)
+        }
+    }
+
+    fn framing_of(framed: bool) -> Framing {
+        if framed {
+            Framing::ContentLength
+        } else {
+            Framing::Ndjson
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_past_the_limit_are_answered_with_their_id_and_the_stream_goes_on() {
+        const MIB: usize = 1 << 20;
+        let ids = [json!(7), json!("req-\"7\"")];
+        for framed in [false, true] {
+            let framing = framing_of(framed);
+            // Under the limit: delivered, as before.
+            for size in [MIB, 10 * MIB] {
+                let input = [
+                    large_request(&json!(1), size, true, framed),
+                    frame_of(&ping(2), framed),
+                ]
+                .concat();
+                let (delivered, too_large) = ids_and_too_large(input.as_slice()).await;
+                assert_eq!(delivered, [(framing, 1), (framing, 2)], "{size}");
+                assert!(too_large.is_empty(), "{size}: {too_large:?}");
+            }
+            // Past it: answered with the id, wherever the id sits in the
+            // object, in the request's framing, and the request after it is
+            // delivered.
+            for size in [16 * MIB + 100, 17_000_000, 50 * MIB] {
+                for id in &ids {
+                    for id_first in [true, false] {
+                        let input = [
+                            large_request(id, size, id_first, framed),
+                            frame_of(&ping(2), framed),
+                        ]
+                        .concat();
+                        let (delivered, too_large) = ids_and_too_large(input.as_slice()).await;
+                        let case = format!("{size} bytes, id {id}, first {id_first}, {framing:?}");
+                        assert_eq!(delivered, [(framing, 2)], "{case}");
+                        assert_eq!(too_large, [(framing, id.clone())], "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_past_the_limit_with_no_request_id_to_read_is_answered_without_one() {
+        let pad = "x".repeat(MAX_MESSAGE_BYTES);
+        let messages = [
+            // A notification: no id.
+            format!(r#"{{"jsonrpc":"2.0","method":"notifications/x","params":{{"pad":"{pad}"}}}}"#),
+            // A response: an id, but no method.
+            format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"pad":"{pad}"}}}}"#),
+            // An id that is neither a number nor a string.
+            format!(r#"{{"jsonrpc":"2.0","id":null,"method":"ping","params":{{"pad":"{pad}"}}}}"#),
+            // Not an object.
+            format!(r#"["{pad}"]"#),
+        ];
+        for framed in [false, true] {
+            let framing = framing_of(framed);
+            for message in &messages {
+                let input = [frame_of(message, framed), frame_of(&ping(2), framed)].concat();
+                let (delivered, too_large) = ids_and_too_large(input.as_slice()).await;
+                assert_eq!(delivered, [(framing, 2)], "{}", &message[..40]);
+                assert_eq!(too_large, [(framing, Value::Null)], "{}", &message[..40]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_id_scan_reads_the_top_level_id_of_a_request_only() {
+        let scan = |json: &str| {
+            let mut scan = IdScan::default();
+            scan.feed(json.as_bytes());
+            scan.request_id()
+        };
+        let number = Some(RequestId::Number(7));
+        let string = |id: &str| Some(RequestId::String(id.into()));
+        for (json, expected) in [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+                number.clone(),
+            ),
+            (r#" {"method":"ping","id":7}"#, number.clone()),
+            (
+                "\u{feff}{ \"id\" : 7 , \"method\" : \"ping\" }",
+                number.clone(),
+            ),
+            (r#"{"id":7}"#, None),
+            (r#"{"id":"a\"b\\c","method":"m"}"#, string("a\"b\\c")),
+            // Keys and ids inside nested values are walked past.
+            (
+                r#"{"params":{"id":1,"s":"\"id\":2"},"method":"m","id":7}"#,
+                number.clone(),
+            ),
+            (
+                r#"{"params":[{"id":1},"}"],"id":7,"method":"m"}"#,
+                number.clone(),
+            ),
+            (r#"{"params":{"id":1},"method":"m"}"#, None),
+            (r#"{"identifier":7,"methods":"m"}"#, None),
+            (r#"{"id":7.5,"method":"m"}"#, None),
+            (r#"{"id":{"a":1},"method":"m"}"#, None),
+            (r#"{"id":true,"method":"m"}"#, None),
+            (r#"["id",7]"#, None),
+            // An id read before the scan stops still counts.
+            (r#"{"method":"m","id":7,"pad":"x"#, number.clone()),
+            (r#"{"method":"m","id":7 garbage"#, number),
+        ] {
+            assert_eq!(scan(json), expected, "{json}");
+            // The same, a byte at a time.
+            let mut bytes = IdScan::default();
+            for byte in json.as_bytes() {
+                bytes.feed(&[*byte]);
+            }
+            assert_eq!(bytes.request_id(), expected, "{json} a byte at a time");
+        }
+        // An id longer than the outstanding id budget is not read.
+        let long = "i".repeat(MAX_OUTSTANDING_ID_BYTES);
+        assert_eq!(scan(&format!(r#"{{"id":"{long}","method":"m"}}"#)), None);
+        let fits = "i".repeat(MAX_OUTSTANDING_ID_BYTES - 2);
+        let json = format!(r#"{{"id":"{fits}","method":"m"}}"#);
+        assert_eq!(scan(&json), string(&fits));
     }
 
     #[tokio::test]
@@ -2129,10 +2552,9 @@ mod tests {
             line(&ping(3)),
         ]
         .concat();
-        assert_eq!(
-            received_ids(&input).await,
-            [(Framing::Ndjson, 2), (Framing::Ndjson, 3)]
-        );
+        let (ids, too_large) = ids_and_too_large(input.as_slice()).await;
+        assert_eq!(ids, [(Framing::Ndjson, 2), (Framing::Ndjson, 3)]);
+        assert_eq!(too_large, [(Framing::Ndjson, json!(1))]);
     }
 
     #[tokio::test]
@@ -2150,12 +2572,14 @@ mod tests {
         assert_eq!(request_id(&transport.receive().await.unwrap()), 2);
         assert_eq!(request_id(&transport.receive().await.unwrap()), 3);
         assert!(transport.receive().await.is_none());
-        // In chunks.
-        assert_eq!(received_ids(&input).await, ids);
+        // In chunks, answered without an id: the body is not a request.
+        let too_large = vec![(Framing::ContentLength, Value::Null)];
+        let answered = (ids.to_vec(), too_large);
+        assert_eq!(ids_and_too_large(input.as_slice()).await, answered);
         // The end of the body and the frames after it one byte at a time.
         let tail = input.len() - 2 * framed(&ping(2)).len() - 16;
         let read = (&input[..tail]).chain(ByteAtATime(&input[tail..]));
-        assert_eq!(ids_from(read).await, ids);
+        assert_eq!(ids_and_too_large(read).await, answered);
     }
 
     #[tokio::test]

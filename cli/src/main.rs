@@ -143,9 +143,14 @@ enum Commands {
     /// cannot be used (over 8 KiB, a header line that starts with
     /// whitespace, a line that is not a header, or a `Content-Length` that
     /// is missing, repeated or not a byte count) gets a `Parse error` and
-    /// the stream is closed. A line (newline included)
-    /// or framed body over 16 MiB is dropped without a reply and logged; a
-    /// reply over that limit is not sent, and its request gets an
+    /// the stream is closed. A message may be at most 16 MiB (16777216
+    /// bytes): a line, its newline included, or a framed body. A longer one
+    /// is skipped, never buffered past that limit, and answered once it
+    /// ends with an `Invalid request` error (-32600), `Message too large`,
+    /// that states the limit, with the request's id when it can be read
+    /// from the message (a request with a number or string id) and without
+    /// one otherwise; the stream goes on with the next message. A reply
+    /// over that limit is not sent, and its request gets an
     /// `Internal error` (-32603) instead. A client that does not read stdout
     /// is held back rather than buffered for: at most 32 requests are
     /// passed on whose reply is not yet written, and the next ones, a
@@ -2738,8 +2743,9 @@ mod tests {
             "`Parse error` (-32700)",
             "`Invalid request` (-32600), both without an id",
             "a header line that starts with whitespace, a line that is not a header, or a `Content-Length` that is missing, repeated or not a byte count) gets a `Parse error` and the stream is closed",
-            "over 16 MiB is dropped without a reply",
-            "a reply over that limit is not sent, and its request gets an `Internal error` (-32603) instead",
+            "A message may be at most 16 MiB (16777216 bytes): a line, its newline included, or a framed body",
+            "A longer one is skipped, never buffered past that limit, and answered once it ends with an `Invalid request` error (-32600), `Message too large`, that states the limit, with the request's id when it can be read from the message (a request with a number or string id) and without one otherwise; the stream goes on with the next message",
+            "A reply over that limit is not sent, and its request gets an `Internal error` (-32603) instead",
             // A client that does not read is held back: past 32 requests
             // whose reply is not written the next ones wait, not refused,
             // and the results waiting to be written are bounded.
