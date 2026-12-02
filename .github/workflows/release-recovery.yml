@@ -468,6 +468,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ matrix.release }}-v${{ inputs.version }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          # Git Bash on Windows rewrites arguments that look like POSIX paths,
+          # and the --cert-identity-regex below has slashes and an @refs/ part.
+          # Pass every argument to gh unchanged.
+          MSYS_NO_PATHCONV: '1'
+          MSYS2_ARG_CONV_EXCL: '*'
         run: |
           release="$(gh release view "$RELEASE_TAG" --json assets)"
           if jq -e --arg name "$BINARY_NAME" 'any(.assets[]; .name == $name and .state == "uploaded" and .size > 0)' <<<"$release" >/dev/null; then
@@ -486,17 +491,34 @@ jobs:
               echo "Cannot resolve the commit of $RELEASE_TAG"
               exit 1
             fi
+            gh --version
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              # Fetch and cache the Sigstore trusted root before verifying, so
+              # a failure to get it is reported on its own instead of as a bare
+              # verify error.
+              if ! trusted_root_output="$(gh attestation trusted-root 2>&1)"; then
+                echo "gh attestation trusted-root failed; cannot verify $BINARY_NAME:"
+                printf '%s\n' "$trusted_root_output"
+                exit 1
+              fi
+              echo "Fetched the Sigstore trusted root"
+            fi
             repo_pattern="${GITHUB_REPOSITORY//./\\.}"
             verified=""
             for source_digest in "$tag_sha" "$SOURCE_SHA"; do
+              # gh's full output goes to the log, so a failure says why.
+              echo "Verifying the build provenance of $BINARY_NAME for source digest $source_digest:"
               if gh attestation verify "$BINARY_NAME" \
                 --repo "$GITHUB_REPOSITORY" \
                 --deny-self-hosted-runners \
                 --source-digest "$source_digest" \
-                --cert-identity-regex "^https://github\\.com/${repo_pattern}/\\.github/workflows/release-(please|recovery)\\.yml@refs/heads/main\$"; then
+                --cert-identity-regex "^https://github\\.com/${repo_pattern}/\\.github/workflows/release-(please|recovery)\\.yml@refs/heads/main\$" 2>&1; then
                 verified=1
                 break
+              else
+                status=$?
               fi
+              echo "gh attestation verify for source digest $source_digest exited with status $status (output above)"
             done
             if [[ -z "$verified" ]]; then
               echo "$BINARY_NAME on $RELEASE_TAG has no build provenance from this repository's release workflows on main for $tag_sha ($RELEASE_TAG) or $SOURCE_SHA (this recovery's source); refusing to reuse it"
