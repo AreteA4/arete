@@ -22,9 +22,10 @@ struct Seen {
     body: Value,
 }
 
-/// An API granting one active sandbox that answers each sandbox route in
-/// `routes` (`"POST /api/sandbox/v1/actions/call/preview"`) with its status
-/// and body, and records every request.
+/// An API granting one active sandbox that answers each route in `routes`
+/// (`"POST /api/sandbox/v1/actions/call/preview"`, or the grant listing
+/// `"GET /api/agent/sandboxes"` in place of the one sandbox) with its
+/// status and body, and records every request.
 fn stub_api(routes: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -65,7 +66,10 @@ fn stub_api(routes: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec<S
             });
             // `POST /path HTTP/1.1` → `POST /path`
             let route = line.rsplit_once(' ').map_or(line.as_str(), |(r, _)| r);
-            let (status, body) = if route == "GET /api/agent/sandboxes" {
+            let answer = routes.iter().find(|(wanted, _, _)| *wanted == route);
+            let (status, body) = if let Some((_, status, body)) = answer {
+                (*status, body.clone())
+            } else if route == "GET /api/agent/sandboxes" {
                 (
                     200,
                     json!({ "sandboxes": [
@@ -80,10 +84,6 @@ fn stub_api(routes: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec<S
                     json!({ "token": "tok-1", "expiresAt": 99999999999u64,
                             "scopes": ["sandbox:invoke", "sandbox:withdraw"] }),
                 )
-            } else if let Some((_, status, body)) =
-                routes.iter().find(|(wanted, _, _)| *wanted == route)
-            {
-                (*status, body.clone())
             } else {
                 (404, json!({ "code": "not-found", "error": route }))
             };
@@ -529,6 +529,73 @@ fn a_preview_the_rules_refuse_exits_77_with_the_apis_hint() {
     let output = a4(home.path(), &api, &with_json);
     assert_eq!(output.status.code(), Some(77), "{output:?}");
     assert_eq!(json_out(&output)["missingInstructions"], json!(["log"]));
+}
+
+/// The grant refusals `a4` raises before it calls the API exit 77 like the
+/// API's own, with the same problem body; naming no sandbox among several
+/// is a usage error and exits 1.
+#[test]
+fn grant_refusals_raised_before_the_api_exit_77() {
+    let home = tempfile::tempdir().unwrap();
+    let listing = |sandboxes: Value| {
+        stub_api(vec![(
+            "GET /api/agent/sandboxes",
+            200,
+            json!({ "sandboxes": sandboxes }),
+        )])
+        .0
+    };
+    let granted = |id: &str, name: &str| {
+        json!({ "sandboxId": id, "name": name, "walletAddress": "WalletBot",
+                "cluster": "devnet", "status": "active", "actions": ["withdraw"] })
+    };
+    let none = listing(json!([]));
+    let one = listing(json!([granted(BOT, "Bot")]));
+    let several = listing(json!([
+        granted(BOT, "Bot"),
+        granted("0b9a5e1c-3f0d-4f7e-8a51-7d2c9e4b6a01", "Other"),
+    ]));
+    for (api, extra, code, exit) in [
+        (&none, &[][..], "sandbox-none-granted", 77),
+        (&one, &["--sandbox", "../x"][..], "sandbox-unknown", 77),
+        (&several, &[][..], "sandbox-selection-required", 1),
+    ] {
+        for verb in ["preview", "invoke"] {
+            let mut args = vec!["sandbox", verb, "--withdraw", "1"];
+            args.extend(extra);
+            let output = a4(home.path(), api, &args);
+            assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(&format!("({code})")), "{stderr}");
+
+            let mut with_json = vec!["--json"];
+            with_json.extend(&args);
+            let output = a4(home.path(), api, &with_json);
+            assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+            let shown = json_out(&output);
+            assert_eq!(shown["code"], code);
+            assert_eq!(shown["status"], 0);
+            assert_eq!(shown["retryable"], false);
+        }
+    }
+}
+
+/// A rate limit exits 75, whatever the code.
+#[test]
+fn a_rate_limited_action_exits_75() {
+    let home = tempfile::tempdir().unwrap();
+    let (api, _seen) = stub_api(vec![(
+        "POST /api/sandbox/v1/actions/withdraw/preview",
+        429,
+        json!({ "code": "sandbox-rate-limited", "error": "slow down", "retryAfterSeconds": 1 }),
+    )]);
+    let output = a4(
+        home.path(),
+        &api,
+        &["--json", "sandbox", "preview", "--withdraw", "1"],
+    );
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    assert_eq!(json_out(&output)["code"], "sandbox-rate-limited");
 }
 
 #[test]

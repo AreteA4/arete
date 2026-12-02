@@ -1687,9 +1687,15 @@ output of `rules show --json` (the agent's view, with `rulesFormat` and
 (`signedRules`) and refuses a view without one. Rules are
 built and signed in the [dashboard](https://app.arete.run/dashboard/sandboxes)
 (Sandboxes → Rules); the CLI only shows and checks them.
-A refusal from the API exits 77 (refused by the rules, the guard or the
-agent's grant, or not signed in), 75 (rate limited) or 1 (any other error,
-such as input the API rejects), and with `--json` prints its problem body.
+A refusal exits 77 (refused by the rules, the guard or the agent's grant,
+or not signed in), 75 (rate limited) or 1 (any other error, such as input
+the API rejects), and with `--json` prints its problem body. The grant
+refusals `a4` raises before it calls the API exit 77 as well:
+`sandbox-none-granted` (no sandbox granted to this agent), `sandbox-unknown`
+(no granted sandbox has that id or name), `sandbox-paused` and
+`sandbox-agent-key-required`. Naming no sandbox when several are granted
+(`sandbox-selection-required`) or one the API cannot list
+(`sandbox-not-configured`) is a usage error and exits 1.
 
 `preview` and `invoke` take exactly one of `--call`, `--invoke` and
 `--withdraw`, the three actions of the MCP tools (`call` runs under the
