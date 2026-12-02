@@ -2642,7 +2642,7 @@ impl ApiClient {
     fn response_error(response: reqwest::blocking::Response) -> ApiClientError {
         let status = response.status();
         let headers = response.headers().clone();
-        let route = transport::api_route(response.url());
+        let route = transport::endpoint(response.url());
         let body = response.text().unwrap_or_default();
         let problem = serde_json::from_str::<ApiProblemV1>(&body)
             .or_else(|_| problem_from_message(&body))
@@ -4562,12 +4562,12 @@ mod stack_destroy_tests {
             message.starts_with("Stack destroy status request timed out: GET http://127.0.0.1:"),
             "{message}"
         );
+        // The message names the API origin; the route is left out.
         assert!(
-            message.contains(&format!(
-                "/api/specs/42/destroy/{OPERATION_ID} sent no response within"
-            )),
+            message.contains(&format!("{} sent no response within", server.base_url())),
             "{message}"
         );
+        assert!(!message.contains("/api/specs"), "{message}");
         assert!(message.contains("Retry in a moment"), "{message}");
         assert_eq!(
             server.request().request_line,

@@ -2,7 +2,7 @@
 //! what failed and what to do about it.
 //!
 //! A request that gets no usable answer fails with an [`ApiTransportError`]:
-//! it names the operation, the method and endpoint, whether it timed out (and
+//! it names the operation, the method and API origin, whether it timed out (and
 //! after how long) or could not connect, and how to retry. A successful
 //! response this build cannot read fails with an [`ApiResponseError`]: a body
 //! of the wrong shape usually means the CLI is older than the API, so it
@@ -316,23 +316,13 @@ impl ResponseBody {
     }
 }
 
-/// `scheme://host[:port]/api/...` of `url`: no credentials, query or
-/// fragment. See [`api_route`] for the path.
-fn endpoint(url: &url::Url) -> String {
-    format!("{}{}", url.origin().ascii_serialization(), api_route(url))
-}
-
-/// The API route of `url`, from its last `/api/` on. A base path before it
-/// (from a custom `--api-url`, which can carry a token) is shown as `/…`, as
-/// is a path with no `/api/` route.
-pub(crate) fn api_route(url: &url::Url) -> String {
-    let path = url.path();
-    match path.rfind("/api/") {
-        Some(0) => path.to_string(),
-        Some(start) => format!("/…{}", &path[start..]),
-        None if path.is_empty() || path == "/" => path.to_string(),
-        None => "/…".to_string(),
-    }
+/// `scheme://host[:port]` of `url`. The path is left out: a custom
+/// `--api-url` can carry a token in its base path or query, the request URL
+/// alone cannot tell that apart from the route (a query on the base URL
+/// swallows the appended route), and a redirect can land anywhere. The
+/// operation label already says which request it was.
+pub(crate) fn endpoint(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
 }
 
 fn seconds(duration: Duration) -> String {
@@ -454,7 +444,7 @@ mod tests {
 
     fn body(bytes: &str) -> ResponseBody {
         ResponseBody {
-            endpoint: "https://api.example/api/specs".to_string(),
+            endpoint: "https://api.example".to_string(),
             status: 200,
             content_type: Some("text/html".to_string()),
             bytes: bytes.as_bytes().to_vec(),
@@ -473,10 +463,7 @@ mod tests {
         let response = error.downcast_ref::<ApiResponseError>().unwrap();
         assert!(response.is_version_skew());
         let message = error.to_string();
-        assert!(
-            message.contains("https://api.example/api/specs (200)"),
-            "{message}"
-        );
+        assert!(message.contains("https://api.example (200)"), "{message}");
         assert!(message.contains("missing field `user_id`"), "{message}");
         assert!(message.contains("a4 self update"), "{message}");
         assert!(message.contains(env!("CARGO_PKG_VERSION")), "{message}");
@@ -551,24 +538,22 @@ mod tests {
     #[test]
     fn endpoints_drop_credentials_query_and_fragment() {
         let url = url::Url::parse("https://user:pw@api.example:8443/api/x?q=secret#frag").unwrap();
-        assert_eq!(endpoint(&url), "https://api.example:8443/api/x");
+        assert_eq!(endpoint(&url), "https://api.example:8443");
     }
 
     #[test]
     fn endpoints_hide_a_base_path_that_can_carry_a_token() {
-        for (url, shown) in [
-            (
-                "https://api.example/t/SECRET/api/agents/me",
-                "https://api.example/…/api/agents/me",
-            ),
-            // A query in the base URL swallows the route.
-            (
-                "https://api.example/base-SECRET?token=SECRET/api/specs",
-                "https://api.example/…",
-            ),
-            ("https://api.example/", "https://api.example/"),
+        for url in [
+            "https://api.example/t/SECRET/api/agents/me",
+            // A base path that starts with `/api/`, and a query on the base
+            // URL that swallows the appended route.
+            "https://api.example/api/SECRET?token=SECRET/api/specs",
+            "https://api.example/api/SECRET/api/specs",
         ] {
-            assert_eq!(endpoint(&url::Url::parse(url).unwrap()), shown);
+            assert_eq!(
+                endpoint(&url::Url::parse(url).unwrap()),
+                "https://api.example"
+            );
         }
     }
 
@@ -595,7 +580,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             message.starts_with(&format!(
-                "Knowledge search request could not connect to GET {base}/api/registry/knowledge/search: "
+                "Knowledge search request could not connect to GET {base}: "
             )),
             "{message}"
         );
@@ -636,7 +621,7 @@ mod tests {
         let message = error.to_string();
         assert!(
             message.starts_with(&format!(
-                "Registry list request timed out: GET {}/api/registry sent no response within 0.",
+                "Registry list request timed out: GET {} sent no response within 0.",
                 server.base_url()
             )),
             "{message}"
@@ -672,9 +657,8 @@ mod tests {
         let transport = error.downcast_ref::<ApiTransportError>().unwrap();
         assert_eq!(transport.failure(), TransportFailure::Timeout);
         let message = error.to_string();
-        let prefix = format!(
-            "List deployments request timed out: GET {base}/api/deployments sent no response within "
-        );
+        let prefix =
+            format!("List deployments request timed out: GET {base} sent no response within ");
         assert!(message.starts_with(&prefix), "{message}");
         // The wait counts from when the request was sent, not from when the
         // headers arrived.
@@ -694,7 +678,7 @@ mod tests {
         let response = error.downcast_ref::<ApiResponseError>().unwrap();
         assert!(response.is_version_skew());
         let message = error.to_string();
-        assert!(message.contains("/api/specs (200)"), "{message}");
+        assert!(message.contains(" (200)"), "{message}");
         assert!(message.contains("a4 self update"), "{message}");
         assert!(
             !message.contains("Failed to parse response JSON"),

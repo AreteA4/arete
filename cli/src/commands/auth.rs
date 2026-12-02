@@ -4,7 +4,8 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::api_client::{
-    api_error_details, AccountEntitlements, AgentMeResponse, ApiClient, PendingAgentSignup,
+    api_error_details, AccountEntitlements, AgentMeResponse, ApiClient, ApiClientError,
+    ApiTransportError, PendingAgentSignup,
 };
 use crate::config;
 use crate::ui;
@@ -353,16 +354,29 @@ pub fn whoami(json: bool) -> Result<()> {
         None => return not_authenticated(json, &api_url),
     };
 
+    // whoami prints only diagnostics written here (see
+    // `whoami_request_error`), so no server response body is printed, even
+    // with --verbose.
+    crate::api_client::set_verbose_api_errors(false);
+    let target = api_url.as_str();
+    let request_error = |operation: &'static str| {
+        move |error: anyhow::Error| whoami_request_error(error, operation, target)
+    };
+
     let spinner = (!json).then(|| ui::create_spinner("Verifying authentication..."));
     let client = ApiClient::new()?;
 
     // What the account can use. Older APIs don't report it (404); any other
     // failure is shown rather than dropped.
-    let (entitlements, entitlements_error) = entitlements_lookup(client.account_entitlements());
+    let (entitlements, entitlements_error) = entitlements_lookup(
+        client
+            .account_entitlements()
+            .map_err(request_error("account entitlements")),
+    );
     let entitlements_error = entitlements_error.as_deref();
 
     if api_key.starts_with("a4_ak_") {
-        let identity = client.agent_me()?;
+        let identity = client.agent_me().map_err(request_error("agent identity"))?;
         if json {
             print_agent_identity_json(&identity, entitlements.as_ref(), entitlements_error)?;
             return Ok(());
@@ -420,7 +434,7 @@ pub fn whoami(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    match client.list_specs() {
+    match client.list_specs().map_err(request_error("list specs")) {
         Ok(specs) => {
             if let Some(spinner) = spinner.as_ref() {
                 spinner.finish_and_clear();
@@ -468,6 +482,61 @@ pub fn whoami(json: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A failed whoami request as an error written here: the operation, the API
+/// origin and the HTTP status, plus the problem's code, request id and retry
+/// fields when they are well formed. A gateway in front of a custom API URL
+/// can echo the request URL, and credentials in it, in its error body, so no
+/// server text is kept. A refusal stays an `ApiClientError`, so its exit
+/// code and the claim recovery still apply.
+fn whoami_request_error(error: anyhow::Error, operation: &str, api_url: &str) -> anyhow::Error {
+    let origin = display_api_url(api_url);
+    // A transport error names only the operation, the origin and an OS-level
+    // cause.
+    if error.downcast_ref::<ApiTransportError>().is_some() {
+        return error;
+    }
+    let Some(refusal) = error.downcast_ref::<ApiClientError>() else {
+        return anyhow::anyhow!(
+            "Could not read the {operation} response from {origin}. If this a4 is older than \
+             the API, run `a4 self update`, then retry."
+        );
+    };
+    let well_formed = |value: &String| {
+        value.len() <= 128
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+    };
+    let problem = &refusal.problem;
+    let action = problem
+        .action
+        .as_ref()
+        .filter(|action| action.is_claim_agent_materializer())
+        .map(|action| arete_sdk::RecoveryAction {
+            action_type: action.action_type.clone(),
+            label: None,
+            method: action.method.clone(),
+            path: action.path.clone(),
+            extra: Default::default(),
+        });
+    ApiClientError {
+        status: refusal.status,
+        headers: refusal.headers.clone(),
+        problem: arete_sdk::ApiProblemV1 {
+            schema_version: problem.schema_version,
+            error: format!("The {operation} request to {origin} was refused"),
+            code: problem.code.clone().filter(well_formed),
+            retryable: problem.retryable,
+            request_id: problem.request_id.clone().filter(well_formed),
+            retry_after_seconds: problem.retry_after_seconds,
+            usage: None,
+            action,
+            extra: Default::default(),
+        },
+    }
+    .into()
 }
 
 /// The line saying what happens once the allowance is used, when the

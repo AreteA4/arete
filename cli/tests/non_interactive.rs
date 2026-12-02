@@ -467,31 +467,85 @@ fn credential_file_errors_never_print_api_urls_or_keys() {
     }
 }
 
+/// The `hint` of `a4 --profile agent [--api-url <flag>] auth whoami --json`
+/// with no key stored (so nothing is sent) and ARETE_API_URL set to `env`.
+fn whoami_hint(flag: Option<&str>, env: &str) -> String {
+    let mut args = vec!["--profile", "agent"];
+    if let Some(flag) = flag {
+        args.extend(["--api-url", flag]);
+    }
+    args.extend(["auth", "whoami", "--json"]);
+    let (run, all) = a4_with_credentials("", &args, &[("ARETE_API_URL", env)]);
+    assert_eq!(run.status.code(), Some(1), "{all}");
+    let body: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
+    body["hint"].as_str().expect("hint").to_string()
+}
+
 #[test]
 fn auth_whoami_hint_keeps_an_explicit_api_url_that_selects_the_default() {
-    let home = tempfile::tempdir().expect("tempdir");
-
-    // The flag picks the built-in default over a different ARETE_API_URL; no
-    // key is stored, so nothing is sent.
-    let mut cmd = a4(home.path());
-    cmd.args([
-        "--profile",
-        "agent",
-        "--api-url",
-        "https://api.arete.run",
-        "auth",
-        "whoami",
-        "--json",
-    ])
-    .env("ARETE_API_URL", "http://127.0.0.1:1")
-    .env_remove("ARETE_PROFILE")
-    .current_dir(home.path());
-    let run = run_with_timeout(cmd, "a4 --api-url <default> auth whoami --json");
-
-    assert_eq!(run.status.code(), Some(1), "stdout:\n{}", run.stdout);
-    let body: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
-    let hint = body["hint"].as_str().expect("hint");
+    // The flag picks the built-in default over a different ARETE_API_URL.
+    let hint = whoami_hint(Some("https://api.arete.run"), "http://127.0.0.1:1");
     assert!(hint.contains("the same `--api-url`"), "{hint}");
+
+    // The default from ARETE_API_URL alone is not a choice to carry over.
+    let hint = whoami_hint(None, "https://api.arete.run");
+    assert!(!hint.contains("--api-url"), "{hint}");
+}
+
+#[test]
+fn auth_whoami_never_prints_a_gateway_error_that_echoes_the_api_url() {
+    // The base path starts with `/api/` and the base URL has a query, so the
+    // appended route lands in the query. The gateway echoes the request URL
+    // in a problem body (agent identity) and in a plain-text body (specs).
+    let gateway = mock_api(|path| {
+        if path.contains("agents/me") {
+            (
+                401,
+                r#"{"error":"Denied /api/SECRET?token=SECRET/api/agents/me","code":"unauthorized","requestId":"req-1","detail":"/api/SECRET"}"#,
+            )
+        } else if path.contains("/specs") {
+            (403, "Forbidden: /api/SECRET?token=SECRET/api/specs")
+        } else {
+            (500, r#"{"error":"upstream /api/SECRET failed"}"#)
+        }
+    });
+    let api_url = format!("{gateway}/api/SECRET?token=SECRET");
+    for (profile, key) in [
+        ("agent", "a4_ak_synthetic-agent-key"),
+        ("human", "a4_sk_synthetic-human-key"),
+    ] {
+        for flags in [
+            &[][..],
+            &["--json"],
+            &["--verbose"],
+            &["--verbose", "--json"],
+        ] {
+            let mut args = vec!["--profile", profile];
+            args.extend_from_slice(flags);
+            args.extend(["auth", "whoami"]);
+            let (run, all) = a4_with_credentials(
+                &format!("[profiles.{profile}.keys]\n\"{api_url}\" = \"{key}\"\n"),
+                &args,
+                &[("ARETE_API_URL", &api_url)],
+            );
+            assert!(
+                !all.contains("SECRET"),
+                "a4 {} printed the gateway's copy of the API URL",
+                args.join(" ")
+            );
+            assert!(all.contains("was refused"), "a4 {}: {all}", args.join(" "));
+            if profile == "agent" {
+                // A refusal keeps its exit code and well-formed problem fields.
+                assert_eq!(run.status.code(), Some(77), "{all}");
+                if flags.contains(&"--json") {
+                    let problem: serde_json::Value =
+                        serde_json::from_str(run.stdout.trim()).unwrap();
+                    assert_eq!(problem["code"], "unauthorized", "{problem}");
+                    assert_eq!(problem["requestId"], "req-1", "{problem}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

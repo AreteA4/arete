@@ -1207,6 +1207,11 @@ fn main() {
     // This ensures all ApiClient instances use the correct URL
     if let Some(ref api_url) = cli.api_url {
         std::env::set_var("ARETE_API_URL", api_url);
+    }
+    // clap also fills `api_url` from ARETE_API_URL; only the flag itself
+    // counts as choosing the API on the command line.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if entitlements::global_option(&raw_args, "--api-url", None).is_some() {
         config::note_api_url_flag();
     }
 
