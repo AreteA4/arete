@@ -80,9 +80,16 @@ impl Server {
         format!("{}/a4/latest.json", self.base_url)
     }
 
-    /// Base to which the CLI appends `/a4-cli-v<version>`.
+    /// Base to which the CLI appends `/a4-cli-v<version>`. GitHub-shaped, so
+    /// the CLI looks up `/releases/tag/a4-cli-v<version>` to tell whether a
+    /// release exists.
     fn release_base(&self) -> String {
-        format!("{}/releases", self.base_url)
+        format!("{}/releases/download", self.base_url)
+    }
+
+    /// Make the release tag page for `version` exist.
+    fn tag(&self, version: &str) {
+        self.route(&format!("/releases/tag/a4-cli-v{version}"), 200, "release");
     }
 }
 
@@ -251,17 +258,33 @@ fn check_exits_10_when_newer_and_0_when_current() {
     assert!(stderr(&output).contains("up to date"));
 }
 
-/// Publish a `manifest.json` for `version` on the test server.
+/// Publish a release for `version` (its tag and a `manifest.json` that lists
+/// a build for this platform) on the test server.
 fn publish_manifest(server: &Server, version: &str) {
+    publish_manifest_with_assets(server, version, platform_assets());
+}
+
+fn publish_manifest_with_assets(server: &Server, version: &str, assets: serde_json::Value) {
     let manifest = serde_json::json!({
         "schemaVersion": 1, "name": "a4", "version": version, "tag": format!("a4-cli-v{version}"),
-        "assets": {}, "checksums": "checksums.txt", "signature": "checksums.txt.minisig"
+        "assets": assets, "checksums": "checksums.txt", "signature": "checksums.txt.minisig"
     });
+    server.tag(version);
     server.route(
-        &format!("/releases/a4-cli-v{version}/manifest.json"),
+        &format!("/releases/download/a4-cli-v{version}/manifest.json"),
         200,
         manifest.to_string(),
     );
+}
+
+/// Manifest `assets` with a build for this platform only.
+fn platform_assets() -> serde_json::Value {
+    let asset = platform_asset_name();
+    let key = asset
+        .trim_start_matches("a4-")
+        .trim_end_matches(".exe")
+        .to_string();
+    serde_json::json!({ key: { "name": asset, "sha256": "00" } })
 }
 
 fn check_json(sandbox: &Sandbox, server: &Server, version: &str) -> (Option<i32>, String, String) {
@@ -377,10 +400,10 @@ fn update_rejects_signature_from_another_key_and_keeps_binary() {
     let asset = platform_asset_name();
     let manifest = serde_json::json!({
         "schemaVersion": 1, "name": "a4", "version": version, "tag": format!("a4-cli-v{version}"),
-        "releasedAt": "2026-09-10T12:00:00Z", "assets": {},
+        "releasedAt": "2026-09-10T12:00:00Z", "assets": platform_assets(),
         "checksums": "checksums.txt", "signature": "checksums.txt.minisig", "minimumVersion": null
     });
-    let base = format!("/releases/a4-cli-v{version}");
+    let base = format!("/releases/download/a4-cli-v{version}");
     server.route(&format!("{base}/manifest.json"), 200, manifest.to_string());
     server.route(
         &format!("{base}/{asset}"),
@@ -531,7 +554,10 @@ fn update_names_a_missing_file_of_an_existing_release() {
     server.route("/a4/latest.json", 200, latest_body("99.0.0"));
     publish_manifest(&server, "98.0.0");
     server.route(
-        &format!("/releases/a4-cli-v98.0.0/{}", platform_asset_name()),
+        &format!(
+            "/releases/download/a4-cli-v98.0.0/{}",
+            platform_asset_name()
+        ),
         200,
         fs::read(fixture("a4-linux-x64")).unwrap(),
     );
@@ -548,6 +574,83 @@ fn update_names_a_missing_file_of_an_existing_release() {
     );
     assert!(!err.contains("does not exist"), "{err}");
     assert!(!sandbox.arete_home.join("downloads").join("98.0.0").exists());
+}
+
+#[test]
+fn a_first_file_404_of_an_existing_release_names_the_file() {
+    // Release files upload in any order: the tag exists, the manifest not yet.
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    server.tag("98.0.0");
+    for args in [
+        vec!["self", "update", "98.0.0", "--dry-run"],
+        vec!["self", "update", "--check", "98.0.0"],
+    ] {
+        let output = sandbox.a4(&server).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains("Release 98.0.0 exists but has no manifest.json (HTTP 404 for "),
+            "{err}"
+        );
+        assert!(!err.contains("does not exist"), "{err}");
+    }
+}
+
+#[test]
+fn pinned_check_needs_a_build_for_this_platform() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body("99.0.0"));
+    publish_manifest_with_assets(&server, "98.0.0", serde_json::json!({}));
+    publish_manifest_with_assets(
+        &server,
+        "97.0.0",
+        serde_json::json!({ "other-os": { "name": "a4-other-os", "sha256": "00" } }),
+    );
+    for (version, listed) in [("98.0.0", "none"), ("97.0.0", "other-os")] {
+        let (code, out, err) = check_json(&sandbox, &server, version);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(&format!("Release {version} has no build for ")),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("(its manifest lists: {listed})")),
+            "{err}"
+        );
+    }
+    // With a build for this platform the same release is an update.
+    publish_manifest(&server, "98.0.0");
+    let (code, _, err) = check_json(&sandbox, &server, "98.0.0");
+    assert_eq!(code, Some(10), "{err}");
+}
+
+#[test]
+fn a_missing_recorded_binary_is_never_up_to_date() {
+    let server = Server::start();
+    let sandbox = Sandbox::with_receipt();
+    server.route("/a4/latest.json", 200, latest_body(VERSION));
+    fs::remove_file(&sandbox.binary).unwrap();
+    for args in [
+        vec!["self", "update", "--check"],
+        vec!["self", "update", "--dry-run"],
+        vec!["self", "update"],
+    ] {
+        let output = sandbox.a4(&server).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains(&format!(
+                "The installed a4 at {} is missing, so there is nothing to update. Reinstall with: ",
+                sandbox.binary.display()
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("up to date"), "{err}");
+    }
 }
 
 #[test]

@@ -225,7 +225,14 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
             symbols::WARNING.yellow().bold(),
             other.display(),
             target.display(),
-            shadow_advice(other, &src, previous.as_ref(), &target, &install_dir)
+            shadow_advice(
+                other,
+                &src,
+                previous.as_ref(),
+                &target,
+                &install_dir,
+                removal_command(other)
+            )
         ));
     }
     log(&format!(
@@ -253,25 +260,26 @@ fn modify_system_path(install_dir: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     }
 }
 
-/// What to do about an `a4` that shadows `target` on PATH. A removal command
-/// is offered only for a copy that is neither the running binary nor the
-/// recorded install, since either may be the one the user depends on.
+/// What to do about an `a4` that shadows `target` on PATH. `removal`, the
+/// command that removes exactly `other` (if any), is offered only when
+/// `other` is neither the running binary nor the recorded install, since
+/// either may be the one the user depends on.
 fn shadow_advice(
     other: &Path,
     running: &Path,
     recorded: Option<&Receipt>,
     target: &Path,
     install_dir: &Path,
+    removal: Option<String>,
 ) -> String {
     let in_use = same_file(other, running) || recorded.is_some_and(|r| same_path(&r.binary, other));
-    if in_use {
-        format!(
+    match removal.filter(|_| !in_use) {
+        Some(command) => format!("Remove it with: {command}"),
+        None => format!(
             "Run {} by its full path, or put {} first on PATH to make it the default.",
             target.display(),
             install_dir.display()
-        )
-    } else {
-        format!("Remove it with: {}", removal_command(other))
+        ),
     }
 }
 
@@ -329,18 +337,27 @@ mod tests {
             scratch_dir.display()
         );
         // The recorded install shadows the new copy.
+        let cargo_uninstall = || Some("cargo uninstall a4-cli".to_string());
         let advice = shadow_advice(
             &working,
             &running,
             Some(&recorded(&working)),
             &target,
             &scratch_dir,
+            cargo_uninstall(),
         );
         assert_eq!(advice, neutral);
         // The running binary shadows the new copy (no receipt yet).
-        let advice = shadow_advice(&running, &running, None, &target, &scratch_dir);
+        let advice = shadow_advice(
+            &running,
+            &running,
+            None,
+            &target,
+            &scratch_dir,
+            cargo_uninstall(),
+        );
         assert_eq!(advice, neutral);
-        // Any other copy still gets its removal command.
+        // Any other copy gets its removal command, when one targets exactly it.
         let cargo = dir.path().join("home/.cargo/bin/a4");
         let advice = shadow_advice(
             &cargo,
@@ -348,7 +365,18 @@ mod tests {
             Some(&recorded(&working)),
             &target,
             &scratch_dir,
+            cargo_uninstall(),
         );
         assert_eq!(advice, "Remove it with: cargo uninstall a4-cli");
+        // No such command: the neutral hint.
+        let advice = shadow_advice(
+            &cargo,
+            &running,
+            Some(&recorded(&working)),
+            &target,
+            &scratch_dir,
+            None,
+        );
+        assert_eq!(advice, neutral);
     }
 }

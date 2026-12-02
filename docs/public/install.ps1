@@ -267,21 +267,35 @@ function Get-ValidVersion([string]$Requested) {
   return $candidate
 }
 
+# What the release's tag page says about the release of a file URL: 'exists',
+# 'missing', or 'unknown' (not a GitHub-shaped URL, or the lookup failed).
+function Get-ReleaseTagState([string]$Url) {
+  $m = [regex]::Match($Url, '^(.*)/releases/download/([^/]+)/[^/]+\z')
+  if (-not $m.Success) { return 'unknown' }
+  try {
+    Invoke-WebRequest -Uri "$($m.Groups[1].Value)/releases/tag/$($m.Groups[2].Value)" -UseBasicParsing | Out-Null
+    return 'exists'
+  } catch {
+    if ((Get-HttpStatus $_) -eq 404) { return 'missing' }
+    return 'unknown'
+  }
+}
+
 # A 404 for the version latest.json names is a release still being published.
-# For any other version, a missing checksums.txt (fetched first; every release
-# has one) means the release does not exist, and a later missing file means
-# the release lacks it.
-function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest, [string]$File) {
-  if ($Latest -eq $ReleaseVersion) {
+# For any other version the tag page decides: no tag means the release does
+# not exist; a tag means the release lacks the file, perhaps only until its
+# upload finishes. Files upload in any order.
+function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest, [string]$File, [string]$Tag) {
+  if ($Latest -ceq $ReleaseVersion) {
     return "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
   }
-  if ($File -ne 'checksums.txt') {
-    return "Release $ReleaseVersion exists but has no $File (missing $Url); install another version"
+  $hint = ''
+  if ($Latest) { $hint = ". The latest version is $Latest; omit -Version to install it" }
+  switch ($Tag) {
+    'exists' { return "Release $ReleaseVersion exists but has no $File (missing $Url); its files may still be uploading, or it has no build for win32-x64" }
+    'missing' { return "a4 $ReleaseVersion does not exist (missing $Url)$hint" }
+    default { return "a4 $ReleaseVersion was not found (missing $Url), and whether that release exists could not be checked$hint" }
   }
-  if ($Latest) {
-    return "a4 $ReleaseVersion does not exist (missing $Url). The latest version is $Latest; omit -Version to install it"
-  }
-  return "a4 $ReleaseVersion was not found (missing $Url), and the latest version could not be read from $LatestUrl"
 }
 
 function Get-Download([string]$Url, [string]$Dest, [string]$ReleaseVersion) {
@@ -290,7 +304,10 @@ function Get-Download([string]$Url, [string]$Dest, [string]$ReleaseVersion) {
   } catch {
     $status = Get-HttpStatus $_
     if ($status -eq 404) {
-      throw (Get-MissingReleaseMessage $ReleaseVersion $Url (Get-LatestVersion) ($Url -replace '^.*/', ''))
+      $latest = Get-LatestVersion
+      $tag = 'unknown'
+      if ($latest -cne $ReleaseVersion) { $tag = Get-ReleaseTagState $Url }
+      throw (Get-MissingReleaseMessage $ReleaseVersion $Url $latest ($Url -replace '^.*/', '') $tag)
     }
     throw "download of $Url failed (HTTP $status): $($_.Exception.Message). Check network/proxy settings and retry"
   }

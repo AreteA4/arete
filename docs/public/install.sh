@@ -105,21 +105,30 @@ case "$version" in
 esac
 [ "$version_ok" = true ] || die "'$requested' is not a semver version (expected x.y.z, for example 0.13.0)"
 
+# release_tag: sets tag_state to exists, missing or unknown from the
+# release's tag page (GitHub-shaped bases only).
+release_tag() {
+  tag_state=unknown
+  case "$base" in */releases/download/?*) ;; *) return 0 ;; esac
+  http_get "${base%/releases/download/*}/releases/tag/${base##*/releases/download/}" "$tmp/tag.html"
+  case "$http_status" in 200) tag_state=exists ;; 404) tag_state=missing ;; esac
+}
+
 # missing_release URL FILE: a 404 for the version latest.json names is a
-# release still being published. For any other version, a missing
-# checksums.txt (fetched first; every release has one) means the release
-# does not exist, and a later missing file means the release lacks it.
+# release still being published. For any other version the tag page decides:
+# no tag means the release does not exist; a tag means the release lacks the
+# file, perhaps only until its upload finishes. Files upload in any order.
 missing_release() {
   fetch_latest
-  if [ "$latest" = "$version" ]; then
-    die "Release $version is still publishing; retry in a few minutes (missing $1)"
-  elif [ "$2" != checksums.txt ]; then
-    die "Release $version exists but has no $2 (missing $1); install another version"
-  elif [ -n "$latest" ]; then
-    die "a4 $version does not exist (missing $1). The latest version is $latest; omit the version to install it"
-  else
-    die "a4 $version was not found (missing $1), and the latest version could not be read from $LATEST_URL"
-  fi
+  [ "$latest" != "$version" ] || die "Release $version is still publishing; retry in a few minutes (missing $1)"
+  if [ -n "$latest" ]; then latest_hint=". The latest version is $latest; omit the version to install it"
+  else latest_hint=""; fi
+  release_tag
+  case "$tag_state" in
+    exists) die "Release $version exists but has no $2 (missing $1); its files may still be uploading, or it has no build for $platform" ;;
+    missing) die "a4 $version does not exist (missing $1)$latest_hint" ;;
+    *) die "a4 $version was not found (missing $1), and whether that release exists could not be checked$latest_hint" ;;
+  esac
 }
 
 # 3. Download checksums.txt, checksums.txt.minisig, asset.

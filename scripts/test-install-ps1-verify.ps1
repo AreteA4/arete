@@ -3,8 +3,9 @@
 # key, another key under the release key id, a tampered file and a forged
 # trusted comment. Also checks that install.ps1 rejects a version that is not
 # strict semver before it reaches a URL, reports a 404 as "still publishing"
-# only for the version latest.json names, and names a missing file of an
-# existing release. Runs under Windows
+# only for the version latest.json names, asks the release tag page before
+# saying a release does not exist, and names a missing file of an existing
+# release. Runs under Windows
 # PowerShell 5.1 and PowerShell 7.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -50,7 +51,7 @@ foreach ($case in $cases) {
 }
 # Version validation and 404 wording, from the functions in install.ps1.
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($installer, [ref]$null, [ref]$null)
-foreach ($name in @('Get-ValidVersion', 'Get-MissingReleaseMessage')) {
+foreach ($name in @('Get-ValidVersion', 'Get-MissingReleaseMessage', 'Get-ReleaseTagState', 'Get-HttpStatus')) {
   $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
   if ($null -eq $definition) { throw "no function $name in install.ps1" }
   Invoke-Expression $definition.Extent.Text
@@ -73,19 +74,27 @@ foreach ($bad in @('../../../x', ' 0.62.1', '0.62.1 ', "0.62.1`n", '0.62', 'vv0.
   }
 }
 
-$url = 'https://example.invalid/a4-cli-v9.9.9/checksums.txt'
-$exeUrl = 'https://example.invalid/a4-cli-v9.9.9/a4-win32-x64.exe'
+$url = 'https://example.invalid/releases/download/a4-cli-v9.9.9/checksums.txt'
+$exeUrl = 'https://example.invalid/releases/download/a4-cli-v9.9.9/a4-win32-x64.exe'
 $messages = @(
-  @('a 404 for the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $url '9.9.9' 'checksums.txt'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
-  @('a 404 for a file of the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $exeUrl '9.9.9' 'a4-win32-x64.exe'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
-  @('a 404 for another version does not exist', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0' 'checksums.txt'), 'a4 9.9.9 does not exist (missing *). The latest version is 0.63.0;*'),
-  @('a 404 with latest.json unreadable is not found', (Get-MissingReleaseMessage '9.9.9' $url $null 'checksums.txt'), 'a4 9.9.9 was not found (missing *), and the latest version could not be read*'),
-  @('a 404 for a later file names the missing file', (Get-MissingReleaseMessage '9.9.9' $exeUrl '0.63.0' 'a4-win32-x64.exe'), 'Release 9.9.9 exists but has no a4-win32-x64.exe (missing *); install another version')
+  @('a 404 for the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $url '9.9.9' 'checksums.txt' 'missing'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
+  @('a 404 for a file of the latest version is still publishing', (Get-MissingReleaseMessage '9.9.9' $exeUrl '9.9.9' 'a4-win32-x64.exe' 'exists'), 'Release 9.9.9 is still publishing; retry in a few minutes*'),
+  @('the latest version is compared case-sensitively', (Get-MissingReleaseMessage '1.0.0-rc.1' $url '1.0.0-RC.1' 'checksums.txt' 'missing'), 'a4 1.0.0-rc.1 does not exist (missing *). The latest version is 1.0.0-RC.1;*'),
+  @('a 404 without a release tag does not exist', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0' 'checksums.txt' 'missing'), 'a4 9.9.9 does not exist (missing *). The latest version is 0.63.0;*'),
+  @('a 404 without a release tag and latest.json unreadable does not exist', (Get-MissingReleaseMessage '9.9.9' $url $null 'checksums.txt' 'missing'), 'a4 9.9.9 does not exist (missing *)'),
+  @('a 404 for the first file of an existing release names the file', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0' 'checksums.txt' 'exists'), 'Release 9.9.9 exists but has no checksums.txt (missing *); its files may still be uploading*'),
+  @('a 404 for a later file of an existing release names the file', (Get-MissingReleaseMessage '9.9.9' $exeUrl '0.63.0' 'a4-win32-x64.exe' 'exists'), 'Release 9.9.9 exists but has no a4-win32-x64.exe (missing *)*'),
+  @('a 404 with an unknown release tag claims nothing', (Get-MissingReleaseMessage '9.9.9' $url '0.63.0' 'checksums.txt' 'unknown'), 'a4 9.9.9 was not found (missing *), and whether that release exists could not be checked. The latest version is 0.63.0;*')
 )
 foreach ($case in $messages) {
   if ($case[1] -like $case[2]) { Write-Output "ok   install.ps1 $($case[0])" }
   else { Write-Output "FAIL install.ps1 $($case[0]): $($case[1])"; $failures++ }
 }
+
+# A file URL that is not GitHub-shaped has no tag page to ask.
+$state = Get-ReleaseTagState 'http://127.0.0.1:1/a4-cli-v9.9.9/checksums.txt'
+if ($state -eq 'unknown') { Write-Output 'ok   install.ps1 has no tag page for a URL that is not GitHub-shaped' }
+else { Write-Output "FAIL install.ps1 has no tag page for a URL that is not GitHub-shaped: $state"; $failures++ }
 
 if ($failures -ne 0) { throw "$failures check(s) failed" }
 Write-Output "All install.ps1 signature checks passed ($($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion))"

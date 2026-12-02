@@ -107,7 +107,12 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64 | Linux-arm64) asset=a4-linux-arm64 ;;
   *) asset=a4-linux-x64 ;;
 esac
-release="$work/release/a4-cli-v0.0.0-test"
+# GitHub-shaped: files under releases/download/<tag>/, tag pages under
+# releases/tag/<tag> (a file here means the release exists).
+dl="$work/release/releases/download"
+tag_page() { mkdir -p "$work/release/releases/tag" && printf 'release\n' >"$work/release/releases/tag/a4-cli-v$1"; }
+release="$dl/a4-cli-v0.0.0-test"
+tag_page 0.0.0-test
 mkdir -p "$release"
 printf '#!/bin/sh\ntouch "%s/ran"\n' "$work" >"$release/$asset"
 if command -v sha256sum >/dev/null 2>&1; then sha=$(sha256sum "$release/$asset" | cut -d' ' -f1)
@@ -137,7 +142,7 @@ for _ in $(seq 50); do
 done
 
 install_sh() { # <PATH> [VERSION]
-  env -i HOME="$work/home" PATH="$1" A4_MANIFEST_BASE_URL="${base_url:-http://127.0.0.1:$port}" \
+  env -i HOME="$work/home" PATH="$1" A4_MANIFEST_BASE_URL="${base_url:-http://127.0.0.1:$port/releases/download}" \
     A4_LATEST_URL="http://127.0.0.1:$port/latest.json" \
     sh docs/public/install.sh "${2-0.0.0-test}" --no-modify-path
 }
@@ -167,7 +172,7 @@ expect_refusal "install.sh refuses checksums the release key did not sign" "$PAT
 
 # A 404 is "still publishing" only for the version latest.json names.
 expect_refusal "install.sh says a version that is not latest does not exist" "$PATH" \
-  "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/a4-cli-v9.9.9/checksums.txt). The latest version is 0.0.0-test" 9.9.9
+  "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/releases/download/a4-cli-v9.9.9/checksums.txt). The latest version is 0.0.0-test" 9.9.9
 expect_no_retry "install.sh on a version that does not exist"
 latest 9.9.9
 expect_refusal "install.sh says the latest version is still publishing" "$PATH" \
@@ -175,21 +180,32 @@ expect_refusal "install.sh says the latest version is still publishing" "$PATH" 
 expect_refusal "install.sh without a version says the latest is still publishing" "$PATH" \
   "Release 9.9.9 is still publishing; retry in a few minutes" ""
 rm "$work/release/latest.json"
-expect_refusal "install.sh does not guess when latest.json is unreadable" "$PATH" \
-  "a4 9.9.9 was not found (missing http://127.0.0.1:$port/a4-cli-v9.9.9/checksums.txt), and the latest version could not be read" 9.9.9
+expect_refusal "install.sh without latest.json still checks the release tag" "$PATH" \
+  "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/releases/download/a4-cli-v9.9.9/checksums.txt)" 9.9.9
 expect_no_retry "install.sh when latest.json is unreadable"
 latest 0.0.0-test
 
-# A release that exists but lacks a file is not reported as missing.
-mkdir -p "$work/release/a4-cli-v0.0.1-test"
-cp "$release/checksums.txt" "$work/release/a4-cli-v0.0.1-test/checksums.txt"
-expect_refusal "install.sh names a missing file of an existing release" "$PATH" \
-  "Release 0.0.1-test exists but has no checksums.txt.minisig (missing http://127.0.0.1:$port/a4-cli-v0.0.1-test/checksums.txt.minisig)" 0.0.1-test
-if grep -q "does not exist" "$work/out"; then
-  echo "FAIL install.sh names a missing file of an existing release: it says the release does not exist"
-  failures=$((failures + 1))
-fi
-expect_no_retry "install.sh on a missing file of an existing release"
+# Without a tag page to ask, the installer does not claim the release is missing.
+base_url="http://127.0.0.1:$port" expect_refusal "install.sh does not guess without a tag page" "$PATH" \
+  "a4 9.9.9 was not found (missing http://127.0.0.1:$port/a4-cli-v9.9.9/checksums.txt), and whether that release exists could not be checked. The latest version is 0.0.0-test" 9.9.9
+expect_no_retry "install.sh without a tag page"
+
+# A release whose tag exists is never reported as missing, whichever file is
+# absent: release files upload in any order.
+tag_page 0.0.1-test
+mkdir -p "$dl/a4-cli-v0.0.1-test"
+cp "$release/checksums.txt" "$dl/a4-cli-v0.0.1-test/checksums.txt"
+tag_page 0.0.2-test
+for case in "0.0.1-test checksums.txt.minisig" "0.0.2-test checksums.txt"; do
+  set -- $case
+  expect_refusal "install.sh names the missing $2 of an existing release" "$PATH" \
+    "Release $1 exists but has no $2 (missing http://127.0.0.1:$port/releases/download/a4-cli-v$1/$2); its files may still be uploading" "$1"
+  if grep -q "does not exist" "$work/out"; then
+    echo "FAIL install.sh names the missing $2 of an existing release: it says the release does not exist"
+    failures=$((failures + 1))
+  fi
+done
+set --
 
 # Any other HTTP error is a download failure, not a missing release.
 base_url="http://127.0.0.1:$port/forbidden" expect_refusal "install.sh reports an HTTP 403 as a download failure" "$PATH" \
@@ -225,7 +241,7 @@ if [ -n "$wget_path" ]; then
   for tool in "$bin"/*; do [ "$(basename "$tool")" = curl ] || ln -s "$(readlink "$tool")" "$wget_bin/$(basename "$tool")"; done
   ln -s "$wget_path" "$wget_bin/wget"
   expect_refusal "install.sh with wget says a version that is not latest does not exist" "$wget_bin" \
-    "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/a4-cli-v9.9.9/checksums.txt). The latest version is 0.0.0-test" 9.9.9
+    "a4 9.9.9 does not exist (missing http://127.0.0.1:$port/releases/download/a4-cli-v9.9.9/checksums.txt). The latest version is 0.0.0-test" 9.9.9
   base_url="http://127.0.0.1:$port/forbidden" expect_refusal "install.sh with wget reports an HTTP 403 as a download failure" "$wget_bin" \
     "download of http://127.0.0.1:$port/forbidden/a4-cli-v9.9.9/checksums.txt failed (HTTP 403)" 9.9.9
 elif [ "${CI:-}" = true ]; then

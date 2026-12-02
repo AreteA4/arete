@@ -227,17 +227,35 @@ pub(crate) fn install_binary(src: &Path, target: &Path) -> Result<()> {
     }
 }
 
-/// The removal command for a shadowing `a4` (never executed, only printed).
-pub(crate) fn removal_command(other: &Path) -> String {
+/// The removal command for a shadowing `a4` (never executed, only printed),
+/// or `None` when no command is known to remove exactly that file.
+/// `cargo uninstall` acts on the active Cargo home, so it is offered only for
+/// that home's `bin/a4`; `npm uninstall -g` acts on npm's global prefix, which
+/// is not known here, so npm copies get no command.
+pub(crate) fn removal_command(other: &Path) -> Option<String> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
+    removal_command_for(other, cargo_home.as_deref())
+}
+
+fn removal_command_for(other: &Path, cargo_home: Option<&Path>) -> Option<String> {
     let text = other.to_string_lossy();
-    if text.contains(".cargo") {
-        "cargo uninstall a4-cli".to_string()
-    } else if text.contains("node_modules") || text.contains("npm") || text.contains(".nvm") {
-        "npm uninstall -g @usearete/a4".to_string()
+    let active_cargo_a4 =
+        cargo_home.map(|home| home.join("bin").join(platform::binary_file_name()));
+    if active_cargo_a4.is_some_and(|cargo_a4| cargo_a4 == other || same_file(&cargo_a4, other)) {
+        Some("cargo uninstall a4-cli".to_string())
+    } else if text.contains(".cargo")
+        || text.contains("node_modules")
+        || text.contains("npm")
+        || text.contains(".nvm")
+    {
+        None
     } else if cfg!(windows) {
-        format!("Remove-Item \"{text}\"")
+        Some(format!("Remove-Item \"{text}\""))
     } else {
-        format!("rm \"{text}\"")
+        Some(format!("rm \"{text}\""))
     }
 }
 
@@ -292,14 +310,33 @@ mod tests {
 
     #[test]
     fn removal_commands_match_origin() {
+        let cargo_home = Path::new("/Users/x/.cargo");
+        let cargo_a4 = cargo_home.join("bin").join(platform::binary_file_name());
         assert_eq!(
-            removal_command(Path::new("/Users/x/.cargo/bin/a4")),
-            "cargo uninstall a4-cli"
+            removal_command_for(&cargo_a4, Some(cargo_home)).as_deref(),
+            Some("cargo uninstall a4-cli")
+        );
+        // Another Cargo home: `cargo uninstall` would act on the active one.
+        assert_eq!(
+            removal_command_for(Path::new("/opt/other/.cargo/bin/a4"), Some(cargo_home)),
+            None
         );
         assert_eq!(
-            removal_command(Path::new("/usr/local/lib/node_modules/.bin/a4")),
-            "npm uninstall -g @usearete/a4"
+            removal_command_for(Path::new("/Users/x/.cargo/bin/a4"), None),
+            None
         );
-        assert!(removal_command(Path::new("/opt/bin/a4")).contains("/opt/bin/a4"));
+        // `npm uninstall -g` acts on npm's global prefix, not this path.
+        assert_eq!(
+            removal_command_for(
+                Path::new("/usr/local/lib/node_modules/.bin/a4"),
+                Some(cargo_home)
+            ),
+            None
+        );
+        assert!(
+            removal_command_for(Path::new("/opt/bin/a4"), Some(cargo_home))
+                .unwrap()
+                .contains("/opt/bin/a4")
+        );
     }
 }

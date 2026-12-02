@@ -37,6 +37,7 @@ impl Sandbox {
         cmd.env_remove("CI")
             .env_remove("GITHUB_PATH")
             .env_remove("XDG_BIN_HOME")
+            .env_remove("CARGO_HOME")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ARETE_HOME", &self.arete_home)
@@ -373,6 +374,22 @@ fn shadowing_binary_is_reported_never_deleted() {
     );
     let err = stderr(&output);
     assert!(err.contains("cargo uninstall a4-cli"), "{err}");
+    assert!(other.exists());
+
+    // With another Cargo home active, `cargo uninstall` would not remove this
+    // copy (and could remove another), so the hint is neutral.
+    let path = std::env::join_paths([&cargo_bin, &sandbox.install_dir]).unwrap();
+    let output = sandbox
+        .a4()
+        .env("PATH", path)
+        .env("CARGO_HOME", sandbox.home.join("other-cargo"))
+        .args(["self", "install", "--force"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(!err.contains("cargo uninstall"), "{err}");
+    assert!(err.contains("by its full path"), "{err}");
     assert!(other.exists());
 }
 

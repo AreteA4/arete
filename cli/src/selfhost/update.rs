@@ -38,6 +38,11 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
         Some(receipt) => receipt,
         None => bail!("{}", not_installed_message()),
     };
+    // Receipt metadata describes the recorded binary; with that binary gone it
+    // must not make a surviving copy report "up to date".
+    if !receipt.binary.exists() {
+        bail!("{}", missing_binary_message(&receipt.binary));
+    }
     // The version being replaced. The swap targets `receipt.binary`, so when
     // another copy runs this command, compare against the recorded install,
     // not this binary.
@@ -66,11 +71,13 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
     };
 
     // 3. --check. An explicit VERSION is reported as available only when its
-    //    release exists (its manifest downloads) and it is newer than the
-    //    installed version; a missing release is an error, never "available".
+    //    release exists (its manifest downloads), lists a build for this
+    //    platform, and is newer than the installed version; anything else
+    //    is never "available".
     if args.check {
         if explicit {
-            fetch_manifest(&download_client(LATEST_TIMEOUT)?, &target)?;
+            fetch_manifest(&download_client(LATEST_TIMEOUT)?, &target)?
+                .require_platform(&target, platform_key()?)?;
         }
         let update_available = is_newer(&target, current).unwrap_or(false);
         if json {
@@ -198,6 +205,19 @@ pub fn not_installed_message() -> String {
     message
 }
 
+/// Error when the receipt names a binary that no longer exists.
+pub fn missing_binary_message(binary: &Path) -> String {
+    let reinstall = if cfg!(windows) {
+        "irm https://docs.arete.run/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://arete.run/install.sh | sh"
+    };
+    format!(
+        "The installed a4 at {} is missing, so there is nothing to update. Reinstall with: {reinstall}",
+        binary.display()
+    )
+}
+
 fn running_from_cargo_bin() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -223,6 +243,7 @@ fn download_and_verify(version: &str, asset: &str, dir: &Path) -> Result<PathBuf
         symbols::ARROW.blue().bold()
     );
     let manifest = fetch_manifest(&client, version)?;
+    manifest.require_platform(version, platform_key()?)?;
     let asset_path = dir.join(asset);
     let checksums_path = dir.join(&manifest.checksums);
     let signature_path = dir.join(&manifest.signature);
