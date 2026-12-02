@@ -385,8 +385,13 @@ pub enum Shape {
     /// Drop identity hashes, release notes, program id lists and empty
     /// deprecation markers.
     Compact,
-    /// Keep only these top-level keys or dotted paths (e.g. `delivery.status`).
+    /// Keep only these top-level keys or dotted paths (e.g. `delivery.status`),
+    /// as the caller chose them. Checked by [`check_fields`].
     Fields(Vec<String>),
+    /// Keep only the paths of a preset the tool chose (the brief set), the
+    /// same way as [`Shape::Fields`], without checking them: a preset spans
+    /// several kinds of result and lists keys a given kind lacks.
+    Preset(Vec<String>),
 }
 
 impl Shape {
@@ -407,55 +412,89 @@ impl Shape {
 /// another name: (accepted, returned). Each segment of a path is resolved.
 pub const FIELD_ALIASES: &[(&str, &str)] = &[("coverage_via", "coverageVia")];
 
+/// What a known field holds, which decides whether a path may go inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    /// An object: a path may select any member of it.
+    Object,
+    /// A scalar or an array: nothing inside it can be selected.
+    Value,
+}
+
+/// The fields a kind of result can carry, with what each holds: the
+/// schema [`check_fields`] falls back to for a key no result on the page
+/// carries. A dotted entry (`delivery.status`) makes its parents objects.
+pub type FieldSchema = [(&'static str, FieldKind)];
+
 /// The keys a knowledge search result can carry. `full` adds `score` and
 /// `coverageVia` to the brief set.
-pub const KNOWLEDGE_RESULT_FIELDS: &[&str] = &[
-    "type",
-    "slug",
-    "name",
-    "protocol",
-    "summary",
-    "coverage",
-    "coverageVia",
-    "score",
-    "related",
+pub const KNOWLEDGE_RESULT_FIELDS: &FieldSchema = &[
+    ("type", FieldKind::Value),
+    ("slug", FieldKind::Value),
+    ("name", FieldKind::Value),
+    ("protocol", FieldKind::Value),
+    ("summary", FieldKind::Value),
+    ("coverage", FieldKind::Object),
+    ("coverageVia", FieldKind::Value),
+    ("score", FieldKind::Value),
+    ("related", FieldKind::Value),
 ];
 
-/// The keys a catalog entry or search result can carry beyond
-/// [`BRIEF_FIELDS`]: what `full` adds.
-pub const CATALOG_EXTRA_FIELDS: &[&str] = &[
-    "concepts",
-    "score",
-    "knowledge",
-    "capabilities",
-    "delivery",
-    "programIds",
-    "releaseNotes",
-    "deprecation",
-    "packageReleaseHash",
-    "bundleHash",
-    "setHash",
+/// The keys a catalog entry or search result of either kind can carry:
+/// the brief set, what `full` adds, and the identity hashes of each kind
+/// (`programId` and `programReleaseHash` on a program, `stackManifestHash`
+/// on a stack).
+pub const CATALOG_FIELDS: &FieldSchema = &[
+    ("kind", FieldKind::Value),
+    ("type", FieldKind::Value),
+    ("slug", FieldKind::Value),
+    ("name", FieldKind::Value),
+    ("version", FieldKind::Value),
+    ("protocol", FieldKind::Value),
+    ("summary", FieldKind::Value),
+    ("status", FieldKind::Value),
+    ("channel", FieldKind::Value),
+    ("packageStatus", FieldKind::Value),
+    ("modes", FieldKind::Value),
+    ("live", FieldKind::Value),
+    ("installName", FieldKind::Value),
+    ("programs", FieldKind::Value),
+    ("stacks", FieldKind::Value),
+    ("related", FieldKind::Value),
+    ("sdkTargets", FieldKind::Value),
+    ("concepts", FieldKind::Value),
+    ("matchedConcepts", FieldKind::Value),
+    ("score", FieldKind::Value),
+    ("capabilities", FieldKind::Value),
+    ("surfaces", FieldKind::Value),
+    ("servedVersions", FieldKind::Value),
+    ("programIds", FieldKind::Value),
+    ("programId", FieldKind::Value),
+    ("programReleaseHash", FieldKind::Value),
+    ("programSpecHash", FieldKind::Value),
+    ("stackManifestHash", FieldKind::Value),
+    ("packageReleaseHash", FieldKind::Value),
+    ("bundleHash", FieldKind::Value),
+    ("setHash", FieldKind::Value),
+    ("knowledgeSnapshotHash", FieldKind::Value),
+    ("coverage", FieldKind::Object),
+    ("delivery", FieldKind::Object),
+    ("delivery.status", FieldKind::Value),
+    ("delivery.health", FieldKind::Value),
+    ("knowledge", FieldKind::Object),
+    ("releaseNotes", FieldKind::Object),
+    ("deprecation", FieldKind::Object),
 ];
 
 /// The keys an installable program of the program list carries.
-pub const PROGRAM_LIST_FIELDS: &[&str] = &[
-    "installName",
-    "displayName",
-    "programId",
-    "programReleaseHash",
-    "programSpecHash",
-    "sdkTargets",
+pub const PROGRAM_LIST_FIELDS: &FieldSchema = &[
+    ("installName", FieldKind::Value),
+    ("displayName", FieldKind::Value),
+    ("programId", FieldKind::Value),
+    ("programReleaseHash", FieldKind::Value),
+    ("programSpecHash", FieldKind::Value),
+    ("sdkTargets", FieldKind::Value),
 ];
-
-/// The keys a catalog entry or search result can carry: [`BRIEF_FIELDS`]
-/// and [`CATALOG_EXTRA_FIELDS`].
-pub fn catalog_fields() -> Vec<&'static str> {
-    BRIEF_FIELDS
-        .iter()
-        .chain(CATALOG_EXTRA_FIELDS)
-        .copied()
-        .collect()
-}
 
 /// `key` of `value`, or the same key under a spelling [`FIELD_ALIASES`]
 /// accepts for it, for a server that sends that spelling.
@@ -544,61 +583,108 @@ fn shaped_rows(value: &Value, search: bool) -> Vec<Value> {
     }
 }
 
-/// Whether `field` can select anything from results like `rows`. A
-/// top-level key can when some result carries it or `known` lists it. A
-/// dotted path can when some result reaches it, or when its first key is
-/// an object on some result (the nested key may be optional), or when no
-/// result carries its first key and `known` lists that key. A path inside
-/// a value that is never an object (`modes.0`, `coverageVia.kind`) cannot.
-fn selectable(field: &str, rows: &[Value], known: &[&str]) -> bool {
-    let reaches = |path: &str| {
-        rows.iter().any(|row| {
-            path.split('.')
-                .try_fold(row, |current, segment| field_value(current, segment))
-                .is_some()
-        })
-    };
-    let Some((first, _)) = field.split_once('.') else {
-        return known.contains(&field) || reaches(field);
-    };
-    if reaches(field)
-        || rows
-            .iter()
-            .any(|row| field_value(row, first).is_some_and(Value::is_object))
+/// How a path fares on one result, walked the way [`project`] walks it:
+/// through objects only.
+#[derive(Debug, PartialEq, Eq)]
+enum Walk {
+    /// The path selects a value.
+    Reaches,
+    /// The result lacks the path's first key.
+    Missing,
+    /// An object (or a null optional object) on the way lacks the next
+    /// key: the member is optional and may be there on another result.
+    Absent,
+    /// A scalar or array on the way: nothing inside it can be selected.
+    Blocked,
+}
+
+fn walk(row: &Value, segments: &[&str]) -> Walk {
+    let mut current = row;
+    for (index, segment) in segments.iter().enumerate() {
+        match current {
+            Value::Object(_) => match field_value(current, segment) {
+                Some(next) => current = next,
+                None if index == 0 => return Walk::Missing,
+                None => return Walk::Absent,
+            },
+            Value::Null => return Walk::Absent,
+            _ => return Walk::Blocked,
+        }
+    }
+    Walk::Reaches
+}
+
+/// Whether `schema` says `segments` can select something: it lists the
+/// path, a parent of it, or an object the path goes inside.
+fn in_schema(segments: &[&str], schema: &FieldSchema) -> bool {
+    let mut kind_at_prefix = None;
+    for (path, kind) in schema {
+        let listed: Vec<&str> = path.split('.').collect();
+        if listed.len() >= segments.len() && listed[..segments.len()] == *segments {
+            // The path itself, or a parent of a listed path.
+            return true;
+        }
+        if listed.len() < segments.len() && segments[..listed.len()] == *listed {
+            let longest = kind_at_prefix.is_none_or(|(length, _)| listed.len() > length);
+            if longest {
+                kind_at_prefix = Some((listed.len(), *kind));
+            }
+        }
+    }
+    matches!(kind_at_prefix, Some((_, FieldKind::Object)))
+}
+
+/// Whether `field` can select anything from results like `rows`, as
+/// [`project`] selects. The results decide when one of them carries the
+/// path's first key: the path selects when it reaches a value on some
+/// result or stops at an optional member of an object, and cannot when it
+/// only ever runs into a scalar or an array (`modes.0`,
+/// `coverage.read.enabled`). When no result carries the key, `schema`
+/// decides, so a field this page happens to lack is still valid.
+fn selectable(field: &str, rows: &[Value], schema: &FieldSchema) -> bool {
+    let segments: Vec<&str> = field.split('.').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return false;
+    }
+    let walks: Vec<Walk> = rows.iter().map(|row| walk(row, &segments)).collect();
+    if walks
+        .iter()
+        .any(|walk| matches!(walk, Walk::Reaches | Walk::Absent))
     {
         return true;
     }
-    known.contains(&first) && !reaches(first)
+    if walks.contains(&Walk::Blocked) {
+        return false;
+    }
+    in_schema(&segments, schema)
 }
 
-/// Check the field list of `shape` against `value`: a name is unknown when
-/// no result can carry it (see [`selectable`]). A key `known` lists but no
-/// result carries is not an error, and neither is a key the server added:
-/// every key of every result counts. Only a list the caller chose is
-/// checked, not the brief preset or another shape. `search` says whether
-/// `value` is a page of results (or a bare list) rather than one entry.
+/// Check a field list the caller chose ([`Shape::Fields`]) against
+/// `value`: a name is unknown when no result can carry it (see
+/// [`selectable`]). A field `schema` lists but no result carries is not an
+/// error, and neither is a key the server added: every key of every result
+/// counts. Presets and the other shapes are not checked. `search` says
+/// whether `value` is a page of results (or a bare list) rather than one
+/// entry.
 pub fn check_fields(
     value: &Value,
     shape: &Shape,
-    known: &[&str],
+    schema: &FieldSchema,
     search: bool,
 ) -> Result<(), UnknownFields> {
     let Shape::Fields(fields) = shape else {
         return Ok(());
     };
-    if !chosen_fields(shape) {
-        return Ok(());
-    }
     let rows = shaped_rows(value, search);
     let unknown: Vec<String> = fields
         .iter()
-        .filter(|field| !selectable(field, &rows, known))
+        .filter(|field| !selectable(field, &rows, schema))
         .cloned()
         .collect();
     if unknown.is_empty() {
         return Ok(());
     }
-    let mut valid: Vec<String> = known.iter().map(|name| name.to_string()).collect();
+    let mut valid: Vec<String> = schema.iter().map(|(name, _)| name.to_string()).collect();
     for row in &rows {
         if let Value::Object(map) = row {
             valid.extend(map.keys().cloned());
@@ -609,9 +695,9 @@ pub fn check_fields(
     Err(UnknownFields { unknown, valid })
 }
 
-/// Whether `shape` is a field list the caller chose, not the brief preset.
+/// Whether `shape` is a field list the caller chose, not a preset.
 pub fn chosen_fields(shape: &Shape) -> bool {
-    matches!(shape, Shape::Fields(_)) && *shape != brief()
+    matches!(shape, Shape::Fields(_))
 }
 
 /// The brief preset as owned paths.
@@ -690,7 +776,7 @@ fn shape_one(value: &Value, shape: &Shape) -> Value {
     match shape {
         Shape::Full => value.clone(),
         Shape::Compact => compact(value),
-        Shape::Fields(fields) => project(value, fields),
+        Shape::Fields(fields) | Shape::Preset(fields) => project(value, fields),
     }
 }
 
@@ -738,7 +824,7 @@ pub fn shape_entry(value: &Value, shape: &Shape) -> Value {
 
 /// The brief preset as a [`Shape`].
 pub fn brief() -> Shape {
-    Shape::Fields(brief_fields())
+    Shape::Preset(brief_fields())
 }
 
 /// Attach a top-level `hint` string to an object response. Other values are
@@ -990,19 +1076,108 @@ mod tests {
             check_fields(&empty, &shape, KNOWLEDGE_RESULT_FIELDS, true),
             Ok(())
         );
-        // The brief preset and the other shapes are never checked.
+        // Presets and the other shapes are never checked.
         for shape in [brief(), Shape::Full, Shape::Compact] {
             assert_eq!(check_fields(&empty, &shape, &[], true), Ok(()));
         }
         // One entry is checked against its own keys.
         let entry = json!({ "kind": "stack", "slug": "ore", "knowledge": { "summary": "x" } });
         let shape = Shape::Fields(parse_fields(&["knowledge.summary,slug"]));
+        assert_eq!(check_fields(&entry, &shape, CATALOG_FIELDS, false), Ok(()));
+        let shape = Shape::Fields(parse_fields(&["slugg"]));
+        assert!(check_fields(&entry, &shape, CATALOG_FIELDS, false).is_err());
+    }
+
+    #[test]
+    fn a_path_through_a_scalar_or_array_is_refused_as_projection_drops_it() {
+        let page = json!({ "results": [
+            { "slug": "a", "coverage": { "read": true }, "modes": ["read"],
+              "deprecation": null },
+        ] });
+        let empty = json!({ "results": [] });
+        let check = |value: &Value, field: &str| {
+            check_fields(
+                value,
+                &Shape::Fields(parse_fields(&[field])),
+                CATALOG_FIELDS,
+                true,
+            )
+        };
+        for (field, selected) in [
+            // A scalar below an object.
+            ("coverage.read.enabled", false),
+            // Inside an array.
+            ("modes.0", false),
+            // Inside a scalar at the top.
+            ("slug.x", false),
+            // An optional member of an object, or of a null optional object.
+            ("coverage.subscribe", true),
+            ("deprecation.message", true),
+            ("coverage.read", true),
+        ] {
+            assert_eq!(check(&page, field).is_ok(), selected, "{field}");
+            // Whatever validation accepts, projection selects or the member is
+            // merely absent; whatever it refuses, projection drops.
+            let projected = project(&page["results"][0], &parse_fields(&[field]));
+            if !selected {
+                assert_eq!(projected, json!({}), "{field}");
+            }
+        }
+        // On an empty page the schema's container types decide the same way.
+        for (field, selected) in [
+            ("modes.0", false),
+            ("slug.x", false),
+            ("delivery.status", true),
+            ("delivery.kind", true),
+            ("knowledge.summary", true),
+            ("delivery", true),
+        ] {
+            assert_eq!(check(&empty, field).is_ok(), selected, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_field_of_one_kind_is_valid_on_the_other_kind_and_an_empty_page() {
+        let program = json!({ "kind": "program", "slug": "ore", "programId": "Ore1",
+            "programReleaseHash": "h1" });
+        let stack = json!({ "kind": "stack", "slug": "ore-stack", "stackManifestHash": "h2" });
+        let fields = parse_fields(&["slug,programId,programReleaseHash,stackManifestHash"]);
+        let shape = Shape::Fields(fields.clone());
+        for entry in [&program, &stack] {
+            assert_eq!(check_fields(entry, &shape, CATALOG_FIELDS, false), Ok(()));
+        }
         assert_eq!(
-            check_fields(&entry, &shape, &catalog_fields(), false),
+            shape_entry(&stack, &shape),
+            json!({ "slug": "ore-stack", "stackManifestHash": "h2" })
+        );
+        for page in [json!({ "results": [] }), json!({ "results": [stack] })] {
+            assert_eq!(check_fields(&page, &shape, CATALOG_FIELDS, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn an_explicit_list_is_checked_whatever_its_order() {
+        // The brief field list given explicitly is a caller's choice: on a
+        // program list it names keys no program carries, in either order.
+        let programs = json!([{ "installName": "ore", "programId": "Ore1" }]);
+        let mut reversed = brief_fields();
+        reversed.reverse();
+        for fields in [brief_fields(), reversed] {
+            let error = check_fields(&programs, &Shape::Fields(fields), PROGRAM_LIST_FIELDS, true)
+                .unwrap_err();
+            assert!(error.unknown.contains(&"kind".to_string()), "{error}");
+            assert!(
+                error.unknown.contains(&"delivery.status".to_string()),
+                "{error}"
+            );
+        }
+        // The preset itself is the tool's choice and is not checked.
+        assert_eq!(
+            check_fields(&programs, &brief(), PROGRAM_LIST_FIELDS, true),
             Ok(())
         );
-        let shape = Shape::Fields(parse_fields(&["slugg"]));
-        assert!(check_fields(&entry, &shape, &catalog_fields(), false).is_err());
+        assert!(!chosen_fields(&brief()));
+        assert!(chosen_fields(&Shape::Fields(brief_fields())));
     }
 
     #[test]

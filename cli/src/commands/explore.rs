@@ -3126,7 +3126,7 @@ fn catalog_slug(value: &str) -> Result<String> {
 /// server JSON and the text rendering.
 pub fn catalog_output_shape(fields: &[String], brief: bool) -> Option<catalog_view::Shape> {
     if brief {
-        return Some(catalog_view::Shape::Fields(catalog_view::brief_fields()));
+        return Some(catalog_view::brief());
     }
     let fields = catalog_view::parse_fields(fields);
     (!fields.is_empty()).then_some(catalog_view::Shape::Fields(fields))
@@ -3291,7 +3291,7 @@ pub fn catalog_search(
     if let Some(access) = signed_out_access(&client, catalog_view::is_empty_listing(&value)) {
         value["access"] = access;
     }
-    catalog_view::check_fields(&value, shape, &catalog_view::catalog_fields(), true)
+    catalog_view::check_fields(&value, shape, catalog_view::CATALOG_FIELDS, true)
         .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
     let full = *shape == catalog_view::Shape::Full;
     if json {
@@ -3349,7 +3349,7 @@ pub fn catalog_entry(
     if json || shape.is_some() {
         let value = match shape {
             Some(shape) => {
-                catalog_view::check_fields(&value, shape, &catalog_view::catalog_fields(), false)
+                catalog_view::check_fields(&value, shape, catalog_view::CATALOG_FIELDS, false)
                     .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
                 catalog_view::shape_entry(&value, shape)
             }
@@ -3798,8 +3798,8 @@ mod tests {
                 "delivery.status".into()
             ]))
         );
-        let Some(catalog_view::Shape::Fields(brief)) = catalog_output_shape(&[], true) else {
-            panic!("brief resolves to a field list");
+        let Some(catalog_view::Shape::Preset(brief)) = catalog_output_shape(&[], true) else {
+            panic!("brief resolves to the preset field list");
         };
         assert!(brief.contains(&"delivery.status".to_string()));
 

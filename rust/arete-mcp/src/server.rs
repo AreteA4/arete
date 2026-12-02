@@ -1177,22 +1177,22 @@ const STACK_LIST_BRIEF_FIELDS: &[&str] = &[
 
 /// The keys a stack of the stack list can carry, in the spelling the
 /// stack tools report.
-const STACK_LIST_FIELDS: &[&str] = &[
-    "name",
-    "description",
-    "subdomain",
-    "websocket_url",
-    "http_url",
-    "websocket_auth",
-    "http_auth",
-    "entities",
-    "visibility",
-    "serviceClass",
+const STACK_LIST_FIELDS: &catalog_view::FieldSchema = &[
+    ("name", catalog_view::FieldKind::Value),
+    ("description", catalog_view::FieldKind::Value),
+    ("subdomain", catalog_view::FieldKind::Value),
+    ("websocket_url", catalog_view::FieldKind::Value),
+    ("http_url", catalog_view::FieldKind::Value),
+    ("websocket_auth", catalog_view::FieldKind::Object),
+    ("http_auth", catalog_view::FieldKind::Object),
+    ("entities", catalog_view::FieldKind::Value),
+    ("visibility", catalog_view::FieldKind::Value),
+    ("serviceClass", catalog_view::FieldKind::Value),
 ];
 
 /// The default `explore_stacks` shape: [`STACK_LIST_BRIEF_FIELDS`].
 fn stack_list_brief() -> catalog_view::Shape {
-    catalog_view::Shape::Fields(
+    catalog_view::Shape::Preset(
         STACK_LIST_BRIEF_FIELDS
             .iter()
             .map(|field| field.to_string())
@@ -1221,9 +1221,7 @@ fn stack_list_body(body: String, shape: &catalog_view::Shape) -> Result<String, 
         return Ok(body);
     }
     let body = crate::registry::canonical_stack_list(body);
-    if *shape != stack_list_brief() {
-        check_fields(&body, shape, STACK_LIST_FIELDS, true)?;
-    }
+    check_fields(&body, shape, STACK_LIST_FIELDS, true)?;
     Ok(list_body(body, shape))
 }
 
@@ -1286,23 +1284,23 @@ const FIELDS_HINT: &str =
 fn check_fields(
     body: &str,
     shape: &catalog_view::Shape,
-    known: &[&str],
+    schema: &catalog_view::FieldSchema,
     search: bool,
 ) -> Result<(), McpError> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Ok(());
     };
-    check_value_fields(&value, shape, known, search)
+    check_value_fields(&value, shape, schema, search)
 }
 
 /// [`check_fields`] for a decoded response.
 fn check_value_fields(
     value: &serde_json::Value,
     shape: &catalog_view::Shape,
-    known: &[&str],
+    schema: &catalog_view::FieldSchema,
     search: bool,
 ) -> Result<(), McpError> {
-    catalog_view::check_fields(value, shape, known, search).map_err(|unknown| {
+    catalog_view::check_fields(value, shape, schema, search).map_err(|unknown| {
         McpError::invalid_params(
             format!("`fields`: {unknown}"),
             Some(serde_json::json!({
@@ -4022,7 +4020,7 @@ impl AreteMcp {
                 pages.push((kind, parse_descriptor(Ok(body))?));
             }
             let overview = catalog_view::merge_overview(&pages);
-            check_value_fields(&overview, &shape, &catalog_view::catalog_fields(), true)?;
+            check_value_fields(&overview, &shape, catalog_view::CATALOG_FIELDS, true)?;
             let hint = overview_hint(limit, overview.get("nextCursors").is_some());
             let text = serde_json::to_string(&search_value(&overview, &shape, Some(&hint)))
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -4044,7 +4042,7 @@ impl AreteMcp {
                     .await,
             )
             .await?;
-        check_fields(&body, &shape, &catalog_view::catalog_fields(), true)?;
+        check_fields(&body, &shape, catalog_view::CATALOG_FIELDS, true)?;
         self.discovery_result(search_body(body, &shape))
     }
 
@@ -5761,7 +5759,7 @@ impl AreteMcp {
         search: bool,
     ) -> Result<CallToolResult, McpError> {
         let body = self.registry_body(result).await?;
-        check_fields(&body, shape, &catalog_view::catalog_fields(), search)?;
+        check_fields(&body, shape, catalog_view::CATALOG_FIELDS, search)?;
         bounded_result(catalog_view::shape_body(body, shape, search))
     }
 
@@ -8497,11 +8495,23 @@ mod ergonomics_tests {
         let page =
             serde_json::json!({ "results": [{ "kind": "program", "slug": "ore" }] }).to_string();
         let shape = search_shape(Some(StringList::One("slug".into())), None);
-        assert!(check_fields(&page, &shape, &catalog_view::catalog_fields(), true).is_ok());
+        assert!(check_fields(&page, &shape, catalog_view::CATALOG_FIELDS, true).is_ok());
         let shape = search_shape(Some(StringList::One("slugg".into())), None);
-        assert!(check_fields(&page, &shape, &catalog_view::catalog_fields(), true).is_err());
+        assert!(check_fields(&page, &shape, catalog_view::CATALOG_FIELDS, true).is_err());
         // The default shapes are never checked, whatever the page holds.
         assert!(check_fields("[]", &search_shape(None, None), &[], true).is_ok());
+        // `explore_programs` checks the brief field list given explicitly,
+        // in preset order or not: programs carry no `kind`.
+        let programs =
+            serde_json::json!([{ "installName": "ore", "programId": "Ore1" }]).to_string();
+        let mut reversed = catalog_view::brief_fields();
+        reversed.reverse();
+        for fields in [catalog_view::brief_fields(), reversed] {
+            let shape = catalog_shape(Some(StringList::One(fields.join(","))), None);
+            let error = check_fields(&programs, &shape, catalog_view::PROGRAM_LIST_FIELDS, true)
+                .unwrap_err();
+            assert!(error.message.contains("`kind`"), "{}", error.message);
+        }
 
         let stacks = serde_json::json!([{ "name": "ore", "websocketUrl": "wss://ore",
             "websocketAuth": { "required": true } }])
