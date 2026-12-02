@@ -10,10 +10,15 @@
 //! changed. Dropped there, the change might still be made while the call's
 //! answer, the record of it, is lost; and a dev environment request cut off
 //! part way could be left half done. Code that is about to send such a
-//! request calls [`point_of_no_return`] first. From there the call runs to
-//! its end whatever is cancelled, under its own bounds (see
-//! [`crate::deadline`]), and only its reply is dropped. A cancellation read
-//! before that point still drops the call, so the change is never sent.
+//! request calls [`point_of_no_return`] first, once nothing is left to
+//! wait for but the send itself (a token it needs is minted before). From
+//! there the call runs to its end whatever is cancelled, under its own
+//! bounds (see [`crate::deadline`]), and only its reply is dropped. A
+//! cancellation read before that point still drops the call, so the change
+//! is never sent. The same goes for a change to the server's own state that
+//! must not be left half made: `subscribe` and `disconnect` mark their point
+//! at their first change to a stream connection (see
+//! [`crate::connections`]).
 //!
 //! The point is marked on the call's task: [`unless_cancelled`] polls the
 //! call, and before each poll looks for the cancellation, so a call that

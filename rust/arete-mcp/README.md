@@ -69,25 +69,27 @@ A cancelled request (`notifications/cancelled`) gives its place among those
 the cancellation is read: the requests it has in flight are dropped, their
 connections closed, and its task ends. A call that changes something is
 stopped that way only until it sends the change: a transaction submitted, a
-sandbox action, an execution prepared, a dev environment or account
-changed. Code about to send such a request marks the call's point of no
-return (`cancel::point_of_no_return`). Cancelled after that, the call runs
-to its own end under its existing time limits, so the change is never cut
-off from the call's record of it, and only its reply is dropped; a result
-it had already returned stays counted toward the 32 MiB until then. So
-request handlers are capped as well, at 1024: each request keeps a place
-under that cap until its handler stops, and until its reply is written or,
-once cancelled, dropped. A request past that cap is answered with the same
-`Server busy` error without being run, before more input is decoded. A
-cancelled call gives its place back as soon as it stops, so cancelling
-calls never piles up running handlers, or the tasks and memory they hold,
-and refusals wait on a stalled stdout rather than pile up. An id is free
-again once its request is answered; a cancelled request's id stays taken,
-and its bytes counted, until its handler has stopped and its reply is
+sandbox action, an execution prepared, a dev environment or account changed.
+Code about to send such a request marks the call's point of no return
+(`cancel::point_of_no_return`), after any token it needs is minted.
+`subscribe` and `disconnect` mark theirs at their first change to the stream
+connection, which they then finish without waiting on the network. Cancelled
+after that, the call runs to its own end under its existing time limits, so
+the change is never cut off from the call's record of it, and only its reply
+is dropped; a result it had already returned stays counted toward the 32 MiB
+until then. So request handlers are capped as well, at 1024: each request
+keeps a place under that cap until its handler stops, and until its reply is
+written or, once cancelled, dropped. A request past that cap is answered
+with the same `Server busy` error without being run, before more input is
+decoded. A cancelled call gives its place back as soon as it stops, so
+cancelling calls never piles up running handlers, or the tasks and memory
+they hold, and refusals wait on a stalled stdout rather than pile up. An id
+is free again once its request is answered; a cancelled request's id stays
+taken, and its bytes counted, until its handler has stopped and its reply is
 dropped (at once for a call that has sent no change), and a request
-repeating it is answered with `Duplicate request id` until then. A
-handler that panics is answered with an `Internal error` (`-32603`) and
-gives its place back.
+repeating it is answered with `Duplicate request id` until then. A handler
+that panics is answered with an `Internal error` (`-32603`) and gives its
+place back.
 
 Once stdin ends, the server goes on passing on the requests it holds for as
 long as stdout takes bytes. When stdout has taken none for 5 seconds,

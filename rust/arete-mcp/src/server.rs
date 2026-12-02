@@ -4293,12 +4293,14 @@ impl AreteMcp {
         &self,
         Parameters(args): Parameters<DisconnectArgs>,
     ) -> Result<CallToolResult, McpError> {
-        // ConnectionRegistry::disconnect removes the entry from the
-        // DashMap, then acquires the per-entry write lock to wait out any
-        // in-flight `subscribe` calls holding a read guard. Only after that
-        // is it safe to sweep the SubscriptionRegistry — otherwise a
-        // subscribe that was mid-flight could insert a new entry after our
-        // sweep and leave an orphan. See connections.rs module docs.
+        // ConnectionRegistry::disconnect acquires the per-entry write lock
+        // to wait out any in-flight `subscribe` calls holding a read guard,
+        // then removes the entry from the DashMap. Only after that is it
+        // safe to sweep the SubscriptionRegistry — otherwise a subscribe
+        // that was mid-flight could insert a new entry after our sweep and
+        // leave an orphan. Once it holds the lock the call is past its point
+        // of no return, and the sweep below does not yield. See
+        // connections.rs module docs.
         let entry = self.connections.disconnect(&args.connection_id).await;
         if entry.is_some() {
             self.subscriptions
@@ -4571,6 +4573,9 @@ impl AreteMcp {
         if let Some(snap) = args.with_snapshot {
             sub = sub.with_snapshot(snap);
         }
+        // Subscribing changes the connection's state before it returns the
+        // lease that undoes it, so from here the call runs to its end.
+        crate::cancel::point_of_no_return();
         let lease = conn.manager.subscribe(sub).await.map_err(|error| {
             McpError::internal_error(format!("failed to subscribe: {error}"), None)
         })?;
@@ -11896,6 +11901,10 @@ mod cancel_tests {
         let (base, api) = Hanging::start();
         let budget = Budget::new();
         let mut session = Session::open(server(&base), &budget).await;
+        // The tasks the session keeps, counted once it has settled: a
+        // request has been answered, and the task that answered it is gone.
+        session.assert_only_the_ping_is_answered(1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let tasks_before = alive_tasks();
         let calls = 100;
         for round in 1..=2u64 {

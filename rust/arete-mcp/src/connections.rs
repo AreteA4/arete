@@ -14,12 +14,22 @@
 //! Each entry carries a `tokio::sync::RwLock<bool>` (`alive`). The `subscribe`
 //! tool acquires a read guard on it for the entire insert-sub + dispatch
 //! window, after checking that the flag is still `true`. The `disconnect`
-//! tool (a) removes the entry from the DashMap so no new `get()` can find it,
-//! then (b) acquires the write lock — waiting for any in-flight subscribe
-//! read-guards to drop — then (c) flips the flag and only then sweeps stale
+//! tool (a) acquires the write lock — waiting for any in-flight subscribe
+//! read-guards to drop — then (b) flips the flag, removes the entry from the
+//! DashMap so no new `get()` can find it, and only then sweeps stale
 //! subscription entries. The effect is that a concurrent subscribe either
 //! finishes fully (and its subscription entry is later swept) or sees
 //! `!alive` and returns without inserting anything. No orphans possible.
+//!
+//! ## Cancellation
+//!
+//! A `disconnect` changes nothing until it holds the write lock, so one
+//! dropped while it waits for it (cancelled, or cut off by its deadline)
+//! leaves the connection open and registered, to be disconnected again.
+//! From the lock on it is past its point of no return
+//! ([`crate::cancel::point_of_no_return`]) and does not yield until the
+//! connection is stopped and its subscriptions swept. A `subscribe` marks
+//! its point just before it subscribes on the connection.
 
 use std::sync::Arc;
 
@@ -141,28 +151,35 @@ impl ConnectionRegistry {
     }
 
     /// Disconnect and remove a connection. Returns the dropped entry if the
-    /// id was present. The caller (MCP `disconnect` tool) is responsible for
+    /// id was present (and not disconnected meanwhile). The caller (MCP `disconnect` tool) is responsible for
     /// sweeping `SubscriptionRegistry` for this connection, which must happen
     /// **after** the `alive` write lock is acquired to wait out any in-flight
     /// `subscribe` calls — see the module-level race-safety note.
     pub async fn disconnect(&self, id: &str) -> Option<Arc<ConnectionEntry>> {
-        // Step 1: remove from the map so no new `get()` can find this entry.
-        // Any subscribe caller who already holds an Arc<ConnectionEntry> will
-        // still be able to reach `alive`, but new callers get a clean "unknown
-        // connection_id" error instead of racing us.
-        let (_, entry) = self.inner.remove(id)?;
+        let entry = self.get(id)?;
 
-        // Step 2: acquire the write lock. This blocks until every in-flight
-        // subscribe holding a read guard has released. Once we hold the
-        // write lock, we can safely set alive=false — any subscribe that
-        // wakes up next will see it and bail.
-        {
-            let mut alive = entry.alive.write().await;
-            *alive = false;
+        // Step 1: acquire the write lock. This blocks until every in-flight
+        // subscribe holding a read guard has released. Nothing has changed
+        // yet, so a call dropped while it waits here leaves the connection
+        // as it was.
+        let mut alive = entry.alive.write().await;
+        if !*alive {
+            // Another disconnect got here first.
+            return None;
         }
 
-        // Step 3: stop the underlying WebSocket. We still return the Arc so the
-        // caller can delay destruction until after the subscription sweep.
+        // Step 2: from here the call changes the connection, and runs to its
+        // end without yielding. Set alive=false (any subscribe that wakes up
+        // next will see it and bail), then remove the entry from the map so
+        // no new `get()` can find it.
+        crate::cancel::point_of_no_return();
+        *alive = false;
+        self.inner.remove(id);
+        drop(alive);
+
+        // Step 3: stop the underlying WebSocket (this only queues the
+        // command). We still return the Arc so the caller can delay
+        // destruction until after the subscription sweep.
         entry.manager.disconnect().await;
         Some(entry)
     }
@@ -302,6 +319,85 @@ mod tests {
         // Drain any subscribes that ran after the flag flip.
         for s in subs {
             s.await.unwrap();
+        }
+    }
+
+    /// A real connection, to a loopback WebSocket server that counts the
+    /// sockets it has seen closed.
+    mod cancel {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use futures_util::StreamExt;
+        use tokio::sync::Notify;
+
+        use super::super::ConnectionRegistry;
+
+        async fn stream_server() -> (String, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            let closed = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&closed);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let closed = Arc::clone(&counted);
+                    tokio::spawn(async move {
+                        if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                            while let Some(Ok(_)) = socket.next().await {}
+                        }
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            (url, closed)
+        }
+
+        /// A `disconnect` cancelled while it waits for an in-flight
+        /// subscribe changes nothing: the connection stays open and
+        /// registered, and a later `disconnect` closes it.
+        #[tokio::test]
+        async fn a_disconnect_cancelled_while_it_waits_on_the_lock_leaves_the_connection_whole() {
+            let (url, closed) = stream_server().await;
+            let registry = ConnectionRegistry::new();
+            let id = registry.connect_with(url, None, None).await.unwrap();
+            let entry = registry.get(&id).unwrap();
+            let subscribing = entry.alive.read().await;
+
+            let cancel = Arc::new(Notify::new());
+            let disconnect = tokio::spawn({
+                let (registry, id, cancel) = (registry.clone(), id.clone(), Arc::clone(&cancel));
+                async move {
+                    let call = registry.disconnect(&id);
+                    crate::cancel::unless_cancelled(cancel.notified(), call).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!disconnect.is_finished(), "disconnect waits on the lock");
+            cancel.notify_one();
+            let output = tokio::time::timeout(Duration::from_secs(1), disconnect)
+                .await
+                .expect("the cancelled disconnect stops at once")
+                .unwrap();
+            assert!(output.is_none());
+            drop(subscribing);
+
+            assert!(registry.get(&id).is_some(), "still registered");
+            assert!(*entry.alive.read().await, "still alive");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(closed.load(Ordering::SeqCst), 0, "the socket is still open");
+
+            assert!(registry.disconnect(&id).await.is_some());
+            assert!(registry.get(&id).is_none());
+            assert!(!*entry.alive.read().await);
+            for _ in 0..100 {
+                if closed.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(closed.load(Ordering::SeqCst), 1, "the socket closes");
+            assert!(registry.disconnect(&id).await.is_none());
         }
     }
 }
