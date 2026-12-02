@@ -485,11 +485,12 @@ pub fn whoami(json: bool) -> Result<()> {
 }
 
 /// A failed whoami request as an error written here: the operation, the API
-/// origin and the HTTP status, plus the problem's code, request id and retry
-/// fields when they are well formed. A gateway in front of a custom API URL
-/// can echo the request URL, and credentials in it, in its error body, so no
-/// server text is kept. A refusal stays an `ApiClientError`, so its exit
-/// code and the claim recovery still apply.
+/// origin and the HTTP status, plus the problem's retry fields, its code when
+/// it is a known auth error code, and a claim recovery action. A gateway in
+/// front of a custom API URL can echo the request URL, and credentials in it,
+/// anywhere in its error body, so no server text is kept: not the message,
+/// not an opaque request id, not an unknown code. A refusal stays an
+/// `ApiClientError`, so its exit code and the claim recovery still apply.
 fn whoami_request_error(error: anyhow::Error, operation: &str, api_url: &str) -> anyhow::Error {
     let origin = display_api_url(api_url);
     // A transport error names only the operation, the origin and an OS-level
@@ -503,13 +504,12 @@ fn whoami_request_error(error: anyhow::Error, operation: &str, api_url: &str) ->
              the API, run `a4 self update`, then retry."
         );
     };
-    let well_formed = |value: &String| {
-        value.len() <= 128
-            && value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
-    };
     let problem = &refusal.problem;
+    let code = problem
+        .code
+        .as_deref()
+        .and_then(arete_sdk::AuthErrorCode::from_wire)
+        .map(|code| code.as_wire().to_string());
     let action = problem
         .action
         .as_ref()
@@ -527,9 +527,9 @@ fn whoami_request_error(error: anyhow::Error, operation: &str, api_url: &str) ->
         problem: arete_sdk::ApiProblemV1 {
             schema_version: problem.schema_version,
             error: format!("The {operation} request to {origin} was refused"),
-            code: problem.code.clone().filter(well_formed),
+            code,
             retryable: problem.retryable,
-            request_id: problem.request_id.clone().filter(well_formed),
+            request_id: None,
             retry_after_seconds: problem.retry_after_seconds,
             usage: None,
             action,

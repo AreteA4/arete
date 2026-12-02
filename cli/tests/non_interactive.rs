@@ -496,17 +496,23 @@ fn auth_whoami_hint_keeps_an_explicit_api_url_that_selects_the_default() {
 fn auth_whoami_never_prints_a_gateway_error_that_echoes_the_api_url() {
     // The base path starts with `/api/` and the base URL has a query, so the
     // appended route lands in the query. The gateway echoes the request URL
-    // in a problem body (agent identity) and in a plain-text body (specs).
+    // and other secrets in every field of its problem bodies: the message,
+    // a request id, an extra field, and (for specs) an unknown code. Agent
+    // identity sends a known code in another case, which is kept in its
+    // canonical form.
     let gateway = mock_api(|path| {
         if path.contains("agents/me") {
             (
                 401,
-                r#"{"error":"Denied /api/SECRET?token=SECRET/api/agents/me","code":"unauthorized","requestId":"req-1","detail":"/api/SECRET"}"#,
+                r#"{"error":"Denied /api/SECRET?token=SECRET/api/agents/me","code":"Invalid-API-Key","requestId":"a4_sk_SECRETrequest","detail":"/api/SECRET"}"#,
             )
         } else if path.contains("/specs") {
-            (403, "Forbidden: /api/SECRET?token=SECRET/api/specs")
+            (
+                403,
+                r#"{"error":"Forbidden /api/SECRET","code":"tok-SECRET","requestId":"SECRET"}"#,
+            )
         } else {
-            (500, r#"{"error":"upstream /api/SECRET failed"}"#)
+            (500, "upstream /api/SECRET?token=SECRET failed")
         }
     });
     let api_url = format!("{gateway}/api/SECRET?token=SECRET");
@@ -530,22 +536,108 @@ fn auth_whoami_never_prints_a_gateway_error_that_echoes_the_api_url() {
             );
             assert!(
                 !all.contains("SECRET"),
-                "a4 {} printed the gateway's copy of the API URL",
+                "a4 {} printed the gateway's copy of a secret",
                 args.join(" ")
             );
             assert!(all.contains("was refused"), "a4 {}: {all}", args.join(" "));
             if profile == "agent" {
-                // A refusal keeps its exit code and well-formed problem fields.
+                // A refusal keeps its exit code and a known code.
                 assert_eq!(run.status.code(), Some(77), "{all}");
                 if flags.contains(&"--json") {
                     let problem: serde_json::Value =
                         serde_json::from_str(run.stdout.trim()).unwrap();
-                    assert_eq!(problem["code"], "unauthorized", "{problem}");
-                    assert_eq!(problem["requestId"], "req-1", "{problem}");
+                    assert_eq!(problem["code"], "invalid-api-key", "{problem}");
+                    assert!(problem.get("requestId").is_none(), "{problem}");
                 }
             }
         }
     }
+}
+
+/// Run `a4 <args>` with stdin, stdout and stderr on a pseudo-terminal, so
+/// the CLI takes its interactive paths. Linux only (`script` from
+/// util-linux); `None` when `script` is not installed.
+#[cfg(target_os = "linux")]
+fn a4_in_terminal(credentials: &str, args: &[&str], env: &[(&str, &str)]) -> Option<Run> {
+    if Command::new("script").arg("--version").output().is_err() {
+        return None;
+    }
+    let home = tempfile::tempdir().expect("tempdir");
+    let credentials_dir = home.path().join(".arete");
+    std::fs::create_dir_all(&credentials_dir).unwrap();
+    std::fs::write(credentials_dir.join("credentials.toml"), credentials).unwrap();
+    // `script -c` runs its command through a shell: quote every word.
+    let quote = |word: &str| format!("'{}'", word.replace('\'', r"'\''"));
+    let command = std::iter::once(env!("CARGO_BIN_EXE_a4"))
+        .chain(args.iter().copied())
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let template = a4(home.path());
+    let mut cmd = Command::new("script");
+    cmd.args(["-qec", &command, "/dev/null"]);
+    for (name, value) in template.get_envs() {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    cmd.env_remove("ARETE_API_URL")
+        .env_remove("ARETE_PROFILE")
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    Some(run_with_timeout(
+        cmd,
+        &format!("a4 {} (terminal)", args.join(" ")),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auth_whoami_claim_recovery_never_prints_a_gateway_error_that_echoes_the_api_url() {
+    // Agent identity is refused until the agent is claimed; creating the
+    // claim link then fails at a gateway that echoes the request URL.
+    let gateway = mock_api(|path| {
+        if path.contains("claim-links") {
+            (
+                500,
+                r#"{"error":"upstream /api/SECRET?token=SECRET failed","code":"tok-SECRET","requestId":"SECRET"}"#,
+            )
+        } else if path.contains("agents/me") {
+            (
+                403,
+                r#"{"error":"Claim required /api/SECRET","code":"agent-claim-required","action":{"type":"claim_agent","method":"POST","path":"/api/agents/me/claim-links","label":"SECRET"}}"#,
+            )
+        } else {
+            (404, r#"{"error":"Not found"}"#)
+        }
+    });
+    let api_url = format!("{gateway}/api/SECRET?token=SECRET");
+    let Some(run) = a4_in_terminal(
+        &format!("[profiles.agent.keys]\n\"{api_url}\" = \"a4_ak_synthetic-agent-key\"\n"),
+        &["--profile", "agent", "auth", "whoami"],
+        &[("ARETE_API_URL", &api_url)],
+    ) else {
+        eprintln!("skipped: `script` is not installed");
+        return;
+    };
+    let all = format!("{}{}", run.stdout, run.stderr);
+
+    // The claim recovery ran and failed, and kept its exit code.
+    assert!(
+        all.contains("Could not create a claim link (the API answered 500"),
+        "{all}"
+    );
+    assert_eq!(run.status.code(), Some(20), "{all}");
+    assert!(
+        !all.contains("SECRET"),
+        "the claim recovery printed the gateway's copy of a secret"
+    );
 }
 
 #[test]

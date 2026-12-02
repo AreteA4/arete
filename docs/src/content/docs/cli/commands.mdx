@@ -724,10 +724,11 @@ object on stdout:
 cannot be read or used is an error instead: whoami prints it on stderr, writes
 nothing on stdout and exits `1`. whoami never prints any part of the key. Its
 request errors are written by the CLI: the request, the API origin and the
-HTTP status, with the problem's `code` and `requestId` when they are well
-formed. They never repeat text from the server's error body, even with
-`--verbose`, because a gateway can echo the request URL and any credentials in
-it.
+HTTP status, with the problem's `code` when it is a known auth error code. They
+never repeat text from the server's error body, not even a request id, with or
+without `--verbose`, because a gateway can echo the request URL and any
+credentials in it. The same applies when a claim-required refusal is followed
+by a claim link that cannot be created.
 
 It shows the account's plan, its dev environment tier, the surfaces the
 account can use and, for each one it can't, the reason and how to unlock it.

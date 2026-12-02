@@ -1342,7 +1342,8 @@ fn main() {
                             eprintln!("The agent must not open or complete this link itself.");
                         }
                         Err(materialization_error) => eprintln!(
-                            "Could not create a claim link: {materialization_error}. Run `a4 auth claim-link`."
+                            "Could not create a claim link ({}). Run `a4 auth claim-link`.",
+                            claim_link_failure(&materialization_error)
                         ),
                     }
                 } else if has_claim_action {
@@ -1372,6 +1373,33 @@ fn main() {
             api_client::error_report(&e, api_client::verbose_api_errors())
         );
         process::exit(1);
+    }
+}
+
+/// Why the claim link that follows a claim-required refusal could not be
+/// created, written here. A gateway in front of a custom API URL can echo
+/// the request URL, and credentials in it, in its error body, so an API
+/// refusal or an unreadable response is named by status only.
+fn claim_link_failure(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<api_client::ApiClientError>() {
+        format!("the API answered {}", refusal.status)
+    } else if error
+        .downcast_ref::<api_client::ApiResponseError>()
+        .is_some()
+    {
+        "the API's response could not be read".to_string()
+    } else if let Some(transport) = error.downcast_ref::<api_client::ApiTransportError>() {
+        // The operation, the API origin and an OS-level cause.
+        transport
+            .to_string()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        // Written by the CLI, for example an unsafe claim URL.
+        error.to_string()
     }
 }
 
