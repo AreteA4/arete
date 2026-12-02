@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/arete-react-v0.62.1...arete-react-v0.63.0) (2026-12-02)
+
+
+### Miscellaneous Chores
+
+* **arete-react:** Synchronize arete versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @usearete/adapter-kit bumped from ^0.62.1 to ^0.63.0
+    * @usearete/sdk bumped from ^0.62.1 to ^0.63.0
+  * peerDependencies
+    * @usearete/adapter-kit bumped from ^0.62.1 to ^0.63.0
+    * @usearete/sdk bumped from ^0.62.1 to ^0.63.0
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/arete-react-v0.62.0...arete-react-v0.62.1) (2026-11-26)
 
 

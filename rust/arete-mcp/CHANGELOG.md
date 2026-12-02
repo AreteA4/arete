@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.63.0](https://github.com/AreteA4/arete/compare/arete-mcp-v0.62.1...arete-mcp-v0.63.0) (2026-12-02)
+
+
+### Bug Fixes
+
+* **cli,mcp:** show stack hosting status in a4 know protocol ([#601](https://github.com/AreteA4/arete/issues/601)) ([8c4b163](https://github.com/AreteA4/arete/commit/8c4b1632ecf51e781f24992d21acf8956dcd6b78))
+* **mcp:** bound every network-backed MCP tool call with a deadline ([#604](https://github.com/AreteA4/arete/issues/604)) ([548f1ee](https://github.com/AreteA4/arete/commit/548f1ee01e7e652b2bd581ccd240b56286a5b4f3))
+* **mcp:** cancelled calls to a slow tool can pile up running handlers without bound ([b4ea29a](https://github.com/AreteA4/arete/commit/b4ea29a16630085f8c612d11fbf98fb71a2edbb2))
+* **mcp:** cap running request handlers so cancelled calls cannot pile up ([c5483f3](https://github.com/AreteA4/arete/commit/c5483f33e001d29828dbc2e09c1d01571c1e2373))
+* **mcp:** keep stdio admissions through cancelled replies, handler panics and closing ([380168b](https://github.com/AreteA4/arete/commit/380168b31b1b33c50725d0d08ef143a0450e5602))
+* **mcp:** keep stdio admissions through cancelled replies, handler panics and closing ([c1c7f67](https://github.com/AreteA4/arete/commit/c1c7f677d2ade900648bc928c289d0940ae7e502))
+* **mcp:** let a4 mcp exit when stdin ends while nobody reads stdout ([415322a](https://github.com/AreteA4/arete/commit/415322ab98fd8c66b57041c3fbd5eb80ca0712de))
+* **mcp:** never resubmit after an unknown submit, and guard protocol_execute re-runs ([#608](https://github.com/AreteA4/arete/issues/608)) ([d7ce22b](https://github.com/AreteA4/arete/commit/d7ce22b687e41b10476f188a2606b6f8ef59a888))
+* **mcp:** refuse over-budget requests in the transport so refusals wait on stdout ([7faf5a0](https://github.com/AreteA4/arete/commit/7faf5a067610f3da432584d35f9253b5ad5e9f8c))
+* **mcp:** stop reading stdin while replies wait on a stalled stdout ([#603](https://github.com/AreteA4/arete/issues/603)) ([b619b08](https://github.com/AreteA4/arete/commit/b619b08ccb1f3f6b79122e91fcd6328301bad4aa))
+* **mcp:** support Content-Length framing on stdio alongside NDJSON ([#595](https://github.com/AreteA4/arete/issues/595)) ([1654f23](https://github.com/AreteA4/arete/commit/1654f23e4485b810d53d21d418574c8052ed1d82))
+* **sandbox:** drop stale Jupiter /build swap guidance from sandbox_invoke and say validate in rules help ([#600](https://github.com/AreteA4/arete/issues/600)) ([991eb68](https://github.com/AreteA4/arete/commit/991eb68171b819202b1bc940d1823372827961c1))
+* **sandbox:** make refusal hints correct on a first failure and say to deposit first when no obligation exists ([#602](https://github.com/AreteA4/arete/issues/602)) ([bad35dc](https://github.com/AreteA4/arete/commit/bad35dc0367baafd5a2a300932c462b7502a3b5c))
+
 ## [0.62.1](https://github.com/AreteA4/arete/compare/arete-mcp-v0.62.0...arete-mcp-v0.62.1) (2026-11-26)
 
 
