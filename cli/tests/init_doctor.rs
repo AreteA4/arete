@@ -609,6 +609,105 @@ fn agents_md_keeps_user_content_and_replaces_stale_blocks() {
     assert_eq!(content.matches("BEGIN:arete").count(), 1);
 }
 
+/// Fails when `content` mixes CRLF and LF line endings.
+fn assert_one_line_ending(content: &str) {
+    let crlf = content.matches("\r\n").count();
+    let lf = content.matches('\n').count();
+    assert!(crlf == 0 || crlf == lf, "mixed line endings: {content:?}");
+}
+
+/// The `AGENTS.md` line of the init report `doctor --fix --json` prints on
+/// stderr.
+fn agents_md_report_line(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|line| line.contains("AGENTS.md"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn init_writes_an_agents_md_block_doctor_accepts() {
+    for existing in [
+        None,
+        Some("# Mine\n\nNotes.\n"),
+        Some("# Mine\r\n\r\nNotes.\r\n"),
+    ] {
+        let sb = sandbox("empty", false);
+        if let Some(existing) = existing {
+            fs::write(sb.root.join("AGENTS.md"), existing).unwrap();
+        }
+        let args = ["init", "-y", "--json", "--no-mcp", "--no-skills"];
+        let (_, output) = a4_json(&sb, &args);
+        assert!(output.status.success(), "{existing:?}");
+        let (doctor, _) = a4_json(&sb, &["doctor", "--json"]);
+        assert_eq!(
+            checks(&doctor)["agents.agents-md"]["status"],
+            "ok",
+            "{existing:?}"
+        );
+        let content = read(&sb, "AGENTS.md");
+        assert_one_line_ending(&content);
+        let crlf = existing.is_some_and(|existing| existing.contains('\r'));
+        assert_eq!(content.contains('\r'), crlf, "{existing:?}");
+        let (report, _) = a4_json(&sb, &args);
+        assert_eq!(results(&report)["agents-md"]["status"], "unchanged");
+    }
+}
+
+#[test]
+fn doctor_fix_replaces_a_stale_agents_md_block() {
+    // The current token with an edited body, then an old token in a CRLF file.
+    let sb = sandbox("empty", false);
+    let (_, output) = a4_json(&sb, &["init", "-y", "--json", "--no-mcp", "--no-skills"]);
+    assert!(output.status.success());
+    let block = read(&sb, "AGENTS.md");
+    let edited = block.replace("## Arete", "## Arete (edited)");
+    let old = "# Mine\r\n\r\n<!-- BEGIN:arete v1 -->\r\nold\r\n<!-- END:arete -->\r\n";
+    for (stale, detail) in [
+        (
+            edited.as_str(),
+            "AGENTS.md block differs from the v2 block this a4 writes",
+        ),
+        (old, "AGENTS.md block is stale (v1)"),
+    ] {
+        fs::write(sb.root.join("AGENTS.md"), stale).unwrap();
+        let (doctor, _) = a4_json(&sb, &["doctor", "--json"]);
+        let c = checks(&doctor);
+        assert_eq!(c["agents.agents-md"]["status"], "warn");
+        assert_eq!(c["agents.agents-md"]["detail"], detail);
+        assert_eq!(c["agents.agents-md"]["fix"], "a4 doctor --fix");
+
+        let (doctor, output) = a4_json(&sb, &["doctor", "--fix", "--json"]);
+        assert!(agents_md_report_line(&output).contains("updated"));
+        assert_eq!(checks(&doctor)["agents.agents-md"]["status"], "ok");
+        let content = read(&sb, "AGENTS.md");
+        assert_one_line_ending(&content);
+        assert!(!content.contains("(edited)") && !content.contains("v1"));
+
+        let (doctor, output) = a4_json(&sb, &["doctor", "--fix", "--json"]);
+        assert_eq!(checks(&doctor)["agents.agents-md"]["status"], "ok");
+        assert!(!agents_md_report_line(&output).contains("updated"));
+        assert_eq!(read(&sb, "AGENTS.md"), content);
+    }
+}
+
+#[test]
+fn init_leaves_a_current_agents_md_block_alone() {
+    // A current LF block under CRLF text a user added: nothing to rewrite.
+    let sb = sandbox("empty", false);
+    let args = ["init", "-y", "--json", "--no-mcp", "--no-skills"];
+    let (_, output) = a4_json(&sb, &args);
+    assert!(output.status.success());
+    let content = format!("# Mine\r\n\r\n{}", read(&sb, "AGENTS.md"));
+    fs::write(sb.root.join("AGENTS.md"), &content).unwrap();
+    let (doctor, _) = a4_json(&sb, &["doctor", "--json"]);
+    assert_eq!(checks(&doctor)["agents.agents-md"]["status"], "ok");
+    let (report, _) = a4_json(&sb, &args);
+    assert_eq!(results(&report)["agents-md"]["status"], "unchanged");
+    assert_eq!(read(&sb, "AGENTS.md"), content);
+}
+
 #[test]
 fn existing_mcp_json_keeps_other_servers_and_order() {
     let sb = sandbox("mcp-json-existing", false);

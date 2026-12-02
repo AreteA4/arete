@@ -1237,6 +1237,10 @@ jobs:
       - name: Test relative protocol compiler paths
         run: cargo test --locked -p a4-cli --bin a4 commands::protocol_bin::tests
 
+      # A Windows checkout embeds the AGENTS.md block template with CRLF.
+      - name: Test the AGENTS.md block with a CRLF template
+        run: cargo test --locked -p a4-cli --bin a4 agents::agents_md::tests
+
       - name: Test install.ps1 signature verification (Windows PowerShell)
         shell: powershell
         run: ./scripts/test-install-ps1-verify.ps1

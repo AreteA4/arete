@@ -1,6 +1,7 @@
 //! Instruction files: the `AGENTS.md` managed block, the `CLAUDE.md`
 //! import line and the Gemini `context.fileName` setting.
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
@@ -19,7 +20,8 @@ pub const CLAUDE_IMPORT: &str = "@AGENTS.md";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockState {
     Missing,
-    /// Present with a different (or no) version token.
+    /// Present with a different (or no) version token, or with the current
+    /// token and lines that differ from the template.
     Stale(String),
     Current,
     /// A begin marker without a matching end marker (or vice versa); never
@@ -65,15 +67,64 @@ fn block_span(lines: &[&str]) -> Span {
     Span::Found(begin, end, token)
 }
 
+/// One line of a file: its text without the line ending, and the byte range
+/// of the whole line including the ending.
+struct Line<'a> {
+    text: &'a str,
+    range: Range<usize>,
+}
+
+/// Split `text` into lines. This is the one place line endings are handled:
+/// `\n` and `\r\n` both end a line and neither is part of a line's text, so
+/// a CRLF file or a CRLF copy of the template (a Windows checkout embeds the
+/// template with CRLF) compares equal to its LF form.
+fn split_lines(text: &str) -> Vec<Line<'_>> {
+    let mut start = 0;
+    text.split_inclusive('\n')
+        .map(|raw| {
+            let range = start..start + raw.len();
+            start = range.end;
+            let text = raw
+                .strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .unwrap_or(raw);
+            Line { text, range }
+        })
+        .collect()
+}
+
+fn line_texts(text: &str) -> Vec<&str> {
+    split_lines(text).iter().map(|line| line.text).collect()
+}
+
+/// The line ending `text` already uses: CRLF when its first line ends with
+/// CRLF, otherwise LF (also when it has no line break yet).
+fn line_ending(text: &str) -> &'static str {
+    match text.split_inclusive('\n').next() {
+        Some(first) if first.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// The block from `template`, every line ended with `eol`.
+fn render_block(template: &str, eol: &str) -> String {
+    let mut block = line_texts(template).join(eol);
+    block.push_str(eol);
+    block
+}
+
 /// Inspect `content` for the managed block.
 pub fn block_state(content: &str) -> BlockState {
-    let lines: Vec<&str> = content.lines().collect();
+    block_state_for(content, BLOCK)
+}
+
+fn block_state_for(content: &str, template: &str) -> BlockState {
+    let lines = line_texts(content);
     match block_span(&lines) {
         Span::Missing => BlockState::Missing,
         Span::Malformed(reason) => BlockState::Malformed(reason),
         Span::Found(begin, end, token) => {
-            let current: Vec<&str> = lines[begin..=end].to_vec();
-            if token == BLOCK_VERSION && current.join("\n") == BLOCK.trim_end_matches('\n') {
+            if token == BLOCK_VERSION && lines[begin..=end] == line_texts(template)[..] {
                 BlockState::Current
             } else {
                 BlockState::Stale(token)
@@ -83,31 +134,35 @@ pub fn block_state(content: &str) -> BlockState {
 }
 
 /// New `AGENTS.md` content: append the block (after a blank line) when the
-/// markers are missing, otherwise replace between the markers. Everything
-/// outside the markers is untouched. Errors when only one marker is present:
-/// appending a second block would leave conflicting instructions.
+/// markers are missing, otherwise replace the lines from the begin marker to
+/// the end marker. Bytes outside the markers are untouched, and the block uses
+/// the line ending the file already uses (LF for a new file). Errors when only
+/// one marker is present: appending a second block would leave conflicting
+/// instructions.
 pub fn upsert_block(existing: Option<&str>) -> anyhow::Result<String> {
-    let block = BLOCK.trim_end_matches('\n');
+    upsert_block_for(existing, BLOCK)
+}
+
+fn upsert_block_for(existing: Option<&str>, template: &str) -> anyhow::Result<String> {
     let Some(existing) = existing else {
-        return Ok(format!("{block}\n"));
+        return Ok(render_block(template, "\n"));
     };
-    let lines: Vec<&str> = existing.lines().collect();
-    match block_span(&lines) {
+    let eol = line_ending(existing);
+    let block = render_block(template, eol);
+    let lines = split_lines(existing);
+    let texts: Vec<&str> = lines.iter().map(|line| line.text).collect();
+    match block_span(&texts) {
         Span::Found(begin, end, _) => {
-            let mut out: Vec<&str> = Vec::with_capacity(lines.len());
-            out.extend_from_slice(&lines[..begin]);
-            out.extend(block.lines());
-            out.extend_from_slice(&lines[end + 1..]);
-            let mut text = out.join("\n");
-            text.push('\n');
-            Ok(text)
+            let before = &existing[..lines[begin].range.start];
+            let after = &existing[lines[end].range.end..];
+            Ok(format!("{before}{block}{after}"))
         }
         Span::Missing => {
             let body = existing.trim_end_matches(['\n', '\r']);
             if body.trim().is_empty() {
-                Ok(format!("{block}\n"))
+                Ok(block)
             } else {
-                Ok(format!("{body}\n\n{block}\n"))
+                Ok(format!("{body}{eol}{eol}{block}"))
             }
         }
         Span::Malformed(reason) => {
@@ -216,7 +271,11 @@ fn write_with(
 /// Writer: `AGENTS.md` managed block (`agents-md`).
 pub fn write_agents_md(env: &Env, dry_run: bool) -> ItemResult {
     write_with(env, "agents-md", agents_md_path(env), dry_run, |existing| {
-        upsert_block(existing).map(Some)
+        match existing {
+            // A current block is left alone, so the outcome is "unchanged".
+            Some(content) if block_state(content) == BlockState::Current => Ok(None),
+            _ => upsert_block(existing).map(Some),
+        }
     })
 }
 
@@ -242,38 +301,108 @@ pub fn write_gemini_context(env: &Env, dry_run: bool) -> ItemResult {
 mod tests {
     use super::*;
 
+    /// The block as a new file gets it: LF, whatever line ending the
+    /// checkout gave the template.
+    fn lf_block() -> String {
+        render_block(BLOCK, "\n")
+    }
+
+    fn crlf(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    }
+
     #[test]
     fn template_has_markers_and_version() {
-        assert!(BLOCK.starts_with("<!-- BEGIN:arete v2 -->\n"));
-        assert!(BLOCK.ends_with("<!-- END:arete -->\n"));
+        let lines = line_texts(BLOCK);
+        assert_eq!(lines.first(), Some(&"<!-- BEGIN:arete v2 -->"));
+        assert_eq!(lines.last(), Some(&"<!-- END:arete -->"));
+        assert!(BLOCK.ends_with('\n'));
         assert_eq!(block_state(BLOCK), BlockState::Current);
+        assert_eq!(block_state(&lf_block()), BlockState::Current);
+    }
+
+    #[test]
+    fn crlf_template_writes_a_block_that_reads_as_current() {
+        // A Windows checkout converts the template to CRLF before
+        // `include_str!` embeds it.
+        let template = crlf(BLOCK);
+        let written = upsert_block_for(None, &template).unwrap();
+        assert_eq!(written, lf_block());
+        assert_eq!(block_state_for(&written, &template), BlockState::Current);
+        assert_eq!(
+            upsert_block_for(Some(&written), &template).unwrap(),
+            written
+        );
+        // A file a CRLF build wrote earlier is current too, and a rewrite
+        // keeps it CRLF throughout.
+        assert_eq!(block_state_for(&template, &template), BlockState::Current);
+        assert_eq!(block_state_for(&template, BLOCK), BlockState::Current);
+        assert_eq!(
+            upsert_block_for(Some(&template), &template).unwrap(),
+            template
+        );
+    }
+
+    #[test]
+    fn crlf_file_keeps_crlf() {
+        let user = "# Mine\r\n\r\nNotes.\r\n";
+        let updated = upsert_block(Some(user)).unwrap();
+        assert_eq!(
+            updated,
+            format!("# Mine\r\n\r\nNotes.\r\n\r\n{}", crlf(BLOCK))
+        );
+        assert_eq!(
+            updated.matches('\n').count(),
+            updated.matches("\r\n").count()
+        );
+        assert_eq!(block_state(&updated), BlockState::Current);
+        assert_eq!(upsert_block(Some(&updated)).unwrap(), updated);
+
+        let stale = "above\r\n<!-- BEGIN:arete v0 -->\r\nold\r\n<!-- END:arete -->\r\nbelow\r\n";
+        assert_eq!(block_state(stale), BlockState::Stale("v0".into()));
+        let updated = upsert_block(Some(stale)).unwrap();
+        assert_eq!(updated, format!("above\r\n{}below\r\n", crlf(BLOCK)));
+        assert_eq!(block_state(&updated), BlockState::Current);
     }
 
     #[test]
     fn missing_block_is_appended_after_a_blank_line() {
-        assert_eq!(upsert_block(None).unwrap(), BLOCK);
-        assert_eq!(upsert_block(Some("")).unwrap(), BLOCK);
+        let block = lf_block();
+        assert_eq!(upsert_block(None).unwrap(), block);
+        assert_eq!(upsert_block(Some("")).unwrap(), block);
         let user = "# My project\n\nSome notes.\n";
         let updated = upsert_block(Some(user)).unwrap();
-        assert_eq!(updated, format!("# My project\n\nSome notes.\n\n{BLOCK}"));
+        assert_eq!(updated, format!("# My project\n\nSome notes.\n\n{block}"));
         assert_eq!(block_state(&updated), BlockState::Current);
         // Idempotent.
         assert_eq!(upsert_block(Some(&updated)).unwrap(), updated);
         // Missing trailing newline is normalised to exactly one blank line.
-        assert_eq!(upsert_block(Some("x")).unwrap(), format!("x\n\n{BLOCK}"));
+        assert_eq!(upsert_block(Some("x")).unwrap(), format!("x\n\n{block}"));
     }
 
     #[test]
     fn stale_block_is_replaced_and_surroundings_kept() {
+        let block = lf_block();
         let stale = "above\n\n<!-- BEGIN:arete v0 -->\nold stuff\n<!-- END:arete -->\n\nbelow\n";
         assert_eq!(block_state(stale), BlockState::Stale("v0".into()));
         let updated = upsert_block(Some(stale)).unwrap();
-        assert_eq!(updated, format!("above\n\n{BLOCK}\nbelow\n"));
+        assert_eq!(updated, format!("above\n\n{block}\nbelow\n"));
         assert_eq!(block_state(&updated), BlockState::Current);
         // Same token but edited body counts as stale and is restored.
-        let edited = BLOCK.replace("## Arete", "## Arete (edited)");
-        assert!(matches!(block_state(&edited), BlockState::Stale(_)));
-        assert_eq!(upsert_block(Some(&edited)).unwrap(), BLOCK);
+        let edited = block.replace("## Arete", "## Arete (edited)");
+        assert_eq!(block_state(&edited), BlockState::Stale("v2".into()));
+        assert_eq!(upsert_block(Some(&edited)).unwrap(), block);
+    }
+
+    #[test]
+    fn bytes_outside_the_markers_are_untouched() {
+        // Mixed line endings and a missing final newline outside the block
+        // stay exactly as they were.
+        let before = "a\r\nb\n";
+        let after = "c\r\nd";
+        let stale = format!("{before}<!-- BEGIN:arete v1 -->\nold\n<!-- END:arete -->\n{after}");
+        let updated = upsert_block(Some(&stale)).unwrap();
+        assert_eq!(updated, format!("{before}{}{after}", crlf(BLOCK)));
     }
 
     #[test]
