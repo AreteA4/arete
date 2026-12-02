@@ -893,7 +893,8 @@ and, when `nextCursor` is present, the next page. `--full` JSON is the server
 response unchanged (without `live` and `related`); when it runs past 20,000
 characters, a note on stderr suggests a `--fields` list instead. `--fields`
 takes top-level keys or dotted paths (`delivery.status`) and applies to each
-search result or to a single entry.
+search result or to a single entry. A name no result can carry is an error
+that lists the valid names and exits 1; a key only some results carry is not.
 `--fields`, `--brief` and `--summary` imply `--json`. Shaping happens in the
 CLI, so it works against any server.
 
@@ -1164,7 +1165,7 @@ a4 know concepts --full     # with descriptions, synonyms and related concepts
 | `--concept <slug>`   | Filter by concept slug (see `a4 know concepts`)              |
 | `--category <slug>`  | Filter by category slug (see `a4 know concepts`)             |
 | `--limit <n>`        | Maximum number of results (default 10)                       |
-| `--full`             | Every field per result (`score`, `coverage_via`)             |
+| `--full`             | Every field per result (`score`, `coverageVia`)              |
 | `--fields <a,b.c>`   | JSON with only these keys (or dotted paths) per result       |
 | `--brief`            | JSON with only slug, type, name, protocol, summary, coverage |
 
@@ -1172,7 +1173,9 @@ At least one of `--query`, `--concept`, or `--category` is required.
 Results keep `type`, `slug`, `name`, `protocol`, `summary` and `coverage` by
 default, in human and `--json` output; brief JSON adds a top-level `hint`
 naming `--full`, `--fields` and, when a page is full, a higher `--limit`.
-`--fields` and `--brief` imply `--json`. `a4 know concepts` lists slugs and
+`--fields` and `--brief` imply `--json`. `--fields coverage_via` selects
+`coverageVia`, and a name no result can carry exits 1 with an error that
+lists the valid names. `a4 know concepts` lists slugs and
 names; `--full` adds descriptions, synonyms and related concepts.
 
 **`program` options:**

@@ -534,8 +534,20 @@ pub fn list_programs(json: bool, shape: &catalog_view::Shape) -> Result<()> {
             programs,
         })?;
         if !full {
+            catalog_view::check_fields(
+                &output["programs"],
+                shape,
+                catalog_view::PROGRAM_LIST_FIELDS,
+                true,
+            )
+            .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
             output["programs"] = catalog_view::shape_search(&output["programs"], shape);
-            output = catalog_view::with_hint(output, PROGRAM_LIST_BRIEF_HINT);
+            let hint = if catalog_view::chosen_fields(shape) {
+                FIELDS_HINT
+            } else {
+                PROGRAM_LIST_BRIEF_HINT
+            };
+            output = catalog_view::with_hint(output, hint);
         }
         if let Some(access) = access {
             output["access"] = access;
@@ -3146,6 +3158,9 @@ const CATALOG_BRIEF_HINT: &str = "Showing brief fields; use --full for every fie
      (concepts, score, identity hashes) or --json --fields a,b to choose keys. \
      `a4 explore catalog <kind> <slug>` shows one complete entry.";
 
+/// The hint for a page shaped by `--fields`, in place of the brief one.
+const FIELDS_HINT: &str = "Showing the fields --fields chose; use --full for every field.";
+
 /// The `hint` for one search page: how to see more fields (unless `--full`),
 /// how to fetch the next page, and, for the unfiltered overview, how to
 /// narrow it.
@@ -3164,7 +3179,11 @@ fn catalog_search_hint(
         parts.push(overview.to_string());
     }
     if *shape != catalog_view::Shape::Full {
-        parts.push(CATALOG_BRIEF_HINT.to_string());
+        parts.push(if catalog_view::chosen_fields(shape) {
+            FIELDS_HINT.to_string()
+        } else {
+            CATALOG_BRIEF_HINT.to_string()
+        });
         if catalog_view::has_stacks(value) {
             parts.push(format!(
                 "{} --mode subscribe returns only live stacks.",
@@ -3272,6 +3291,8 @@ pub fn catalog_search(
     if let Some(access) = signed_out_access(&client, catalog_view::is_empty_listing(&value)) {
         value["access"] = access;
     }
+    catalog_view::check_fields(&value, shape, &catalog_view::catalog_fields(), true)
+        .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
     let full = *shape == catalog_view::Shape::Full;
     if json {
         let mut shaped = catalog_view::shape_search(&value, shape);
@@ -3327,7 +3348,11 @@ pub fn catalog_entry(
     })?;
     if json || shape.is_some() {
         let value = match shape {
-            Some(shape) => catalog_view::shape_entry(&value, shape),
+            Some(shape) => {
+                catalog_view::check_fields(&value, shape, &catalog_view::catalog_fields(), false)
+                    .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
+                catalog_view::shape_entry(&value, shape)
+            }
             None => value,
         };
         println!("{}", serde_json::to_string_pretty(&value)?);

@@ -36,16 +36,20 @@ const SECTIONS: [&str; 4] = ["summary", "instructions", "accounts", "surface"];
 // ============================================================================
 
 const SEARCH_BRIEF_HINT: &str = "Showing brief fields; use --full for every field \
-     (score, coverage_via) or --fields a,b to choose keys.";
+     (score, coverageVia) or --fields a,b to choose keys.";
+
+const SEARCH_FIELDS_HINT: &str = "Showing the fields --fields chose; use --full for every field.";
 
 const VOCABULARY_BRIEF_HINT: &str =
     "Showing slugs and names; use --full for descriptions, synonyms and related concepts.";
 
 /// The `hint` for a knowledge search page. There is no cursor, so a page
 /// cut at the limit says to raise it.
-fn search_hint(value: &Value, full: bool, limit: usize) -> Option<String> {
+fn search_hint(value: &Value, shape: &catalog_view::Shape, limit: usize) -> Option<String> {
     let mut parts = Vec::new();
-    if !full {
+    if catalog_view::chosen_fields(shape) {
+        parts.push(SEARCH_FIELDS_HINT.to_string());
+    } else if *shape != catalog_view::Shape::Full {
         parts.push(SEARCH_BRIEF_HINT.to_string());
     }
     if catalog_view::may_have_more(value, limit) {
@@ -82,8 +86,10 @@ pub fn search(
 
     let limit = limit.unwrap_or(catalog_view::DEFAULT_SEARCH_LIMIT);
     let value = ApiClient::new()?.knowledge_search(query, concept, category, Some(limit))?;
+    catalog_view::check_fields(&value, shape, catalog_view::KNOWLEDGE_RESULT_FIELDS, true)
+        .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
     let full = *shape == catalog_view::Shape::Full;
-    let hint = search_hint(&value, full, limit);
+    let hint = search_hint(&value, shape, limit);
     if json {
         // --full JSON is the response as sent, without a hint.
         if full {
@@ -966,17 +972,59 @@ mod tests {
     #[test]
     fn search_hint_names_full_fields_and_a_cut_page() {
         let fixture = search_fixture();
-        let hint = search_hint(&fixture, false, 10).unwrap();
+        let full = catalog_view::Shape::Full;
+        let hint = search_hint(&fixture, &catalog_view::brief(), 10).unwrap();
         assert!(
-            hint.contains("--full") && !hint.contains("--limit"),
+            hint.starts_with("Showing brief fields")
+                && hint.contains("(score, coverageVia)")
+                && !hint.contains("--limit"),
             "{hint}"
         );
-        let hint = search_hint(&fixture, true, 1).unwrap();
+        let hint = search_hint(&fixture, &full, 1).unwrap();
         assert!(
             !hint.contains("--full") && hint.contains("--limit above 1"),
             "{hint}"
         );
-        assert!(search_hint(&fixture, true, 10).is_none());
+        assert!(search_hint(&fixture, &full, 10).is_none());
+        // Fields chosen with --fields are not the brief set.
+        let chosen = catalog_view::Shape::Fields(vec!["slug".into()]);
+        let hint = search_hint(&fixture, &chosen, 10).unwrap();
+        assert!(!hint.contains("brief"), "{hint}");
+        assert!(hint.contains("--fields chose"), "{hint}");
+    }
+
+    #[test]
+    fn search_fields_take_either_coverage_via_spelling_and_refuse_unknown_names() {
+        let page = json!({ "results": [{
+            "type": "protocol",
+            "slug": "meteora-damm",
+            "coverage": { "read": true },
+            "coverageVia": [{ "kind": "stack", "slug": "meteora-damm", "subscribe": true }],
+            "score": 4.5,
+        }] });
+        let shaped = |fields: &str| {
+            let shape = crate::commands::explore::catalog_list_shape(&[fields.into()], false);
+            catalog_view::check_fields(&page, &shape, catalog_view::KNOWLEDGE_RESULT_FIELDS, true)
+                .map(|()| catalog_view::shape_search(&page, &shape))
+        };
+        let camel = shaped("slug,coverageVia").unwrap();
+        assert_eq!(
+            camel["results"][0]["coverageVia"],
+            page["results"][0]["coverageVia"]
+        );
+        assert_eq!(shaped("slug,coverage_via").unwrap(), camel);
+        // A key the brief set names but this page lacks is still valid.
+        assert!(shaped("slug,name").is_ok());
+        let error = shaped("slug,typo").unwrap_err().to_string();
+        assert!(
+            error.starts_with("unknown field `typo`; valid fields: "),
+            "{error}"
+        );
+        assert!(error.contains("`coverageVia`"), "{error}");
+        assert!(
+            error.contains("`coverage_via` selects `coverageVia`"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -758,7 +758,8 @@ enum KnowCommands {
         limit: Option<usize>,
 
         /// Keep only these fields of each result (top-level keys or dotted paths like
-        /// `coverage.read`); implies --json
+        /// `coverage.read`; `coverage_via` selects `coverageVia`); a name no result
+        /// carries is an error that lists the valid ones; implies --json
         #[arg(
             long,
             value_name = "FIELDS",
@@ -772,7 +773,7 @@ enum KnowCommands {
         #[arg(long)]
         brief: bool,
 
-        /// Every field of each result (score, coverage_via) instead of the brief default
+        /// Every field of each result (score, coverageVia) instead of the brief default
         #[arg(long, conflicts_with_all = ["brief", "fields"])]
         full: bool,
     },

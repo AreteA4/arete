@@ -4,7 +4,10 @@
 //! that an agent rarely needs while choosing what to install. These helpers
 //! trim a response to a compact form or to an explicit field list. They work
 //! on the decoded JSON, so they apply to any server version: unknown keys are
-//! passed through by [`compact`] and silently skipped by [`project`].
+//! passed through by [`compact`] and skipped by [`project`]. A field list a
+//! caller chose is checked first by [`check_fields`]: a name no result can
+//! carry is an error, and `coverage_via` selects `coverageVia`
+//! ([`FIELD_ALIASES`]).
 //!
 //! Shared by the MCP tools (`search_catalog`, `get_catalog_entry`,
 //! `list_catalog_vocabulary`, `list_concepts`, `explore_programs`) and the
@@ -400,9 +403,215 @@ impl Shape {
     }
 }
 
-/// Split comma-separated field lists into trimmed, de-duplicated paths.
+/// Spellings a field list accepts for a key the server returns under
+/// another name: (accepted, returned). Each segment of a path is resolved.
+pub const FIELD_ALIASES: &[(&str, &str)] = &[("coverage_via", "coverageVia")];
+
+/// The keys a knowledge search result can carry. `full` adds `score` and
+/// `coverageVia` to the brief set.
+pub const KNOWLEDGE_RESULT_FIELDS: &[&str] = &[
+    "type",
+    "slug",
+    "name",
+    "protocol",
+    "summary",
+    "coverage",
+    "coverageVia",
+    "score",
+    "related",
+];
+
+/// The keys a catalog entry or search result can carry beyond
+/// [`BRIEF_FIELDS`]: what `full` adds.
+pub const CATALOG_EXTRA_FIELDS: &[&str] = &[
+    "concepts",
+    "score",
+    "knowledge",
+    "capabilities",
+    "delivery",
+    "programIds",
+    "releaseNotes",
+    "deprecation",
+    "packageReleaseHash",
+    "bundleHash",
+    "setHash",
+];
+
+/// The keys an installable program of the program list carries.
+pub const PROGRAM_LIST_FIELDS: &[&str] = &[
+    "installName",
+    "displayName",
+    "programId",
+    "programReleaseHash",
+    "programSpecHash",
+    "sdkTargets",
+];
+
+/// The keys a catalog entry or search result can carry: [`BRIEF_FIELDS`]
+/// and [`CATALOG_EXTRA_FIELDS`].
+pub fn catalog_fields() -> Vec<&'static str> {
+    BRIEF_FIELDS
+        .iter()
+        .chain(CATALOG_EXTRA_FIELDS)
+        .copied()
+        .collect()
+}
+
+/// `key` of `value`, or the same key under a spelling [`FIELD_ALIASES`]
+/// accepts for it, for a server that sends that spelling.
+fn field_value<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).or_else(|| {
+        FIELD_ALIASES
+            .iter()
+            .filter(|(_, returned)| *returned == key)
+            .find_map(|(accepted, _)| value.get(*accepted))
+    })
+}
+
+/// Split comma-separated field lists into trimmed, de-duplicated paths,
+/// each segment in the spelling the server returns ([`FIELD_ALIASES`]).
 pub fn parse_fields<S: AsRef<str>>(values: &[S]) -> Vec<String> {
-    crate::descriptor::split_list(values)
+    let mut out: Vec<String> = Vec::new();
+    for field in crate::descriptor::split_list(values) {
+        let field = field
+            .split('.')
+            .map(|segment| {
+                FIELD_ALIASES
+                    .iter()
+                    .find(|(accepted, _)| *accepted == segment)
+                    .map_or(segment, |(_, returned)| returned)
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        if !out.contains(&field) {
+            out.push(field);
+        }
+    }
+    out
+}
+
+/// Field names no result can carry, and the names that are valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownFields {
+    pub unknown: Vec<String>,
+    pub valid: Vec<String>,
+}
+
+impl std::fmt::Display for UnknownFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let quoted = |names: &[String]| {
+            names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let noun = if self.unknown.len() == 1 {
+            "field"
+        } else {
+            "fields"
+        };
+        write!(
+            f,
+            "unknown {noun} {}; valid fields: {}.",
+            quoted(&self.unknown),
+            quoted(&self.valid)
+        )?;
+        for (accepted, returned) in FIELD_ALIASES {
+            if self.valid.iter().any(|name| name == returned) {
+                write!(f, " `{accepted}` selects `{returned}`.")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownFields {}
+
+/// The results of a response as [`shape_search`] or [`shape_entry`] sees
+/// them, with the derived keys added.
+fn shaped_rows(value: &Value, search: bool) -> Vec<Value> {
+    if !search {
+        return vec![annotate_entry(value)];
+    }
+    match value {
+        Value::Object(map) => match map.get("results") {
+            Some(Value::Array(results)) => annotate_results(results),
+            _ => Vec::new(),
+        },
+        Value::Array(items) => annotate_results(items),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `field` can select anything from results like `rows`. A
+/// top-level key can when some result carries it or `known` lists it. A
+/// dotted path can when some result reaches it, or when its first key is
+/// an object on some result (the nested key may be optional), or when no
+/// result carries its first key and `known` lists that key. A path inside
+/// a value that is never an object (`modes.0`, `coverageVia.kind`) cannot.
+fn selectable(field: &str, rows: &[Value], known: &[&str]) -> bool {
+    let reaches = |path: &str| {
+        rows.iter().any(|row| {
+            path.split('.')
+                .try_fold(row, |current, segment| field_value(current, segment))
+                .is_some()
+        })
+    };
+    let Some((first, _)) = field.split_once('.') else {
+        return known.contains(&field) || reaches(field);
+    };
+    if reaches(field)
+        || rows
+            .iter()
+            .any(|row| field_value(row, first).is_some_and(Value::is_object))
+    {
+        return true;
+    }
+    known.contains(&first) && !reaches(first)
+}
+
+/// Check the field list of `shape` against `value`: a name is unknown when
+/// no result can carry it (see [`selectable`]). A key `known` lists but no
+/// result carries is not an error, and neither is a key the server added:
+/// every key of every result counts. Only a list the caller chose is
+/// checked, not the brief preset or another shape. `search` says whether
+/// `value` is a page of results (or a bare list) rather than one entry.
+pub fn check_fields(
+    value: &Value,
+    shape: &Shape,
+    known: &[&str],
+    search: bool,
+) -> Result<(), UnknownFields> {
+    let Shape::Fields(fields) = shape else {
+        return Ok(());
+    };
+    if !chosen_fields(shape) {
+        return Ok(());
+    }
+    let rows = shaped_rows(value, search);
+    let unknown: Vec<String> = fields
+        .iter()
+        .filter(|field| !selectable(field, &rows, known))
+        .cloned()
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let mut valid: Vec<String> = known.iter().map(|name| name.to_string()).collect();
+    for row in &rows {
+        if let Value::Object(map) = row {
+            valid.extend(map.keys().cloned());
+        }
+    }
+    valid.sort();
+    valid.dedup();
+    Err(UnknownFields { unknown, valid })
+}
+
+/// Whether `shape` is a field list the caller chose, not the brief preset.
+pub fn chosen_fields(shape: &Shape) -> bool {
+    matches!(shape, Shape::Fields(_)) && *shape != brief()
 }
 
 /// The brief preset as owned paths.
@@ -437,20 +646,20 @@ pub fn compact(value: &Value) -> Value {
 /// under the same nesting (`delivery.status` -> `{"delivery":{"status":..}}`).
 /// Non-object entries are returned unchanged.
 pub fn project(value: &Value, fields: &[String]) -> Value {
-    let Value::Object(source) = value else {
+    if !value.is_object() {
         return value.clone();
-    };
+    }
     let mut out = Map::new();
     for field in fields {
         let segments: Vec<&str> = field.split('.').filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
             continue;
         }
-        let mut current = source;
+        let mut current = value;
         let mut found = None;
         for (index, segment) in segments.iter().enumerate() {
-            match current.get(*segment) {
-                Some(Value::Object(next)) if index + 1 < segments.len() => current = next,
+            match field_value(current, segment) {
+                Some(next @ Value::Object(_)) if index + 1 < segments.len() => current = next,
                 Some(leaf) if index + 1 == segments.len() => found = Some(leaf.clone()),
                 _ => break,
             }
@@ -707,6 +916,93 @@ mod tests {
         assert!(!first.contains_key("capabilities"));
 
         assert_eq!(shape_search(&body, &Shape::Full), body);
+    }
+
+    #[test]
+    fn coverage_via_selects_coverage_via_in_either_spelling() {
+        assert_eq!(
+            parse_fields(&["slug,coverage_via", "coverageVia"]),
+            vec!["slug", "coverageVia"]
+        );
+        let via = json!([{ "kind": "stack", "slug": "meteora-damm" }]);
+        let want = json!({ "slug": "m", "coverageVia": via.clone() });
+        let fields = parse_fields(&["slug,coverage_via"]);
+        // Whichever spelling the server sends, the camelCase key comes back.
+        for key in ["coverageVia", "coverage_via"] {
+            let mut row = json!({ "slug": "m", "score": 1.0 });
+            row[key] = via.clone();
+            assert_eq!(project(&row, &fields), want, "{key}");
+            let page = json!({ "results": [row] });
+            let shape = Shape::Fields(fields.clone());
+            assert_eq!(
+                check_fields(&page, &shape, KNOWLEDGE_RESULT_FIELDS, true),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_no_result_can_carry_is_refused_with_the_valid_names() {
+        let page = json!({ "results": [
+            { "type": "protocol", "slug": "a", "coverage": { "read": true },
+              "coverageVia": [], "modes": ["read"], "serverAdded": 1 },
+            { "type": "program", "slug": "b" },
+        ] });
+        let check = |fields: &[&str]| {
+            check_fields(
+                &page,
+                &Shape::Fields(parse_fields(fields)),
+                KNOWLEDGE_RESULT_FIELDS,
+                true,
+            )
+        };
+        // On one result only, listed but on none, added by the server, a
+        // path into an object (present or not): all selectable.
+        for ok in [
+            "coverage",
+            "score",
+            "serverAdded",
+            "coverage.read",
+            "coverage.later",
+        ] {
+            assert_eq!(check(&[ok]), Ok(()), "{ok}");
+        }
+        let error = check(&["slug,typo,modes.0"]).unwrap_err();
+        assert_eq!(error.unknown, vec!["typo", "modes.0"]);
+        assert!(error.valid.contains(&"coverageVia".to_string()));
+        assert!(error.valid.contains(&"serverAdded".to_string()));
+        assert!(error.valid.contains(&"score".to_string()));
+        let message = error.to_string();
+        assert!(
+            message.starts_with("unknown fields `typo`, `modes.0`; valid fields: "),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("`coverage_via` selects `coverageVia`."),
+            "{message}"
+        );
+        // An empty page checks against the listed names alone.
+        let empty = json!({ "results": [] });
+        let shape = Shape::Fields(parse_fields(&["typo"]));
+        assert!(check_fields(&empty, &shape, KNOWLEDGE_RESULT_FIELDS, true).is_err());
+        let shape = Shape::Fields(parse_fields(&["coverage_via"]));
+        assert_eq!(
+            check_fields(&empty, &shape, KNOWLEDGE_RESULT_FIELDS, true),
+            Ok(())
+        );
+        // The brief preset and the other shapes are never checked.
+        for shape in [brief(), Shape::Full, Shape::Compact] {
+            assert_eq!(check_fields(&empty, &shape, &[], true), Ok(()));
+        }
+        // One entry is checked against its own keys.
+        let entry = json!({ "kind": "stack", "slug": "ore", "knowledge": { "summary": "x" } });
+        let shape = Shape::Fields(parse_fields(&["knowledge.summary,slug"]));
+        assert_eq!(
+            check_fields(&entry, &shape, &catalog_fields(), false),
+            Ok(())
+        );
+        let shape = Shape::Fields(parse_fields(&["slugg"]));
+        assert!(check_fields(&entry, &shape, &catalog_fields(), false).is_err());
     }
 
     #[test]

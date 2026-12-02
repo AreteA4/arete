@@ -1078,11 +1078,12 @@ pub struct SearchKnowledgeArgs {
     pub limit: Option<usize>,
     /// Keep only these fields of each result: top-level keys or dotted paths
     /// such as `coverage.read`. A list or a comma-separated string. Replaces
-    /// the brief default field set.
+    /// the brief default field set. `coverage_via` selects `coverageVia`; a
+    /// name no result can carry is an error that lists the valid ones.
     #[serde(default)]
     pub fields: Option<StringList>,
     /// Return each result as the server sent it, including `score` and
-    /// `coverage_via`. By default each result keeps only type, slug, name,
+    /// `coverageVia`. By default each result keeps only type, slug, name,
     /// protocol, summary and coverage.
     #[serde(default)]
     pub full: Option<bool>,
@@ -1174,14 +1175,34 @@ const STACK_LIST_BRIEF_FIELDS: &[&str] = &[
     "websocket_auth.required",
 ];
 
+/// The keys a stack of the stack list can carry, in the spelling the
+/// stack tools report.
+const STACK_LIST_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "subdomain",
+    "websocket_url",
+    "http_url",
+    "websocket_auth",
+    "http_auth",
+    "entities",
+    "visibility",
+    "serviceClass",
+];
+
+/// The default `explore_stacks` shape: [`STACK_LIST_BRIEF_FIELDS`].
+fn stack_list_brief() -> catalog_view::Shape {
+    catalog_view::Shape::Fields(
+        STACK_LIST_BRIEF_FIELDS
+            .iter()
+            .map(|field| field.to_string())
+            .collect(),
+    )
+}
+
 fn stack_list_shape(fields: Option<StringList>, full: Option<bool>) -> catalog_view::Shape {
     match catalog_shape(fields, full) {
-        catalog_view::Shape::Compact => catalog_view::Shape::Fields(
-            STACK_LIST_BRIEF_FIELDS
-                .iter()
-                .map(|field| field.to_string())
-                .collect(),
-        ),
+        catalog_view::Shape::Compact => stack_list_brief(),
         catalog_view::Shape::Fields(fields) => catalog_view::Shape::Fields(
             fields
                 .iter()
@@ -1193,12 +1214,17 @@ fn stack_list_shape(fields: Option<StringList>, full: Option<bool>) -> catalog_v
 }
 
 /// The registry's stack list in `shape`. Everything but `full` reports one
-/// spelling of the connection keys, whichever one the registry sent.
-fn stack_list_body(body: String, shape: &catalog_view::Shape) -> String {
+/// spelling of the connection keys, whichever one the registry sent. A
+/// chosen field no stack can carry is an error.
+fn stack_list_body(body: String, shape: &catalog_view::Shape) -> Result<String, McpError> {
     if *shape == catalog_view::Shape::Full {
-        return body;
+        return Ok(body);
     }
-    list_body(crate::registry::canonical_stack_list(body), shape)
+    let body = crate::registry::canonical_stack_list(body);
+    if *shape != stack_list_brief() {
+        check_fields(&body, shape, STACK_LIST_FIELDS, true)?;
+    }
+    Ok(list_body(body, shape))
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -1249,6 +1275,44 @@ const SEARCH_BRIEF_HINT: &str = "Brief fields per result. Pass `full: true` for 
      (concepts, score, identity hashes) or `fields` to choose keys; drill in with \
      `get_catalog_entry`.";
 
+/// The hint for results shaped by `fields`, in place of the brief one.
+const FIELDS_HINT: &str =
+    "The fields `fields` chose per result. Pass `full: true` for every field.";
+
+/// `body`'s results checked against the field list of `shape` (see
+/// [`catalog_view::check_fields`]): a name no result can carry is an
+/// invalid-params error that lists the valid names. A body that is not
+/// JSON is not checked.
+fn check_fields(
+    body: &str,
+    shape: &catalog_view::Shape,
+    known: &[&str],
+    search: bool,
+) -> Result<(), McpError> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Ok(());
+    };
+    check_value_fields(&value, shape, known, search)
+}
+
+/// [`check_fields`] for a decoded response.
+fn check_value_fields(
+    value: &serde_json::Value,
+    shape: &catalog_view::Shape,
+    known: &[&str],
+    search: bool,
+) -> Result<(), McpError> {
+    catalog_view::check_fields(value, shape, known, search).map_err(|unknown| {
+        McpError::invalid_params(
+            format!("`fields`: {unknown}"),
+            Some(serde_json::json!({
+                "unknownFields": unknown.unknown,
+                "validFields": unknown.valid,
+            })),
+        )
+    })
+}
+
 /// How to find a live stack, for the definition-only answer.
 const FIND_LIVE_HINT: &str = "For a stack that streams now, call `search_catalog` with \
      `kind: \"stack\", mode: \"subscribe\"` (results with `live: true`).";
@@ -1274,7 +1338,11 @@ fn search_value(
 ) -> serde_json::Value {
     let mut parts: Vec<&str> = overview.into_iter().collect();
     if *shape != catalog_view::Shape::Full {
-        parts.push(SEARCH_BRIEF_HINT);
+        parts.push(if catalog_view::chosen_fields(shape) {
+            FIELDS_HINT
+        } else {
+            SEARCH_BRIEF_HINT
+        });
         if catalog_view::has_stacks(value) {
             parts.push(catalog_view::LIVE_HINT);
         }
@@ -1321,27 +1389,37 @@ fn unfiltered(args: &SearchCatalogArgs) -> bool {
 }
 
 const KNOWLEDGE_BRIEF_HINT: &str = "Brief fields per result. Pass `full: true` for every \
-     field (score, coverage_via) or `fields` to choose keys; drill in with `get_protocol`, \
+     field (score, coverageVia) or `fields` to choose keys; drill in with `get_protocol`, \
      `get_program_knowledge` or `get_recipe`.";
 
 /// Shape a `search_knowledge` body and attach a `hint`. Knowledge search has
-/// no cursor, so a page cut at `limit` says to raise it.
-fn knowledge_search_body(body: String, shape: &catalog_view::Shape, limit: usize) -> String {
+/// no cursor, so a page cut at `limit` says to raise it. A field no result
+/// can carry is an error.
+fn knowledge_search_body(
+    body: String,
+    shape: &catalog_view::Shape,
+    limit: usize,
+) -> Result<String, McpError> {
     // `full` returns the response as sent, without a hint.
     if *shape == catalog_view::Shape::Full {
-        return body;
+        return Ok(body);
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return body;
+        return Ok(body);
     };
-    let mut parts = vec![KNOWLEDGE_BRIEF_HINT.to_string()];
+    check_value_fields(&value, shape, catalog_view::KNOWLEDGE_RESULT_FIELDS, true)?;
+    let mut parts = vec![if catalog_view::chosen_fields(shape) {
+        FIELDS_HINT.to_string()
+    } else {
+        KNOWLEDGE_BRIEF_HINT.to_string()
+    }];
     if catalog_view::may_have_more(&value, limit) {
         parts.push(format!(
             "There may be more results: raise `limit` above {limit}."
         ));
     }
     let shaped = catalog_view::shape_search(&value, shape);
-    serde_json::to_string(&catalog_view::with_hint(shaped, parts.join(" "))).unwrap_or(body)
+    Ok(serde_json::to_string(&catalog_view::with_hint(shaped, parts.join(" "))).unwrap_or(body))
 }
 
 /// Compact a vocabulary body to slugs and names unless `full` is set.
@@ -2941,7 +3019,8 @@ impl AreteMcp {
         let body = self
             .registry_body(self.registry.list_stacks().await)
             .await?;
-        self.discovery_result(stack_list_body(body, &shape))
+        let body = stack_list_body(body, &shape)?;
+        self.discovery_result(body)
     }
 
     #[tool(
@@ -3163,6 +3242,7 @@ impl AreteMcp {
         let body = self
             .registry_body(self.registry.list_programs().await)
             .await?;
+        check_fields(&body, &shape, catalog_view::PROGRAM_LIST_FIELDS, true)?;
         self.discovery_result(list_body(body, &shape))
     }
 
@@ -3942,6 +4022,7 @@ impl AreteMcp {
                 pages.push((kind, parse_descriptor(Ok(body))?));
             }
             let overview = catalog_view::merge_overview(&pages);
+            check_value_fields(&overview, &shape, &catalog_view::catalog_fields(), true)?;
             let hint = overview_hint(limit, overview.get("nextCursors").is_some());
             let text = serde_json::to_string(&search_value(&overview, &shape, Some(&hint)))
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -3963,6 +4044,7 @@ impl AreteMcp {
                     .await,
             )
             .await?;
+        check_fields(&body, &shape, &catalog_view::catalog_fields(), true)?;
         self.discovery_result(search_body(body, &shape))
     }
 
@@ -4031,7 +4113,9 @@ impl AreteMcp {
                           `limit`): each keeps `type`, `slug`, `name`, `protocol`, \
                           `summary` and `coverage`, and the response carries a top-level \
                           `hint`. Pass `full: true` for every field (`score`, \
-                          `coverage_via`) or `fields` to choose keys.\n\n\
+                          `coverageVia`) or `fields` to choose keys (`coverage_via` \
+                          selects `coverageVia`; a name no result can carry is an \
+                          error listing the valid ones).\n\n\
                           AUTH: unlike the explore_* tools, this requires an Arete API \
                           key (`ARETE_API_KEY` env var, or the file `a4 auth login` \
                           writes)."
@@ -4054,7 +4138,7 @@ impl AreteMcp {
                     .await,
             )
             .await?;
-        bounded_result(knowledge_search_body(body, &shape, limit))
+        bounded_result(knowledge_search_body(body, &shape, limit)?)
     }
 
     #[tool(
@@ -5677,6 +5761,7 @@ impl AreteMcp {
         search: bool,
     ) -> Result<CallToolResult, McpError> {
         let body = self.registry_body(result).await?;
+        check_fields(&body, shape, &catalog_view::catalog_fields(), search)?;
         bounded_result(catalog_view::shape_body(body, shape, search))
     }
 
@@ -8335,7 +8420,8 @@ mod ergonomics_tests {
         })
         .to_string();
         let out: serde_json::Value =
-            serde_json::from_str(&knowledge_search_body(body.clone(), &shape, 10)).unwrap();
+            serde_json::from_str(&knowledge_search_body(body.clone(), &shape, 10).unwrap())
+                .unwrap();
         let first = out["results"][0].as_object().unwrap();
         assert!(!first.contains_key("score") && !first.contains_key("coverage_via"));
         assert_eq!(first["coverage"]["read"], true);
@@ -8344,13 +8430,97 @@ mod ergonomics_tests {
         assert!(hint.contains("full: true") && !hint.contains("raise `limit`"));
 
         let out: serde_json::Value =
-            serde_json::from_str(&knowledge_search_body(body.clone(), &shape, 1)).unwrap();
+            serde_json::from_str(&knowledge_search_body(body.clone(), &shape, 1).unwrap()).unwrap();
         assert!(out["hint"]
             .as_str()
             .unwrap()
             .contains("raise `limit` above 1"));
         let full = search_shape(None, Some(true));
-        assert_eq!(knowledge_search_body(body.clone(), &full, 10), body);
+        assert_eq!(
+            knowledge_search_body(body.clone(), &full, 10).unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn knowledge_search_fields_take_either_coverage_via_spelling_and_refuse_unknown_names() {
+        let via =
+            serde_json::json!([{ "kind": "stack", "slug": "meteora-damm", "subscribe": true }]);
+        let body = serde_json::json!({
+            "matchedConcepts": ["swap"],
+            "results": [{
+                "type": "protocol", "slug": "meteora-damm", "score": 4.5,
+                "coverage": {"read": true, "build": true, "subscribe": true},
+                "coverageVia": via
+            }]
+        })
+        .to_string();
+        let shaped = |fields: &str| {
+            let args: SearchKnowledgeArgs = serde_json::from_value(
+                serde_json::json!({ "query": "monitor swaps", "fields": fields }),
+            )
+            .unwrap();
+            knowledge_search_body(body.clone(), &search_shape(args.fields, args.full), 10)
+                .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        };
+        let camel = shaped("slug,coverageVia").unwrap();
+        assert_eq!(
+            camel["results"][0],
+            serde_json::json!({ "slug": "meteora-damm", "coverageVia": via })
+        );
+        assert_eq!(shaped("slug,coverage_via").unwrap(), camel);
+        // The hint does not call a chosen field list brief.
+        let hint = camel["hint"].as_str().unwrap();
+        assert!(!hint.contains("Brief"), "{hint}");
+        assert!(hint.contains("`fields` chose"), "{hint}");
+
+        let error = shaped("slug,typo").unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error
+                .message
+                .starts_with("`fields`: unknown field `typo`; valid fields: "),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("`coverageVia`"), "{}", error.message);
+        let data = error.data.unwrap();
+        assert_eq!(data["unknownFields"], serde_json::json!(["typo"]));
+        assert!(data["validFields"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("coverageVia")));
+    }
+
+    #[test]
+    fn catalog_and_list_fields_refuse_unknown_names() {
+        let page =
+            serde_json::json!({ "results": [{ "kind": "program", "slug": "ore" }] }).to_string();
+        let shape = search_shape(Some(StringList::One("slug".into())), None);
+        assert!(check_fields(&page, &shape, &catalog_view::catalog_fields(), true).is_ok());
+        let shape = search_shape(Some(StringList::One("slugg".into())), None);
+        assert!(check_fields(&page, &shape, &catalog_view::catalog_fields(), true).is_err());
+        // The default shapes are never checked, whatever the page holds.
+        assert!(check_fields("[]", &search_shape(None, None), &[], true).is_ok());
+
+        let stacks = serde_json::json!([{ "name": "ore", "websocketUrl": "wss://ore",
+            "websocketAuth": { "required": true } }])
+        .to_string();
+        let shaped = |fields: Option<&str>| {
+            let args: ExploreStacksArgs =
+                serde_json::from_value(serde_json::json!({ "fields": fields })).unwrap();
+            stack_list_body(stacks.clone(), &stack_list_shape(args.fields, args.full))
+        };
+        assert!(shaped(None).is_ok());
+        // An auth key no stack on the page has is not an error.
+        assert!(shaped(Some("websocketUrl,websocket_auth.jwks_url")).is_ok());
+        let error = shaped(Some("name,websocket")).unwrap_err();
+        assert!(error.message.contains("`websocket`"), "{}", error.message);
+        assert!(
+            error.message.contains("`websocket_url`"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -8471,10 +8641,9 @@ mod ergonomics_tests {
         }])
         .to_string();
         let args: ExploreStacksArgs = serde_json::from_value(serde_json::json!({})).unwrap();
-        let out: serde_json::Value = serde_json::from_str(&stack_list_body(
-            body.clone(),
-            &stack_list_shape(args.fields, args.full),
-        ))
+        let out: serde_json::Value = serde_json::from_str(
+            &stack_list_body(body.clone(), &stack_list_shape(args.fields, args.full)).unwrap(),
+        )
         .unwrap();
         assert_eq!(
             out,
@@ -8485,7 +8654,7 @@ mod ergonomics_tests {
             }])
         );
         assert_eq!(
-            stack_list_body(body.clone(), &stack_list_shape(None, Some(true))),
+            stack_list_body(body.clone(), &stack_list_shape(None, Some(true))).unwrap(),
             body
         );
     }
