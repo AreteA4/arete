@@ -399,7 +399,7 @@ fn shadowing_binary_is_reported_never_deleted() {
     let err = stderr(&output);
     assert!(
         err.contains(&format!(
-            "Remove it with: cargo uninstall --root \"{}\" --bin a4 a4-cli",
+            "Remove it with: cargo uninstall --root '{}' --bin a4 a4-cli",
             cargo_home.display()
         )),
         "{err}"
@@ -474,7 +474,7 @@ fn second_install_elsewhere_keeps_the_receipt_and_never_suggests_deleting_it() {
         "{err}"
     );
     assert!(!err.contains("Remove"), "{err}");
-    assert!(!err.contains("rm \""), "{err}");
+    assert!(!err.contains("rm --"), "{err}");
     assert!(err.contains("Install receipt unchanged"), "{err}");
     assert!(working.exists());
 

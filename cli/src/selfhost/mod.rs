@@ -238,12 +238,10 @@ pub(crate) fn install_binary(src: &Path, target: &Path) -> Result<()> {
 /// copies get no command. `npm uninstall -g` acts on npm's global prefix,
 /// which is not known here, so npm copies get no command either.
 pub(crate) fn removal_command(other: &Path) -> Option<String> {
-    let text = other.to_string_lossy();
+    let text = other.to_str()?;
     if let Some(root) = cargo_install_root(other) {
-        Some(format!(
-            "cargo uninstall --root \"{}\" --bin a4 a4-cli",
-            root.display()
-        ))
+        let root = shell_literal(root.to_str()?)?;
+        Some(format!("cargo uninstall --root {root} --bin a4 a4-cli"))
     } else if text.contains(".cargo")
         || text.contains("node_modules")
         || text.contains("npm")
@@ -251,10 +249,35 @@ pub(crate) fn removal_command(other: &Path) -> Option<String> {
     {
         None
     } else if cfg!(windows) {
-        Some(format!("Remove-Item \"{text}\""))
+        Some(format!("Remove-Item -LiteralPath {}", shell_literal(text)?))
     } else {
-        Some(format!("rm \"{text}\""))
+        Some(format!("rm -- {}", shell_literal(text)?))
     }
+}
+
+/// `text` as one literal word for the shell the hint is pasted into
+/// (PowerShell on Windows, a POSIX shell elsewhere), so `$`, backticks,
+/// quotes and spaces in a path are not expanded or split. `None` when it has
+/// control characters, which a pasted line cannot carry safely.
+fn shell_literal(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        // PowerShell single-quoted strings are literal; `'` (and its
+        // typographic forms, which PowerShell also accepts) is doubled.
+        let mut quoted = String::from("'");
+        for c in text.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                quoted.push(c);
+            }
+            quoted.push(c);
+        }
+        quoted.push('\'');
+        quoted
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    })
 }
 
 /// The Cargo install root that holds `binary` as `a4-cli`'s binary: its
@@ -337,8 +360,8 @@ mod tests {
         assert_eq!(
             removal_command(&cargo_home.join("bin").join(a4)),
             Some(format!(
-                "cargo uninstall --root \"{}\" --bin a4 a4-cli",
-                cargo_home.display()
+                "cargo uninstall --root {} --bin a4 a4-cli",
+                shell_literal(cargo_home.to_str().unwrap()).unwrap()
             ))
         );
 
@@ -361,5 +384,56 @@ mod tests {
         assert!(removal_command(Path::new("/opt/bin/a4"))
             .unwrap()
             .contains("/opt/bin/a4"));
+    }
+
+    #[test]
+    fn shell_literals_reject_control_characters() {
+        assert_eq!(shell_literal("/tmp/a\nb"), None);
+        assert_eq!(removal_command(Path::new("/opt/a\nb/a4")), None);
+    }
+
+    /// A pasted hint must name exactly the verified path: `$PROFILE`,
+    /// `$(...)`, backticks, quotes and spaces stay literal in a POSIX shell.
+    #[cfg(unix)]
+    #[test]
+    fn removal_hints_round_trip_through_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir
+            .path()
+            .join("we'ird $PROFILE $(echo x) `id` \\ \"q\" root");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
+        let command = removal_command(&root.join("bin/a4")).unwrap();
+        let args = command
+            .strip_prefix("cargo uninstall --root ")
+            .and_then(|rest| rest.strip_suffix(" --bin a4 a4-cli"))
+            .unwrap_or_else(|| panic!("{command}"));
+        let printed = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s {args}"))
+            .env("PROFILE", "/elsewhere")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(printed.stdout).unwrap(),
+            root.to_str().unwrap()
+        );
+
+        let other = dir.path().join("opt $HOME/bin/a4");
+        let command = removal_command(&other).unwrap();
+        let word = command.strip_prefix("rm -- ").unwrap();
+        let printed = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf %s {word}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(printed.stdout).unwrap(),
+            other.to_str().unwrap()
+        );
     }
 }

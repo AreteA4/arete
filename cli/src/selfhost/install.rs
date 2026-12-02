@@ -338,7 +338,7 @@ mod tests {
         );
         // The recorded install shadows the new copy.
         let cargo_uninstall =
-            || Some("cargo uninstall --root \"/x/.cargo\" --bin a4 a4-cli".to_string());
+            || Some("cargo uninstall --root '/x/.cargo' --bin a4 a4-cli".to_string());
         let advice = shadow_advice(
             &working,
             &running,
@@ -370,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             advice,
-            "Remove it with: cargo uninstall --root \"/x/.cargo\" --bin a4 a4-cli"
+            "Remove it with: cargo uninstall --root '/x/.cargo' --bin a4 a4-cli"
         );
         // No such command: the neutral hint.
         let advice = shadow_advice(
