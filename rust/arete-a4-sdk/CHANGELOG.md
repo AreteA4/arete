@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/arete-sdk-v0.63.0...arete-sdk-v0.64.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* **cli:** answer oversized `a4 mcp` messages with an error and stop cancelled tool calls ([a9e2714](https://github.com/AreteA4/arete/commit/a9e2714d3f4d5133fc855b09afd22803a3c3d7e5))
+* **cli:** exit 1 with JSON from auth whoami without a key; keep keys out of auth status ([0965eef](https://github.com/AreteA4/arete/commit/0965eef3b94e8a388a9c81c128a3242be5ecaa2b))
+* **cli:** keep keys and API URL credentials out of auth errors ([b29f559](https://github.com/AreteA4/arete/commit/b29f55983e225e07b0066b6023079fbd863d96c0))
+* **cli:** stop a cancelled `read_view`'s stream connection at once ([e4afd1b](https://github.com/AreteA4/arete/commit/e4afd1bda317eebc6b2a666af38f565ead08afae))
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/arete-sdk-v0.62.1...arete-sdk-v0.63.0) (2026-12-02)
 
 

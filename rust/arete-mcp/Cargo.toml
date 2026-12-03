@@ -1,6 +1,6 @@
 [package]
 name = "arete-mcp"
-version = "0.63.0"
+version = "0.64.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,7 +20,7 @@ dashmap = "6"
 futures-util = "0.3"
 dirs = "5"
 arete-solana-contracts = { version = "0.3.0", path = "../arete-solana-contracts", features = ["raw-capture"] }
-arete-sdk = { package = "arete-a4-sdk", path = "../arete-a4-sdk", version = "0.63.0" }
+arete-sdk = { package = "arete-a4-sdk", path = "../arete-a4-sdk", version = "0.64.0" }
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmcp = { version = "3.9", features = ["server", "macros", "transport-io"] }

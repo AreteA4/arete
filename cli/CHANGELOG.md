@@ -6,6 +6,54 @@
 
 * **cli,mcp:** sandbox Rules v2 is no longer supported. `a4 sandbox rules validate`, `a4 sandbox rules show` and the MCP `sandbox_rules` tool refuse a version 2 document (from a file or from the API) with one line, `Rules version 2 is no longer supported. Build and sign v3 rules in the dashboard (Sandboxes → Rules).`, and exit 1 (`sandbox-rules-version-unsupported` with `--json` / in MCP). Rules v3 is the only format.
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/a4-cli-v0.63.0...a4-cli-v0.64.0) (2026-12-03)
+
+
+### Features
+
+* **cli,mcp:** chained sandbox preview steps on simulated state ([db3cfbe](https://github.com/AreteA4/arete/commit/db3cfbef3fb477b73711d48662eb5b27007cb8e2))
+* **cli,mcp:** chained sandbox preview steps on simulated state ([404b195](https://github.com/AreteA4/arete/commit/404b1958eae4fb8df804cc4f55341eb6484bac01))
+
+
+### Bug Fixes
+
+* **cli,mcp:** accept coverage_via in fields and refuse unknown field names ([2e27334](https://github.com/AreteA4/arete/commit/2e2733459d44dafe48cccaa3b2b53e6078292c4e))
+* **cli,mcp:** exit 77 on sandbox grant refusals; accept coverage_via and refuse unknown fields ([b28eeb5](https://github.com/AreteA4/arete/commit/b28eeb5083e8dcf5b05313fe191d981528e33466))
+* **cli,mcp:** harden chained preview against invokes, partial answers and stray fields ([86495d1](https://github.com/AreteA4/arete/commit/86495d1c44e5eaef3521fa1a8590fd213c882083))
+* **cli,mcp:** keep scalar types through nulls and select raw program list keys ([e0d9e0c](https://github.com/AreteA4/arete/commit/e0d9e0c176eb859121c6bc41cae04abd1411c891))
+* **cli,mcp:** make field validation agree with projection and the schema ([9790c0c](https://github.com/AreteA4/arete/commit/9790c0c85664458a9c1e947a25acfadc36fbaf2e))
+* **cli,mcp:** require full chain rows, keep step values out of errors ([33c108b](https://github.com/AreteA4/arete/commit/33c108beda29285646c6aa407bd33a47b37b541a))
+* **cli:** accept the AGENTS.md block a Windows build writes ([a0e0bf5](https://github.com/AreteA4/arete/commit/a0e0bf5c164b52372465e6df7d8e56aa4b265098))
+* **cli:** accept the AGENTS.md block a Windows build writes ([908739e](https://github.com/AreteA4/arete/commit/908739ef25083397c342c08fc1e8c49a4cbd0d57))
+* **cli:** answer an `a4 mcp` message over 16 MiB with an error for its id ([7b35205](https://github.com/AreteA4/arete/commit/7b352053b74203fd99f61aed82f647bbcc0c22a4))
+* **cli:** answer oversized `a4 mcp` messages with an error and stop cancelled tool calls ([a9e2714](https://github.com/AreteA4/arete/commit/a9e2714d3f4d5133fc855b09afd22803a3c3d7e5))
+* **cli:** ask the release tag before saying a version does not exist ([5d1bb27](https://github.com/AreteA4/arete/commit/5d1bb27a3451b37aa6740572fd17e05890d11d62))
+* **cli:** compare self update with the recorded install; name missing release files ([1abf402](https://github.com/AreteA4/arete/commit/1abf402bc99d379e1fb5eb6a6c04571365b8c792))
+* **cli:** drop server identifiers from whoami errors; write claim-link failures locally ([440bc55](https://github.com/AreteA4/arete/commit/440bc55a267a0df6f5fe1954f3421bc539e94a54))
+* **cli:** exit 1 with JSON from auth whoami without a key; keep keys out of auth status ([0965eef](https://github.com/AreteA4/arete/commit/0965eef3b94e8a388a9c81c128a3242be5ecaa2b))
+* **cli:** exit 1 with JSON from auth whoami without a key; keep keys out of auth status ([3988454](https://github.com/AreteA4/arete/commit/398845483310d90e72478db1d4553ccf3d93f018))
+* **cli:** exit 77 when a sandbox grant refuses the command ([f3d779b](https://github.com/AreteA4/arete/commit/f3d779b02974a1524ef80e363f121c7bbd9c5326))
+* **cli:** give backslash paths the neutral hint outside Windows ([1dc1424](https://github.com/AreteA4/arete/commit/1dc14240ab39bf417193bb83ddfaaa3896aab11e))
+* **cli:** honest version errors in installers and self update; keep the receipt on the working install ([de9ef8e](https://github.com/AreteA4/arete/commit/de9ef8ececd39f3dd1ade5fb80c4470f0dfeba5e))
+* **cli:** keep configuration and response bodies out of claim recovery output ([509c8ba](https://github.com/AreteA4/arete/commit/509c8bae08ca4bb69a59c4ff32c676255c9dea92))
+* **cli:** keep credential listing panic-free and redact API URLs in auth status ([f3d8015](https://github.com/AreteA4/arete/commit/f3d80159aec40df7526fa98b9b653ce4948f30d4))
+* **cli:** keep keys and API URL credentials out of auth errors ([b29f559](https://github.com/AreteA4/arete/commit/b29f55983e225e07b0066b6023079fbd863d96c0))
+* **cli:** keep the install receipt and shadow hint on the working install ([a87c31f](https://github.com/AreteA4/arete/commit/a87c31fe461d4bfe00fdca93fbc8f1767124a00b))
+* **cli:** name only the API origin in request errors; write whoami errors locally ([827c8d4](https://github.com/AreteA4/arete/commit/827c8d4dc24f21cd47496d358eb62857725f25ae))
+* **cli:** only report an existing, newer release from self update --check ([dc2bf08](https://github.com/AreteA4/arete/commit/dc2bf08f570349d2adad7c446a80b3888c6ae4d6))
+* **cli:** pin the shadow hint's cargo uninstall to the copy's install root ([cfa95e0](https://github.com/AreteA4/arete/commit/cfa95e00066b5b58283a1e4808b164a69ff8109b))
+* **cli:** quote paths in removal hints as shell literals ([ce898b9](https://github.com/AreteA4/arete/commit/ce898b996320c3634f471f9f1e0b04bcddb5824e))
+* **cli:** report a nonexistent a4 version as missing, not still publishing ([191e1b7](https://github.com/AreteA4/arete/commit/191e1b7f15b57ad3fc857901fd45ea3fc7234bbb))
+* **cli:** stop a cancelled `a4 mcp` tool call and close its connections ([3603cdf](https://github.com/AreteA4/arete/commit/3603cdf39e97b9ec4c9a842226a4f043c1ca0434))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * arete-interpreter bumped from 0.63.0 to 0.64.0
+    * arete-mcp bumped from 0.63.0 to 0.64.0
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/a4-cli-v0.62.1...a4-cli-v0.63.0) (2026-12-02)
 
 

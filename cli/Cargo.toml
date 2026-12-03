@@ -1,6 +1,6 @@
 [package]
 name = "a4-cli"
-version = "0.63.0"
+version = "0.64.0"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "LICENSE"
@@ -41,11 +41,11 @@ colored = "2.1"
 chrono = "0.4"
 indicatif = "0.17"
 console = "0.15"
-arete-interpreter = { version = "0.63.0", path = "../interpreter" }
+arete-interpreter = { version = "0.64.0", path = "../interpreter" }
 arete-artifacts = { version = "0.5.6", path = "../arete-artifacts" }
 arete-idl = { path = "../arete-idl", version = "0.9.0" }
 arete-hash = { path = "../arete-hash", version = "0.10.0" }
-arete-sdk = { package = "arete-a4-sdk", path = "../rust/arete-a4-sdk", version = "0.63.0" }
+arete-sdk = { package = "arete-a4-sdk", path = "../rust/arete-a4-sdk", version = "0.64.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls", "stream"] }
 dirs = "5.0"
 rpassword = "7.3"
@@ -66,7 +66,7 @@ url = "2"
 percent-encoding = "2"
 sha2 = "0.10"
 semver = "1.0"
-arete-mcp = { version = "0.63.0", path = "../rust/arete-mcp" }
+arete-mcp = { version = "0.64.0", path = "../rust/arete-mcp" }
 arete-solana-contracts = { version = "0.3.0", path = "../rust/arete-solana-contracts", features = ["raw-capture"] }
 minisign-verify = "0.2"
 self-replace = "1.5"
