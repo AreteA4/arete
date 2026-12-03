@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/arete-adapter-kit-v0.63.0...arete-adapter-kit-v0.64.0) (2026-12-03)
+
+
+### Miscellaneous Chores
+
+* **arete-adapter-kit:** Synchronize arete versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @usearete/sdk bumped from ^0.63.0 to ^0.64.0
+  * peerDependencies
+    * @usearete/sdk bumped from ^0.63.0 to ^0.64.0
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/arete-adapter-kit-v0.62.1...arete-adapter-kit-v0.63.0) (2026-12-02)
 
 

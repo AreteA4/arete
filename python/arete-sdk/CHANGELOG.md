@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/arete-python-v0.63.0...arete-python-v0.64.0) (2026-12-03)
+
+
+### Miscellaneous Chores
+
+* **arete-python:** Synchronize arete versions
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/arete-python-v0.62.1...arete-python-v0.63.0) (2026-12-02)
 
 

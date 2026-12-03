@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/a4-npm-v0.63.0...a4-npm-v0.64.0) (2026-12-03)
+
+
+### Miscellaneous Chores
+
+* **a4-npm:** Synchronize arete versions
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/a4-npm-v0.62.1...a4-npm-v0.63.0) (2026-12-02)
 
 

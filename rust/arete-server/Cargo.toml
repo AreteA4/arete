@@ -1,6 +1,6 @@
 [package]
 name = "arete-server"
-version = "0.63.0"
+version = "0.64.0"
 edition.workspace = true
 rust-version.workspace = true
 license-file = "LICENSE"
@@ -28,7 +28,7 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 bytes = "1.0"
 
 # Interpreter library
-arete-interpreter = { version = "0.63.0", path = "../../interpreter" }
+arete-interpreter = { version = "0.64.0", path = "../../interpreter" }
 arete-hash = { version = "0.10.0", path = "../../arete-hash" }
 
 # Auth library

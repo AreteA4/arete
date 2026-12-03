@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.64.0](https://github.com/AreteA4/arete/compare/arete-mcp-v0.63.0...arete-mcp-v0.64.0) (2026-12-03)
+
+
+### Features
+
+* **cli,mcp:** chained sandbox preview steps on simulated state ([db3cfbe](https://github.com/AreteA4/arete/commit/db3cfbef3fb477b73711d48662eb5b27007cb8e2))
+* **cli,mcp:** chained sandbox preview steps on simulated state ([404b195](https://github.com/AreteA4/arete/commit/404b1958eae4fb8df804cc4f55341eb6484bac01))
+
+
+### Bug Fixes
+
+* **cli,mcp:** accept coverage_via in fields and refuse unknown field names ([2e27334](https://github.com/AreteA4/arete/commit/2e2733459d44dafe48cccaa3b2b53e6078292c4e))
+* **cli,mcp:** exit 77 on sandbox grant refusals; accept coverage_via and refuse unknown fields ([b28eeb5](https://github.com/AreteA4/arete/commit/b28eeb5083e8dcf5b05313fe191d981528e33466))
+* **cli,mcp:** harden chained preview against invokes, partial answers and stray fields ([86495d1](https://github.com/AreteA4/arete/commit/86495d1c44e5eaef3521fa1a8590fd213c882083))
+* **cli,mcp:** keep scalar types through nulls and select raw program list keys ([e0d9e0c](https://github.com/AreteA4/arete/commit/e0d9e0c176eb859121c6bc41cae04abd1411c891))
+* **cli,mcp:** make field validation agree with projection and the schema ([9790c0c](https://github.com/AreteA4/arete/commit/9790c0c85664458a9c1e947a25acfadc36fbaf2e))
+* **cli,mcp:** make the chained dry run the default for dependent sequences ([ef7e055](https://github.com/AreteA4/arete/commit/ef7e0556a6b787c2978bcc7a9532c5fe579ddc25))
+* **cli,mcp:** require full chain rows, keep step values out of errors ([33c108b](https://github.com/AreteA4/arete/commit/33c108beda29285646c6aa407bd33a47b37b541a))
+* **cli:** abort a `read_view` connection when its read fails ([a9ea719](https://github.com/AreteA4/arete/commit/a9ea71913e9bab7ad0432c36d9884f59d38de13b))
+* **cli:** answer an `a4 mcp` message over 16 MiB with an error for its id ([7b35205](https://github.com/AreteA4/arete/commit/7b352053b74203fd99f61aed82f647bbcc0c22a4))
+* **cli:** answer oversized `a4 mcp` messages with an error and stop cancelled tool calls ([a9e2714](https://github.com/AreteA4/arete/commit/a9e2714d3f4d5133fc855b09afd22803a3c3d7e5))
+* **cli:** bound the `describe_sdk` jobs cancelled calls leave behind ([05def90](https://github.com/AreteA4/arete/commit/05def9020715217378a42d90278c93c60eb0c249))
+* **cli:** count aborted queued `describe_sdk` jobs within their bound ([81093c6](https://github.com/AreteA4/arete/commit/81093c6cf0e064a29e44688cb0a0b77e1050e56c))
+* **cli:** exit 77 when a sandbox grant refuses the command ([f3d779b](https://github.com/AreteA4/arete/commit/f3d779b02974a1524ef80e363f121c7bbd9c5326))
+* **cli:** keep a cancelled `a4 mcp` change droppable until it is sent ([37b8293](https://github.com/AreteA4/arete/commit/37b829341f3e091f4629c9d4593dc2ddd83987f5))
+* **cli:** read an escaped `id` key in an `a4 mcp` message over 16 MiB ([84fed94](https://github.com/AreteA4/arete/commit/84fed9453ac8c8effd7d62a6570aafa998407bbd))
+* **cli:** stop a cancelled `a4 mcp` tool call and close its connections ([3603cdf](https://github.com/AreteA4/arete/commit/3603cdf39e97b9ec4c9a842226a4f043c1ca0434))
+* **cli:** stop a cancelled `read_view`'s stream connection at once ([e4afd1b](https://github.com/AreteA4/arete/commit/e4afd1bda317eebc6b2a666af38f565ead08afae))
+
 ## [0.63.0](https://github.com/AreteA4/arete/compare/arete-mcp-v0.62.1...arete-mcp-v0.63.0) (2026-12-02)
 
 
