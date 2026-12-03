@@ -144,8 +144,9 @@ account has it when `a4 install` is listed in `a4 --help` and explore output
 carries an `installCommand`. Without it, explore output carries an
 `installHint` instead, `a4 install` stops with an error naming the group, and
 the registry refuses the install: read schemas and instructions from the
-explored descriptor, and act through a sandbox (`sandbox_preview`, then
-`sandbox_invoke`; see https://docs.arete.run/sandboxes/connect-agent/).
+explored descriptor, and act through a sandbox (`sandbox_preview`, and
+`sandbox_invoke` only when the user asks to execute an action; see
+https://docs.arete.run/sandboxes/connect-agent/).
 
 With the group, prefer the install command reported by the descriptor:
 

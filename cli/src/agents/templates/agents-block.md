@@ -26,8 +26,11 @@ through application wallets; and author and deploy custom live read models
   the owner granted; with more than one, choose with `sandbox_select`
   (remembered for this project; `a4 sandbox use` in the CLI). Read
   `sandbox_status` and `sandbox_rules` first, preview every action with
-  `sandbox_preview`, then run it with `sandbox_invoke`; `sandbox_reads` lists
-  the programs it can read. The `arete-sandbox` skill has the loop. Never ask
+  `sandbox_preview` (dependent steps, such as a deposit then a borrow, as one
+  chain with `steps`, which is never invoked or applied) and report the
+  result, and run an action with `sandbox_invoke` only when the user asked
+  to execute it; `sandbox_reads` lists the programs it can
+  read. The `arete-sandbox` skill has the loop. Never ask
   for a private key or the owner's API key.
 - Health check first: `a4 doctor --summary --json` (ready when top-level
   `status` is `"ok"`; exit 0 can include warnings; `checks` lists only what
@@ -57,7 +60,8 @@ through application wallets; and author and deploy custom live read models
   them from that descriptor with `a4 install stack <ref> --ts` or
   `a4 install program <ref> --ts`; use `--rust` or `--python` only when the
   descriptor advertises that target. Without it, don't try to install: act
-  through the sandbox (`sandbox_preview`, then `sandbox_invoke`), and read
+  through the sandbox (`sandbox_preview`, and `sandbox_invoke` only when
+  the user asks to execute an action), and read
   live data with `a4 get` or the MCP `read_view` tool.
 - With installed SDKs, before writing SDK code, look up the part you use in
   the installed SDK's reference: `a4 sdk describe <alias> --read <name>` or

@@ -24,6 +24,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use arete_mcp::sandbox::chain::{self, ChainStep};
 use arete_mcp::sandbox::{
     ledger, rules, ActionLookup, SandboxActionName, SandboxClient, SandboxFindAccountsArgs,
     SandboxRefusal,
@@ -83,7 +84,7 @@ pub enum SandboxCommands {
     ///   a4 sandbox accounts kamino_lending Reserve --field liquidity.mint_pubkey=<mint>
     #[command(verbatim_doc_comment)]
     Accounts(AccountsArgs),
-    /// Dry-run one action: every check, nothing signed or recorded
+    /// Dry-run one action, or a chain of dependent steps: nothing signed or recorded
     ///
     /// Builds the transaction and runs every check without signing, sending
     /// or recording anything. Takes the action and arguments `a4 sandbox
@@ -99,14 +100,46 @@ pub enum SandboxCommands {
     /// (`sandbox-selection-required`). --json prints the result as the MCP
     /// `sandbox_preview` tool returns it.
     ///
+    /// Chained preview: --chain (a steps file) or repeated --step, in
+    /// place of --call, --invoke or --withdraw, previews 1 to 8 dependent
+    /// steps in one request, such as a deposit then a borrow, repay and
+    /// withdraw of the same position. Step 0 runs on the sandbox's chain
+    /// state and each later step on the simulated state the steps before it
+    /// left. The first step that does not pass (warned included) stops the
+    /// chain and the steps after it are not run. Prints one row per step
+    /// (index, kind, function, status, state, what it ran on; `-` for a step
+    /// not run), then the failed step's code, error and hint and which steps
+    /// were not run. Exits 0 only when every step sent passed, and 1 when a
+    /// step fails, it returns `pass: false` or its answer does not report
+    /// every step (`sandbox-response-unreadable`); a refusal of the whole
+    /// chain exits as above. Each
+    /// step counts as one preview against the rate limit. Nothing from a
+    /// chain is signed, sent, recorded or applied, and a chain cannot be
+    /// invoked or applied. With --chain or --step, --json prints the API's
+    /// answer as is (the MCP tool adds a `summary` of it).
+    ///
     /// Examples:
     ///   a4 sandbox preview --call <program> transactions.obligation.deposit \
     ///     --input '{"reserve":"<reserve>","amount":{"ui":"0.1"}}'
     ///   a4 sandbox preview --call <program> transactions.obligation.deposit --input @deposit.json
     ///   a4 sandbox preview --invoke @instructions.json
     ///   a4 sandbox preview --withdraw 50000000
+    ///   a4 sandbox preview --chain steps.json
+    ///   a4 sandbox preview \
+    ///     --step 'call:<program>/transactions.obligation.deposit=@deposit.json' \
+    ///     --step 'call:<program>/transactions.obligation.borrow=@borrow.json'
+    ///
+    /// A steps file is `{"steps": [...]}` (or the array alone), each step
+    /// `{"call": {program, function, input}}` or `{"invoke": {instructions}}`
+    /// with the args a single preview of that action takes:
+    ///   {"steps": [
+    ///     {"call": {"program": "<program>", "function": "transactions.obligation.deposit",
+    ///               "input": {"reserve": "<reserve>", "amount": {"ui": "1"}}}},
+    ///     {"call": {"program": "<program>", "function": "transactions.obligation.borrow",
+    ///               "input": {"reserve": "<reserve>", "amount": {"ui": "0.1"}}}}
+    ///   ]}
     #[command(verbatim_doc_comment)]
-    Preview(ActionArgs),
+    Preview(PreviewArgs),
     /// Run one action from the sandbox wallet and wait for it to confirm
     ///
     /// Builds, checks, signs and sends the transaction. Takes the same
@@ -137,11 +170,12 @@ pub enum SandboxCommands {
 }
 
 /// One action, as `a4 sandbox preview` and `a4 sandbox invoke` take it:
-/// exactly one of --call, --invoke and --withdraw.
+/// at most one of --call, --invoke and --withdraw. Each command says
+/// whether one is required: `invoke` always, `preview` unless it previews a
+/// chain.
 #[derive(Args, Debug, Clone, Default)]
 #[command(group(
     ArgGroup::new("sandbox_action")
-        .required(true)
         .args(["call", "invoke", "withdraw"])
 ))]
 pub struct ActionArgs {
@@ -187,7 +221,202 @@ pub struct ActionArgs {
     pub compute_unit_price: Option<u64>,
 }
 
+/// `a4 sandbox preview`: one action, or a chain of dependent steps.
 #[derive(Args, Debug, Clone, Default)]
+#[command(group(
+    ArgGroup::new("preview_request")
+        .required(true)
+        .args(["call", "invoke", "withdraw", "chain", "step"])
+))]
+pub struct PreviewArgs {
+    #[command(flatten)]
+    pub action: ActionArgs,
+
+    /// Preview a chain of 1 to 8 dependent steps instead of one action: a
+    /// JSON file of `{"steps": [...]}` (or the array alone), each step
+    /// `{"call": {...}}` or `{"invoke": {...}}`; `@FILE`, `-` for stdin, or
+    /// the JSON inline also work
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        conflicts_with_all = ["transaction_format", "compute_unit_limit", "compute_unit_price"]
+    )]
+    pub chain: Option<String>,
+
+    /// One step of a chained preview, in order; repeat for each step (1 to
+    /// 8): `call:PROGRAM/FUNCTION=INPUT` (INPUT is JSON, @FILE or -; leave
+    /// out `=INPUT` for a function without input) or `invoke:ARGS` (the
+    /// --invoke JSON, @FILE or -). A withdraw has no chained form
+    #[arg(
+        long,
+        value_name = "STEP",
+        conflicts_with_all = ["transaction_format", "compute_unit_limit", "compute_unit_price"]
+    )]
+    pub step: Vec<String>,
+}
+
+impl PreviewArgs {
+    /// The chain's steps, when --chain or --step asks for one.
+    pub fn chain_steps(&self) -> Result<Option<Vec<ChainStep>>> {
+        if let Some(chain) = &self.chain {
+            return chain_file(chain).map(Some);
+        }
+        if self.step.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .step
+            .iter()
+            .filter(|step| step_reads_stdin(step))
+            .count()
+            > 1
+        {
+            anyhow::bail!("only one --step can read its JSON from stdin (`-`)");
+        }
+        self.step
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                // The index and what is wrong, never the step's text: it can
+                // hold an input or arguments read from a file or stdin.
+                parse_step(step).map_err(|error| anyhow::anyhow!("--step {index}: {error:#}"))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+}
+
+/// A `--chain` value: a file, `@FILE`, `-` for stdin, or inline JSON.
+fn chain_file(value: &str) -> Result<Vec<ChainStep>> {
+    let trimmed = value.trim_start();
+    let parsed = if value == "-" || value.starts_with('@') || trimmed.starts_with(['{', '[']) {
+        json_argument("--chain", value)?
+    } else {
+        json_argument("--chain", &format!("@{value}"))?
+    };
+    let steps = match parsed {
+        Value::Array(steps) => steps,
+        Value::Object(mut object) => {
+            // Only the steps: a chain is previewed and nothing else, so no
+            // other key (an `apply`, say) is ever dropped silently.
+            if object.keys().any(|key| key != "steps") {
+                anyhow::bail!(
+                    "--chain takes only `steps`, and no other key: a chain is previewed, never invoked or applied"
+                );
+            }
+            match object.remove("steps") {
+                Some(Value::Array(steps)) => steps,
+                _ => anyhow::bail!("--chain takes `{{\"steps\": [...]}}` or an array of steps"),
+            }
+        }
+        other => anyhow::bail!(
+            "--chain takes `{{\"steps\": [...]}}` or an array of steps, not {}",
+            json_kind(&other)
+        ),
+    };
+    steps
+        .into_iter()
+        .enumerate()
+        .map(|(index, step)| {
+            // Where it went wrong, not the parser's message: that can quote
+            // the values in the step.
+            let problem = step_shape_problem(&step);
+            serde_json::from_value::<ChainStep>(step).map_err(|_| {
+                anyhow::anyhow!(
+                    "--chain step {index}: {problem}; each step is {{\"call\": {{...}}}} or {{\"invoke\": {{...}}}}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// What is wrong with a steps-file step, without any value in it.
+fn step_shape_problem(step: &Value) -> String {
+    let Value::Object(object) = step else {
+        return format!("it is {}, not an object", json_kind(step));
+    };
+    match object.len() {
+        0 => return "it names no action".to_string(),
+        1 => {}
+        _ => return "it has more than one key".to_string(),
+    }
+    match object.iter().next() {
+        Some((key, args)) if key == "call" || key == "invoke" => {
+            format!("its `{key}` args are {}, not an object", json_kind(args))
+        }
+        _ => "it is neither a call nor an invoke step (a withdraw has no chained form)".to_string(),
+    }
+}
+
+/// A JSON value's kind, for an error that must not quote the value.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Whether a `--step` reads its JSON from stdin.
+fn step_reads_stdin(step: &str) -> bool {
+    step.strip_prefix("invoke:") == Some("-")
+        || step
+            .strip_prefix("call:")
+            .and_then(|rest| rest.split_once('='))
+            .is_some_and(|(_, input)| input == "-")
+}
+
+/// One `--step`: `call:PROGRAM/FUNCTION[=INPUT]` or `invoke:ARGS`.
+fn parse_step(step: &str) -> Result<ChainStep> {
+    if let Some(rest) = step.strip_prefix("call:") {
+        let (target, input) = match rest.split_once('=') {
+            Some((target, input)) => (target, Some(input)),
+            None => (rest, None),
+        };
+        let Some((program, function)) = target.split_once('/') else {
+            anyhow::bail!("a call step is call:PROGRAM/FUNCTION=INPUT");
+        };
+        let (program, function) = (program.trim(), function.trim());
+        if program.is_empty() || function.is_empty() {
+            anyhow::bail!("a call step is call:PROGRAM/FUNCTION=INPUT");
+        }
+        let mut args = serde_json::Map::new();
+        args.insert("program".into(), json!(program));
+        args.insert("function".into(), json!(function));
+        if let Some(input) = input {
+            args.insert("input".into(), json_argument("the step's input", input)?);
+        }
+        return Ok(ChainStep::Call(args));
+    }
+    if let Some(rest) = step.strip_prefix("invoke:") {
+        let args = match json_argument("the step's invoke", rest)? {
+            Value::Array(instructions) => {
+                let mut args = serde_json::Map::new();
+                args.insert("instructions".into(), Value::Array(instructions));
+                args
+            }
+            Value::Object(args) => args,
+            other => anyhow::bail!(
+                "an invoke step takes a JSON object (`{{\"instructions\": [...]}}`) or an array of instructions, not {}",
+                json_kind(&other)
+            ),
+        };
+        return Ok(ChainStep::Invoke(args));
+    }
+    anyhow::bail!(
+        "a step is call:PROGRAM/FUNCTION=INPUT or invoke:ARGS; a withdraw has no chained form"
+    )
+}
+
+#[derive(Args, Debug, Clone, Default)]
+#[command(group(
+    ArgGroup::new("invoke_action")
+        .required(true)
+        .args(["call", "invoke", "withdraw"])
+))]
 pub struct InvokeArgs {
     #[command(flatten)]
     pub action: ActionArgs,
@@ -738,7 +967,11 @@ fn new_cli_idempotency_key() -> String {
     format!("a4-{}", uuid::Uuid::new_v4())
 }
 
-fn preview(args: ActionArgs, json: bool) -> Result<()> {
+fn preview(args: PreviewArgs, json: bool) -> Result<()> {
+    if let Some(steps) = args.chain_steps()? {
+        return preview_chain(&args.action.target, &steps, json);
+    }
+    let args = args.action;
     let (action, body) = args.action()?;
     let client = SandboxClient::from_env().targeting(args.target.sandbox.as_deref());
     let result = runtime()?.block_on(client.preview(action, body));
@@ -754,6 +987,31 @@ fn preview(args: ActionArgs, json: bool) -> Result<()> {
     } else {
         Err(ExitCode(1).into())
     }
+}
+
+/// A chained preview: one request, the API's answer printed as is with
+/// --json, else one row per step. There is no chained invoke, so nothing
+/// here offers to run or apply it.
+fn preview_chain(target: &SandboxTarget, steps: &[ChainStep], json: bool) -> Result<()> {
+    let client = SandboxClient::from_env().targeting(target.sandbox.as_deref());
+    let result = runtime()?.block_on(client.preview_chain(steps));
+    let body = result.map_err(|refusal| action_refused(&refusal, None, json))?;
+    if json {
+        println!("{body}");
+    } else {
+        print!("{}", render_chain(&body, steps));
+    }
+    if chain::passed(&body, steps) {
+        Ok(())
+    } else {
+        Err(ExitCode(1).into())
+    }
+}
+
+/// The human rendering of a chained `a4 sandbox preview`, hints in CLI
+/// terms.
+pub fn render_chain(body: &Value, steps: &[ChainStep]) -> String {
+    chain::render(body, steps, cli_terms)
 }
 
 fn invoke(args: InvokeArgs, json: bool) -> Result<()> {
@@ -1017,7 +1275,7 @@ pub fn render_preview(body: &Value, action: SandboxActionName) -> String {
     }
     if passed {
         out.push_str(
-            "Nothing was signed or sent. Run it with `a4 sandbox invoke` and the same flags.\n",
+            "Nothing was signed or sent. To execute it, if that was asked for, run `a4 sandbox invoke` with the same flags.\n",
         );
     } else if let Some(reason) = body["reason"].as_str().or_else(|| body["error"].as_str()) {
         out.push_str(&format!("{reason}\n"));
@@ -2788,6 +3046,123 @@ mod tests {
         let mut argv = vec!["a4"];
         argv.extend(args);
         <Cli as clap::Parser>::try_parse_from(argv).unwrap().action
+    }
+
+    fn preview_args(args: &[&str]) -> Result<PreviewArgs, clap::Error> {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            preview: PreviewArgs,
+        }
+        let mut argv = vec!["a4"];
+        argv.extend(args);
+        <Cli as clap::Parser>::try_parse_from(argv).map(|cli| cli.preview)
+    }
+
+    #[test]
+    fn steps_become_the_chains_call_and_invoke_steps_in_order() {
+        let steps = preview_args(&[
+            "--step",
+            r#"call:KLend/transactions.obligation.deposit={"reserve":"R","amount":{"ui":"1"}}"#,
+            "--step",
+            r#"invoke:[{"program":"KLend","instruction":"borrowObligationLiquidity"}]"#,
+            "--step",
+            r#"invoke:{"instructions":[{"program":"KLend","instruction":"repay"}],"transactionFormat":"v0"}"#,
+            "--step",
+            "call: KLend / transactions.obligation.withdraw",
+        ])
+        .unwrap()
+        .chain_steps()
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            chain::body(&steps),
+            json!({ "steps": [
+                { "call": { "program": "KLend", "function": "transactions.obligation.deposit",
+                            "input": { "reserve": "R", "amount": { "ui": "1" } } } },
+                { "invoke": { "instructions": [
+                    { "program": "KLend", "instruction": "borrowObligationLiquidity" }] } },
+                { "invoke": { "instructions": [{ "program": "KLend", "instruction": "repay" }],
+                              "transactionFormat": "v0" } },
+                { "call": { "program": "KLend", "function": "transactions.obligation.withdraw" } },
+            ] })
+        );
+        // A single action is no chain.
+        assert_eq!(
+            preview_args(&["--withdraw", "5"])
+                .unwrap()
+                .chain_steps()
+                .unwrap(),
+            None
+        );
+        // Inline --chain JSON, as the array or under `steps`.
+        for chain in [
+            r#"[{"call":{"program":"P","function":"f"}}]"#,
+            r#" {"steps":[{"call":{"program":"P","function":"f"}}]}"#,
+        ] {
+            let steps = preview_args(&["--chain", chain])
+                .unwrap()
+                .chain_steps()
+                .unwrap()
+                .unwrap();
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].kind(), "call");
+        }
+    }
+
+    #[test]
+    fn bad_steps_are_refused_with_what_a_step_is() {
+        for (step, words) in [
+            ("withdraw:5", "a withdraw has no chained form"),
+            ("apply:{}", "call:PROGRAM/FUNCTION=INPUT or invoke:ARGS"),
+            ("call:KLend", "call:PROGRAM/FUNCTION=INPUT"),
+            ("call:/f", "call:PROGRAM/FUNCTION=INPUT"),
+            ("call:P/f={", "not valid JSON"),
+            ("invoke:5", "not a number"),
+        ] {
+            let error = parse_step(step).unwrap_err().to_string();
+            assert!(error.contains(words), "{step}: {error}");
+        }
+        assert!(step_reads_stdin("invoke:-"));
+        assert!(step_reads_stdin("call:P/f=-"));
+        assert!(!step_reads_stdin("call:P/f=@-"));
+        // A chain and one action are never mixed, and a chain takes no
+        // transaction options of its own.
+        for args in [
+            vec!["--chain", "[]", "--withdraw", "1"],
+            vec!["--step", "call:P/f", "--call", "P", "f"],
+            vec!["--step", "call:P/f", "--chain", "[]"],
+            vec!["--step", "call:P/f", "--compute-unit-price", "1"],
+            vec![],
+        ] {
+            assert!(preview_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_rendering_says_what_ran_on_what_and_never_offers_to_apply() {
+        let steps: Vec<ChainStep> = serde_json::from_value(json!([
+            { "call": { "program": "P", "function": "transactions.obligation.deposit" } },
+            { "call": { "program": "P", "function": "transactions.obligation.borrow" } },
+        ]))
+        .unwrap();
+        let body = json!({
+            "pass": false, "failedStep": 1,
+            "steps": [
+                { "index": 0, "kind": "call", "status": "passed", "state": "chain" },
+                { "index": 1, "kind": "call", "status": "failed", "state": "simulated",
+                  "httpStatus": 422,
+                  "error": { "code": "sandbox-intent-invalid", "error": "cannot fill obligation",
+                             "reason": "sandbox-preview-chain-fill-unsupported" } },
+            ],
+        });
+        let text = render_chain(&body, &steps);
+        assert!(text.contains("simulated state from step 0"), "{text}");
+        assert!(text.contains("(sandbox-intent-invalid)"), "{text}");
+        assert!(text.contains("earlier step creates"), "{text}");
+        assert!(!text.contains("not run"), "{text}");
+        assert!(!text.contains("sandbox_"), "{text}");
+        assert!(!text.contains("a4 sandbox invoke"), "{text}");
     }
 
     #[test]
