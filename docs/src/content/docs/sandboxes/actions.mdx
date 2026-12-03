@@ -9,7 +9,9 @@ Each needs a [grant](/sandboxes/agents/#grants) (a `call` runs under the
 `invoke` grant), and each can be previewed first with `sandbox_preview`,
 which takes the same arguments.
 
-The loop is: **discover → preview → invoke.**
+The loop is: **discover → preview**, then **invoke** only when the user has
+asked for the action to run. A preview answers "would this work, and what
+would it cost?" without moving anything; most questions stop there.
 
 1. `sandbox_status` and `sandbox_rules`: what the wallet holds, which actions
    this agent holds, and which programs, instructions and functions are
@@ -21,28 +23,36 @@ The loop is: **discover → preview → invoke.**
    for you from the mints you give (see [Function inputs](#function-inputs)).
 3. `sandbox_preview`: a dry run. Returns `pass` with what the wallet would
    lose and the transaction it built, or the refusal. A sequence whose steps
-   depend on each other can be previewed as one
-   [chain](#chained-preview).
-4. `sandbox_invoke`: runs it.
+   depend on each other is previewed as one [chain](#chained-preview).
+4. `sandbox_invoke`: runs a single action for real. Use it only when the
+   user has asked for that action to be executed, never just to make a
+   later preview possible.
 
-Each `sandbox_preview` (or `a4 sandbox preview`) is one action, checked
-against the chain as it is now, and independent of the last preview. A
-preview signs nothing and keeps nothing: the accounts it would create and the
-balances and positions it would change exist only in that dry run. Later
-previews, invokes and `sandbox_holdings` read on-chain state, and a preview
-adds no entry to `sandbox_history`, the sandbox's log of its actions. A
-preview of one step therefore can't see what an earlier step would create. A
-first Kamino Lend or Save deposit, for example, creates the obligation that a
-borrow, repay or withdraw then uses. Preview the earlier step and invoke it
-once the user has authorized it, and check that it `landed` before you
-preview the next. An invoke can return `status: "sent"` (and
+Each single `sandbox_preview` (or `a4 sandbox preview` with one action) is
+checked against the chain as it is now, and is independent of the last
+preview. A preview signs nothing and keeps nothing: the accounts it would
+create and the balances and positions it would change exist only in that dry
+run. Later previews, invokes and `sandbox_holdings` read on-chain state, and
+a preview adds no entry to `sandbox_history`, the sandbox's log of its
+actions. A single preview of one step therefore can't see what an earlier
+step would create. A first Kamino Lend or Save deposit, for example, creates
+the obligation that a borrow, repay or withdraw then uses.
+
+To evaluate a dependent sequence, such as a deposit then a borrow, preview it
+as one [chain](#chained-preview) (`sandbox_preview` with `steps`, or
+`a4 sandbox preview --chain` / `--step`): each later step runs on the
+simulated state the earlier ones left, and nothing is signed or recorded.
+This is the default way to answer "would this sequence work?". Don't deposit
+or run any earlier step just to make a later preview pass.
+
+Only when the user has asked for the sequence to be executed, run each action
+on its own: invoke the earlier step, and check that it `landed` before you
+preview and invoke the next. An invoke can return `status: "sent"` (and
 `a4 sandbox invoke` can exit successfully) before the transaction lands, when
 the account it creates may not exist yet: look the action up with
 `sandbox_action` (or `a4 sandbox action --idempotency-key <key>`) by its
 idempotency key until it is `landed`. Or use a wallet that already holds that
-state on-chain. A passing deposit preview does not make the next preview
-pass, and don't deposit just to make a later preview pass unless the user has
-explicitly authorized that deposit.
+state on-chain.
 
 Without a stdio MCP server, the same loop runs in one-shot CLI commands:
 `a4 sandbox status` and `a4 sandbox rules show`, then `a4 sandbox preview`

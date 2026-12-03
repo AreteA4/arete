@@ -135,7 +135,9 @@ fn instruction_names(instructions: &Value) -> Option<String> {
 /// Whether `answer` is a chain result for `sent`: a boolean `pass`, and
 /// one step object per step sent, in order, each with its `index` (its
 /// position), the `kind` of the step sent there, and a known `status`.
-/// Nothing missing is filled in from the request.
+/// Nothing missing is filled in from the request. The statuses must read
+/// as a chain does: steps that passed, then at most the one that stopped
+/// it, then steps not run; no step after a stop can have run.
 /// `pass: true` must have every step `passed`. Anything else is not read
 /// as a result at all, so a pass is never reported from a malformed or
 /// partial answer.
@@ -153,6 +155,7 @@ pub fn check_answer(answer: &Value, sent: &[ChainStep]) -> Result<(), String> {
             steps.len()
         ));
     }
+    let mut stopped_at: Option<usize> = None;
     for (position, step) in steps.iter().enumerate() {
         if !step.is_object() {
             return Err(format!("step {position} is not an object"));
@@ -172,6 +175,16 @@ pub fn check_answer(answer: &Value, sent: &[ChainStep]) -> Result<(), String> {
         let status = step.get("status").and_then(Value::as_str);
         if !status.is_some_and(|status| STATUSES.contains(&status)) {
             return Err(format!("step {position} has no known `status`"));
+        }
+        if let Some(stop) = stopped_at {
+            if status != Some("notRun") {
+                return Err(format!(
+                    "step {position} is `{}` after step {stop} stopped the chain",
+                    status.unwrap_or_default()
+                ));
+            }
+        } else if status != Some("passed") {
+            stopped_at = Some(position);
         }
         if pass && status != Some("passed") {
             return Err(format!(
@@ -698,6 +711,16 @@ mod tests {
             (
                 json!({ "pass": true, "steps": [step(0, "passed"), step(1, "notRun")] }),
                 "step 1 is `notRun`",
+            ),
+            // Nothing runs after the step that stopped the chain, so a
+            // note can never count a skipped step as run.
+            (
+                json!({ "pass": false, "steps": [step(0, "notRun"), step(1, "passed")] }),
+                "step 1 is `passed` after step 0 stopped the chain",
+            ),
+            (
+                json!({ "pass": false, "steps": [step(0, "failed"), step(1, "warned")] }),
+                "step 1 is `warned` after step 0 stopped the chain",
             ),
             (
                 json!({ "pass": false, "steps": [step(0, "passed"), step(2, "failed")] }),

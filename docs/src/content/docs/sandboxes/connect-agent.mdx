@@ -221,13 +221,15 @@ without skills, put guidance like this in the agent's instructions:
   the task is for before acting.
 - Read `sandbox_status` and `sandbox_rules` before acting; use only programs
   and instructions they list.
-- Preview every action with `sandbox_preview` before `sandbox_invoke`
-  (`a4 sandbox preview` before `a4 sandbox invoke` without MCP). Each
-  preview is one action and persists nothing, so a later preview still sees
-  the chain as it is: when a step needs accounts an earlier step creates,
-  invoke the authorized earlier step first and confirm it is `landed` (a
-  `sent` result may not have landed yet: look it up with `sandbox_action` by
-  its idempotency key) before previewing the next. See
+- Preview every action with `sandbox_preview` (`a4 sandbox preview`
+  without MCP), and run `sandbox_invoke` (`a4 sandbox invoke`) only when the
+  user has asked for that action to be executed. A single preview persists
+  nothing, so to check a sequence whose later steps need accounts an earlier
+  step creates, preview it as one chain (`steps`, or `--chain` / `--step`)
+  instead of running the earlier step. Only when executing a sequence the
+  user asked for, invoke each step and confirm it is `landed` (a `sent`
+  result may not have landed yet: look it up with `sandbox_action` by its
+  idempotency key) before previewing and invoking the next. See
   [Actions](/sandboxes/actions/).
 - Pass amounts as decimal strings in the smallest unit.
 - On a refusal, follow its `hint`. With `retryable: false`, change the request
