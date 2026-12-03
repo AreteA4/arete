@@ -227,18 +227,75 @@ pub(crate) fn install_binary(src: &Path, target: &Path) -> Result<()> {
     }
 }
 
-/// The removal command for a shadowing `a4` (never executed, only printed).
-pub(crate) fn removal_command(other: &Path) -> String {
-    let text = other.to_string_lossy();
-    if text.contains(".cargo") {
-        "cargo uninstall a4-cli".to_string()
-    } else if text.contains("node_modules") || text.contains("npm") || text.contains(".nvm") {
-        "npm uninstall -g @usearete/a4".to_string()
+/// The removal command for a shadowing `a4` (never executed, only printed),
+/// or `None` when no command is known to remove exactly that file.
+///
+/// A copy that `cargo install` put in `<root>/bin` (its metadata in `<root>`
+/// lists `a4-cli`) gets `cargo uninstall --root <root> --bin a4 a4-cli`.
+/// The command is pinned to that root because without `--root`, Cargo picks
+/// the root from `CARGO_INSTALL_ROOT`, `install.root` or `CARGO_HOME`, which
+/// can hold a different copy, such as the recorded install. Other Cargo
+/// copies get no command. `npm uninstall -g` acts on npm's global prefix,
+/// which is not known here, so npm copies get no command either.
+pub(crate) fn removal_command(other: &Path) -> Option<String> {
+    let text = other.to_str()?;
+    if let Some(root) = cargo_install_root(other) {
+        let root = shell_literal(root.to_str()?)?;
+        Some(format!("cargo uninstall --root {root} --bin a4 a4-cli"))
+    } else if text.contains(".cargo")
+        || text.contains("node_modules")
+        || text.contains("npm")
+        || text.contains(".nvm")
+    {
+        None
     } else if cfg!(windows) {
-        format!("Remove-Item \"{text}\"")
+        Some(format!("Remove-Item -LiteralPath {}", shell_literal(text)?))
     } else {
-        format!("rm \"{text}\"")
+        Some(format!("rm -- {}", shell_literal(text)?))
     }
+}
+
+/// `text` as one literal word for the shell the hint is pasted into
+/// (PowerShell on Windows, a POSIX shell or fish elsewhere), so `$`,
+/// backticks, quotes and spaces in a path are not expanded or split. `None`
+/// when it has control characters, which a pasted line cannot carry safely,
+/// or, outside Windows, a backslash: fish reads `\\` and `\'` inside single
+/// quotes as escapes, so no single-quoted form means the same path in every
+/// supported shell.
+fn shell_literal(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) || (!cfg!(windows) && text.contains('\\')) {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        // PowerShell single-quoted strings are literal; `'` (and its
+        // typographic forms, which PowerShell also accepts) is doubled.
+        let mut quoted = String::from("'");
+        for c in text.chars() {
+            if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                quoted.push(c);
+            }
+            quoted.push(c);
+        }
+        quoted.push('\'');
+        quoted
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    })
+}
+
+/// The Cargo install root that holds `binary` as `a4-cli`'s binary: its
+/// directory is `<root>/bin` and `<root>/.crates2.json` or `.crates.toml`
+/// records `a4-cli`.
+fn cargo_install_root(binary: &Path) -> Option<PathBuf> {
+    let bin = binary.parent()?;
+    if bin.file_name()? != "bin" || binary.file_name()? != platform::binary_file_name() {
+        return None;
+    }
+    let root = absolute(bin.parent()?).ok()?;
+    [".crates2.json", ".crates.toml"]
+        .iter()
+        .any(|file| fs::read_to_string(root.join(file)).is_ok_and(|text| text.contains("a4-cli")))
+        .then_some(root)
 }
 
 /// The two stdout lines every install prints last, even with `--json`.
@@ -292,14 +349,132 @@ mod tests {
 
     #[test]
     fn removal_commands_match_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let a4 = platform::binary_file_name();
+
+        // A Cargo install root that records a4-cli: pinned to that root.
+        let cargo_home = dir.path().join(".cargo");
+        fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        fs::write(
+            cargo_home.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            removal_command(Path::new("/Users/x/.cargo/bin/a4")),
-            "cargo uninstall a4-cli"
+            removal_command(&cargo_home.join("bin").join(a4)),
+            Some(format!(
+                "cargo uninstall --root {} --bin a4 a4-cli",
+                shell_literal(cargo_home.to_str().unwrap()).unwrap()
+            ))
         );
+
+        // A `.cargo/bin` copy without that metadata: no command.
+        let other = dir.path().join("other/.cargo");
+        fs::create_dir_all(other.join("bin")).unwrap();
+        assert_eq!(removal_command(&other.join("bin").join(a4)), None);
+        fs::write(
+            other.join(".crates.toml"),
+            "[v1]\n\"ripgrep 14.0.0\" = [\"rg\"]\n",
+        )
+        .unwrap();
+        assert_eq!(removal_command(&other.join("bin").join(a4)), None);
+
+        // `npm uninstall -g` acts on npm's global prefix, not this path.
         assert_eq!(
             removal_command(Path::new("/usr/local/lib/node_modules/.bin/a4")),
-            "npm uninstall -g @usearete/a4"
+            None
         );
-        assert!(removal_command(Path::new("/opt/bin/a4")).contains("/opt/bin/a4"));
+        assert!(removal_command(Path::new("/opt/bin/a4"))
+            .unwrap()
+            .contains("/opt/bin/a4"));
+    }
+
+    #[test]
+    fn shell_literals_reject_control_characters() {
+        assert_eq!(shell_literal("/tmp/a\nb"), None);
+        assert_eq!(removal_command(Path::new("/opt/a\nb/a4")), None);
+    }
+
+    /// A pasted hint must name exactly the verified path: `$PROFILE`,
+    /// `$(...)`, backticks, quotes and spaces stay literal in a POSIX shell,
+    /// and in fish when it is installed.
+    #[cfg(unix)]
+    #[test]
+    fn removal_hints_round_trip_through_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("we'ird $PROFILE $(echo x) `id` \"q\" root");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
+        let command = removal_command(&root.join("bin/a4")).unwrap();
+        let args = command
+            .strip_prefix("cargo uninstall --root ")
+            .and_then(|rest| rest.strip_suffix(" --bin a4 a4-cli"))
+            .unwrap_or_else(|| panic!("{command}"));
+        for shell in shells() {
+            let printed = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("printf %s {args}"))
+                .env("PROFILE", "/elsewhere")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(printed.stdout).unwrap(),
+                root.to_str().unwrap(),
+                "{shell}"
+            );
+        }
+
+        let other = dir.path().join("opt $HOME/bin/a4");
+        let command = removal_command(&other).unwrap();
+        let word = command.strip_prefix("rm -- ").unwrap();
+        for shell in shells() {
+            let printed = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("printf %s {word}"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(printed.stdout).unwrap(),
+                other.to_str().unwrap(),
+                "{shell}"
+            );
+        }
+    }
+
+    /// `sh`, plus fish when it is on PATH.
+    #[cfg(unix)]
+    fn shells() -> Vec<&'static str> {
+        let fish = std::process::Command::new("fish")
+            .args(["-c", "true"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if fish {
+            vec!["sh", "fish"]
+        } else {
+            vec!["sh"]
+        }
+    }
+
+    /// Fish reads `\\` and `\'` inside single quotes as escapes, so a path
+    /// with a backslash has no literal that means the same path in both
+    /// shells: the hint falls back to the neutral PATH advice.
+    #[cfg(unix)]
+    #[test]
+    fn backslash_paths_get_no_removal_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("back\\\\slash");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"a4-cli 0.63.0":{"bins":["a4"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(removal_command(&root.join("bin/a4")), None);
+        assert_eq!(removal_command(Path::new("/opt/a\\b/a4")), None);
+        assert_eq!(shell_literal("/opt/a\\b"), None);
     }
 }

@@ -23,7 +23,7 @@ use super::path_edit;
 use super::platform::{
     asset_name, binary_file_name, default_install_dir, platform_key, shadowing_binary,
 };
-use super::receipt::{Receipt, RECEIPT_SCHEMA_VERSION};
+use super::receipt::{self, Receipt, RECEIPT_SCHEMA_VERSION};
 use super::{
     absolute, current_version, home_dir, install_binary, now_rfc3339, path_edits_disabled,
     print_final_lines, removal_command, same_file, shell_basename, InstallArgs,
@@ -101,7 +101,20 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
         "installed"
     };
 
-    // 4. Receipt.
+    // 4. Receipt. There is one receipt, and `a4 self update`, `a4 doctor` and
+    //    `a4 init` treat its binary as the install. A second install to
+    //    another directory must not take it from a working install, so it
+    //    moves only for the default directory, a reinstall of the recorded
+    //    binary, or a recorded binary that no longer exists.
+    let default_dir = absolute(&default_install_dir()?)?;
+    let take_receipt = match previous.as_ref() {
+        None => true,
+        Some(previous) => {
+            same_path(&previous.binary, &target)
+                || !previous.binary.exists()
+                || same_path(&install_dir, &default_dir)
+        }
+    };
     let modify_path = !(args.no_modify_path || path_edits_disabled());
     let receipt = Receipt {
         schema_version: RECEIPT_SCHEMA_VERSION,
@@ -115,7 +128,11 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
         modify_path,
         installed_at: now_rfc3339(),
     };
-    let receipt_path = receipt.save()?;
+    let receipt_path = if take_receipt {
+        receipt.save()?
+    } else {
+        receipt::receipt_path()?
+    };
 
     // 5. PATH.
     let home = home_dir()?;
@@ -145,6 +162,7 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
         };
         object.insert("status".into(), json!(status));
         object.insert("receipt".into(), json!(receipt_path));
+        object.insert("receiptUpdated".into(), json!(take_receipt));
         object.insert("pathModified".into(), json!(path_modified));
         object.insert("shadowedBy".into(), json!(shadowed_by));
         println!("{}", serde_json::to_string_pretty(&Value::Object(object))?);
@@ -163,11 +181,23 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
             target.display()
         )),
     }
-    if !verified {
+    if let Some(previous) = previous.as_ref().filter(|_| !take_receipt) {
         log(&format!(
             "  {}",
-            "Not verified: no --checksums/--signature given (recorded verified: false)".dimmed()
+            format!(
+                "Install receipt unchanged: a4 self update and a4 doctor still use {}",
+                previous.binary.display()
+            )
+            .dimmed()
         ));
+    }
+    if !verified {
+        let note = if take_receipt {
+            "Not verified: no --checksums/--signature given (recorded verified: false)"
+        } else {
+            "Not verified: no --checksums/--signature given"
+        };
+        log(&format!("  {}", note.dimmed()));
     }
     if !modify_path {
         log(&format!(
@@ -191,11 +221,18 @@ pub fn run(args: InstallArgs, json: bool) -> Result<()> {
     }
     if let Some(other) = &shadowed_by {
         log(&format!(
-            "{} Another a4 at {} comes first on PATH and will shadow {}. Remove it with: {}",
+            "{} Another a4 at {} comes first on PATH and will shadow {}. {}",
             symbols::WARNING.yellow().bold(),
             other.display(),
             target.display(),
-            removal_command(other)
+            shadow_advice(
+                other,
+                &src,
+                previous.as_ref(),
+                &target,
+                &install_dir,
+                removal_command(other)
+            )
         ));
     }
     log(&format!(
@@ -223,6 +260,29 @@ fn modify_system_path(install_dir: &Path, home: &Path) -> Result<Vec<PathBuf>> {
     }
 }
 
+/// What to do about an `a4` that shadows `target` on PATH. `removal`, the
+/// command that removes exactly `other` (if any), is offered only when
+/// `other` is neither the running binary nor the recorded install, since
+/// either may be the one the user depends on.
+fn shadow_advice(
+    other: &Path,
+    running: &Path,
+    recorded: Option<&Receipt>,
+    target: &Path,
+    install_dir: &Path,
+    removal: Option<String>,
+) -> String {
+    let in_use = same_file(other, running) || recorded.is_some_and(|r| same_path(&r.binary, other));
+    match removal.filter(|_| !in_use) {
+        Some(command) => format!("Remove it with: {command}"),
+        None => format!(
+            "Run {} by its full path, or put {} first on PATH to make it the default.",
+            target.display(),
+            install_dir.display()
+        ),
+    }
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     a == b || same_file(a, b)
 }
@@ -238,4 +298,89 @@ fn display_home(path: &Path, home: &Path) -> String {
 /// `A4_BIN=` / `export PATH=` lines.
 fn log(message: &str) {
     eprintln!("{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(binary: &Path) -> Receipt {
+        Receipt {
+            schema_version: RECEIPT_SCHEMA_VERSION,
+            version: "0.13.0".into(),
+            binary: binary.to_path_buf(),
+            install_dir: binary.parent().unwrap().to_path_buf(),
+            platform: "linux-x64".into(),
+            source: "sh".into(),
+            install_source: None,
+            verified: true,
+            modify_path: true,
+            installed_at: "2026-09-10T12:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn shadow_advice_never_deletes_the_recorded_or_running_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let working = dir.path().join("home/.local/bin/a4");
+        let running = dir.path().join("tmp/a4");
+        let scratch_dir = dir.path().join("scratch");
+        let target = scratch_dir.join("a4");
+        for path in [&working, &running] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "a4").unwrap();
+        }
+
+        let neutral = format!(
+            "Run {} by its full path, or put {} first on PATH to make it the default.",
+            target.display(),
+            scratch_dir.display()
+        );
+        // The recorded install shadows the new copy.
+        let cargo_uninstall =
+            || Some("cargo uninstall --root '/x/.cargo' --bin a4 a4-cli".to_string());
+        let advice = shadow_advice(
+            &working,
+            &running,
+            Some(&recorded(&working)),
+            &target,
+            &scratch_dir,
+            cargo_uninstall(),
+        );
+        assert_eq!(advice, neutral);
+        // The running binary shadows the new copy (no receipt yet).
+        let advice = shadow_advice(
+            &running,
+            &running,
+            None,
+            &target,
+            &scratch_dir,
+            cargo_uninstall(),
+        );
+        assert_eq!(advice, neutral);
+        // Any other copy gets its removal command, when one targets exactly it.
+        let cargo = dir.path().join("home/.cargo/bin/a4");
+        let advice = shadow_advice(
+            &cargo,
+            &running,
+            Some(&recorded(&working)),
+            &target,
+            &scratch_dir,
+            cargo_uninstall(),
+        );
+        assert_eq!(
+            advice,
+            "Remove it with: cargo uninstall --root '/x/.cargo' --bin a4 a4-cli"
+        );
+        // No such command: the neutral hint.
+        let advice = shadow_advice(
+            &cargo,
+            &running,
+            Some(&recorded(&working)),
+            &target,
+            &scratch_dir,
+            None,
+        );
+        assert_eq!(advice, neutral);
+    }
 }

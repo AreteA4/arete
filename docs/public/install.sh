@@ -62,28 +62,80 @@ done
 
 have curl || have wget || die "need curl or wget on PATH (e.g. apt-get install -y curl ca-certificates)"
 
-# http_get URL DEST: sets http_status to the HTTP status (000 on transport failure).
+# http_get URL DEST [SECONDS]: sets http_status to the HTTP status (000 on
+# transport failure). SECONDS bounds a lookup that only shapes a message.
 http_get() {
   if have curl; then
-    http_status=$(curl -sSL --retry 2 -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
+    # --max-time bounds each attempt, so a bounded lookup makes one attempt.
+    if [ -n "${3:-}" ]; then retries=0; else retries=2; fi
+    http_status=$(curl -sSL --retry "$retries" ${3:+--max-time "$3"} -o "$2" -w '%{http_code}' "$1" 2>/dev/null) || http_status="000"
   else
-    # wget exits 8 on an HTTP error response (treated as 404) and 4 on a network failure.
-    if wget -qO "$2" "$1" 2>/dev/null; then http_status=200; elif [ $? -eq 8 ]; then http_status=404; else http_status=000; fi
+    # wget exits 8 on any HTTP error response, so read the final status line
+    # from its server response (-S). Unknown status: 000 (generic failure).
+    if wget -S ${3:+--timeout="$3" --tries=1} -O "$2" "$1" 2>"$tmp/wget.log"; then
+      http_status=200
+    else
+      http_status=$(sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$tmp/wget.log" | sed -n '$p')
+      [ -n "$http_status" ] || http_status=000
+    fi
   fi
 }
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t a4-install)
 trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 
-if [ -z "$version" ]; then
-  http_get "$LATEST_URL" "$tmp/latest.json"
-  [ "$http_status" = 200 ] || die "could not fetch $LATEST_URL (HTTP $http_status). Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
-  version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
-  [ -n "$version" ] || die "no \"version\" field in $LATEST_URL. Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
-fi
-version=${version#v}
+# fetch_latest [SECONDS]: sets latest to the version latest.json names ("" when
+# unreadable).
+fetch_latest() {
+  latest=""
+  http_get "$LATEST_URL" "$tmp/latest.json" ${1:+"$1"}
+  [ "$http_status" = 200 ] || return 0
+  latest=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -n 1)
+}
 
-# 3. Download asset, checksums.txt, checksums.txt.minisig.
+if [ -z "$version" ]; then
+  fetch_latest
+  [ "$http_status" = 200 ] || die "could not fetch $LATEST_URL (HTTP $http_status). Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
+  [ -n "$latest" ] || die "no \"version\" field in $LATEST_URL. Pass a version: sh -s -- 0.13.0 or set A4_VERSION"
+  version=$latest
+fi
+
+# The version goes into the download URL: strict semver, one optional leading v.
+requested=$version
+version=${version#v}
+case "$version" in
+  *[!0-9A-Za-z.+-]*) version_ok=false ;;
+  *) if printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then version_ok=true; else version_ok=false; fi ;;
+esac
+[ "$version_ok" = true ] || die "'$requested' is not a semver version (expected x.y.z, for example 0.13.0)"
+
+# release_tag: sets tag_state to exists, missing or unknown from the
+# release's tag page (GitHub-shaped bases only).
+release_tag() {
+  tag_state=unknown
+  case "$base" in */releases/download/?*) ;; *) return 0 ;; esac
+  http_get "${base%/releases/download/*}/releases/tag/${base##*/releases/download/}" "$tmp/tag.html" 20
+  case "$http_status" in 200) tag_state=exists ;; 404) tag_state=missing ;; esac
+}
+
+# missing_release URL FILE: a 404 for the version latest.json names is a
+# release still being published. For any other version the tag page decides:
+# no tag means the release does not exist; a tag means the release lacks the
+# file, perhaps only until its upload finishes. Files upload in any order.
+missing_release() {
+  fetch_latest 20
+  [ "$latest" != "$version" ] || die "Release $version is still publishing; retry in a few minutes (missing $1)"
+  if [ -n "$latest" ]; then latest_hint=". The latest version is $latest; omit the version to install it"
+  else latest_hint=""; fi
+  release_tag
+  case "$tag_state" in
+    exists) die "Release $version exists but has no $2 (missing $1); its files may still be uploading, or it has no build for $platform" ;;
+    missing) die "a4 $version does not exist (missing $1)$latest_hint" ;;
+    *) die "a4 $version was not found (missing $1), and whether that release exists could not be checked$latest_hint" ;;
+  esac
+}
+
+# 3. Download checksums.txt, checksums.txt.minisig, asset.
 if [ -n "${A4_MANIFEST_BASE_URL:-}" ]; then
   base=${A4_MANIFEST_BASE_URL%/}
   case "$base" in
@@ -95,13 +147,13 @@ else
 fi
 
 log "Installing a4 $version ($platform) from $base"
-for file in "$asset" checksums.txt checksums.txt.minisig; do
+for file in checksums.txt checksums.txt.minisig "$asset"; do
   dest="$tmp/$file"
   [ "$file" = "$asset" ] && dest="$tmp/a4"
   http_get "$base/$file" "$dest"
   case "$http_status" in
     200) ;;
-    404) die "Release $version is still publishing; retry in a few minutes (missing $base/$file)" ;;
+    404) missing_release "$base/$file" "$file" ;;
     *) die "download of $base/$file failed (HTTP $http_status). Check network/proxy settings and retry" ;;
   esac
 done

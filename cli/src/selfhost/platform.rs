@@ -68,6 +68,22 @@ pub fn release_base_url(version: &str) -> String {
     }
 }
 
+/// Tag page of the `a4-cli-v<version>` release, used to tell a release that
+/// does not exist from one whose files are not all uploaded. Derived from the
+/// release base URL when it has the GitHub shape (`.../releases/download/<tag>`);
+/// `None` for any other base.
+pub fn release_tag_url(version: &str) -> Option<String> {
+    tag_url_for_base(&release_base_url(version))
+}
+
+fn tag_url_for_base(base: &str) -> Option<String> {
+    let (prefix, tag) = base.rsplit_once("/releases/download/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    Some(format!("{prefix}/releases/tag/{tag}"))
+}
+
 /// URL of the latest-version pointer (`A4_LATEST_URL` overrides for tests).
 pub fn latest_url() -> String {
     std::env::var("A4_LATEST_URL")
@@ -195,6 +211,24 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_tag_url_needs_a_github_shaped_base() {
+        assert_eq!(
+            tag_url_for_base("https://github.com/AreteA4/arete/releases/download/a4-cli-v0.13.0")
+                .as_deref(),
+            Some("https://github.com/AreteA4/arete/releases/tag/a4-cli-v0.13.0")
+        );
+        assert_eq!(tag_url_for_base("http://127.0.0.1:1/a4-cli-v0.13.0"), None);
+        assert_eq!(
+            tag_url_for_base("http://127.0.0.1:1/releases/download/"),
+            None
+        );
+        assert_eq!(
+            tag_url_for_base("http://127.0.0.1:1/releases/download/a/b"),
+            None
+        );
+    }
 
     #[cfg(unix)]
     #[test]

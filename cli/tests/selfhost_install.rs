@@ -37,6 +37,7 @@ impl Sandbox {
         cmd.env_remove("CI")
             .env_remove("GITHUB_PATH")
             .env_remove("XDG_BIN_HOME")
+            .env_remove("CARGO_HOME")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("ARETE_HOME", &self.arete_home)
@@ -352,16 +353,18 @@ fn ci_env_skips_rc_edits_but_github_path_is_honoured() {
 fn shadowing_binary_is_reported_never_deleted() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
-    let cargo_bin = sandbox.home.join(".cargo").join("bin");
+    let cargo_home = sandbox.home.join(".cargo");
+    let cargo_bin = cargo_home.join("bin");
     fs::create_dir_all(&cargo_bin).unwrap();
     let other = cargo_bin.join("a4");
     fs::write(&other, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
-
     let path = std::env::join_paths([&cargo_bin, &sandbox.install_dir]).unwrap();
+
+    // Not recorded as a Cargo install: no command, the neutral hint.
     let output = sandbox
         .a4()
-        .env("PATH", path)
+        .env("PATH", &path)
         .args(["self", "install", "--json"])
         .output()
         .unwrap();
@@ -372,8 +375,150 @@ fn shadowing_binary_is_reported_never_deleted() {
         serde_json::json!(other.display().to_string())
     );
     let err = stderr(&output);
-    assert!(err.contains("cargo uninstall a4-cli"), "{err}");
+    assert!(!err.contains("cargo uninstall"), "{err}");
+    assert!(err.contains("by its full path"), "{err}");
     assert!(other.exists());
+
+    // Recorded by `cargo install` in ~/.cargo, while CARGO_INSTALL_ROOT points
+    // at the recorded install's root (~/.local): a bare `cargo uninstall
+    // a4-cli` would remove the recorded ~/.local/bin/a4, so the command is
+    // pinned to ~/.cargo and to the a4 binary.
+    fs::write(
+        cargo_home.join(".crates2.json"),
+        r#"{"installs":{"a4-cli 0.63.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["a4"]}}}"#,
+    )
+    .unwrap();
+    let output = sandbox
+        .a4()
+        .env("PATH", &path)
+        .env("CARGO_INSTALL_ROOT", sandbox.install_dir.parent().unwrap())
+        .args(["self", "install", "--force"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!(
+            "Remove it with: cargo uninstall --root '{}' --bin a4 a4-cli",
+            cargo_home.display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("cargo uninstall a4-cli"), "{err}");
+    assert!(other.exists());
+    assert!(sandbox.binary().exists());
+}
+
+#[test]
+fn second_install_elsewhere_keeps_the_receipt_and_never_suggests_deleting_it() {
+    let sandbox = Sandbox::new();
+    let first = sandbox
+        .a4()
+        .args(["self", "install", "--source", "sh"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let working = sandbox.binary();
+    let receipt_before = fs::read_to_string(sandbox.arete_home.join("receipt.json")).unwrap();
+
+    // From the working install, which comes first on PATH, install a second
+    // copy to a scratch directory.
+    let scratch = sandbox.home.join("scratch").join("inst_eq");
+    let scratch_binary = scratch.join(working.file_name().unwrap());
+    let path = std::env::join_paths([&sandbox.install_dir, &scratch]).unwrap();
+    let output = sandbox
+        .cmd(&working)
+        .env("PATH", path)
+        .arg("self")
+        .arg("install")
+        .arg(format!("--install-dir={}", scratch.display()))
+        .args(["--no-modify-path", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(scratch_binary.exists());
+
+    let (json, a4_bin, _) = parse_install_stdout(&stdout(&output));
+    assert_eq!(Path::new(&a4_bin), scratch_binary);
+    assert_eq!(json["receiptUpdated"], false);
+    assert_eq!(
+        json["shadowedBy"],
+        serde_json::json!(working.display().to_string())
+    );
+
+    // `a4 self update` and `a4 doctor` read the receipt: it still names the
+    // working install, byte for byte.
+    assert_eq!(
+        fs::read_to_string(sandbox.arete_home.join("receipt.json")).unwrap(),
+        receipt_before
+    );
+    assert_eq!(
+        Path::new(sandbox.receipt()["binary"].as_str().unwrap()),
+        working
+    );
+
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!(
+            "Another a4 at {} comes first on PATH and will shadow {}",
+            working.display(),
+            scratch_binary.display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "Run {} by its full path",
+            scratch_binary.display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("Remove"), "{err}");
+    assert!(!err.contains("rm --"), "{err}");
+    assert!(err.contains("Install receipt unchanged"), "{err}");
+    assert!(working.exists());
+
+    // Once the recorded binary is gone, the next install takes the receipt.
+    fs::remove_file(&working).unwrap();
+    let output = sandbox
+        .a4()
+        .args(["self", "install", "--install-dir"])
+        .arg(&scratch)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let (json, _, _) = parse_install_stdout(&stdout(&output));
+    assert_eq!(json["receiptUpdated"], true);
+    assert_eq!(
+        Path::new(sandbox.receipt()["binary"].as_str().unwrap()),
+        scratch_binary
+    );
+}
+
+#[test]
+fn install_to_the_default_dir_takes_the_receipt() {
+    let sandbox = Sandbox::new();
+    let scratch = sandbox.home.join("scratch");
+    let output = sandbox
+        .a4()
+        .args(["self", "install", "--install-dir"])
+        .arg(&scratch)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let output = sandbox
+        .a4()
+        .args(["self", "install", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let (json, _, _) = parse_install_stdout(&stdout(&output));
+    assert_eq!(json["receiptUpdated"], true);
+    assert_eq!(
+        Path::new(sandbox.receipt()["binary"].as_str().unwrap()),
+        sandbox.binary()
+    );
 }
 
 #[test]

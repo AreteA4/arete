@@ -242,13 +242,72 @@ function Get-HttpStatus($ErrorRecord) {
   return 0
 }
 
+# The version latest.json names, or $null when it cannot be read.
+function Get-LatestVersion {
+  try {
+    $latest = Invoke-WebRequest -Uri $LatestUrl -UseBasicParsing -TimeoutSec 20
+  } catch {
+    return $null
+  }
+  $match = [regex]::Match([string]$latest.Content, '"version"\s*:\s*"([^"]+)"')
+  if ($match.Success) { return $match.Groups[1].Value }
+  return $null
+}
+
+# The version goes into the download URL: strict semver, one optional leading v.
+# Returns the version without the v, or throws.
+function Get-ValidVersion([string]$Requested) {
+  $candidate = $Requested
+  if ($candidate.StartsWith('v')) { $candidate = $candidate.Substring(1) }
+  $pre = '(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+  $semver = "^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-$pre(\.$pre)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z"
+  if (-not [regex]::IsMatch($candidate, $semver)) {
+    throw "'$Requested' is not a semver version (expected x.y.z, for example 0.13.0)"
+  }
+  return $candidate
+}
+
+# What the release's tag page says about the release of a file URL: 'exists',
+# 'missing', or 'unknown' (not a GitHub-shaped URL, or the lookup failed).
+function Get-ReleaseTagState([string]$Url) {
+  $m = [regex]::Match($Url, '^(.*)/releases/download/([^/]+)/[^/]+\z')
+  if (-not $m.Success) { return 'unknown' }
+  try {
+    Invoke-WebRequest -Uri "$($m.Groups[1].Value)/releases/tag/$($m.Groups[2].Value)" -UseBasicParsing -TimeoutSec 20 | Out-Null
+    return 'exists'
+  } catch {
+    if ((Get-HttpStatus $_) -eq 404) { return 'missing' }
+    return 'unknown'
+  }
+}
+
+# A 404 for the version latest.json names is a release still being published.
+# For any other version the tag page decides: no tag means the release does
+# not exist; a tag means the release lacks the file, perhaps only until its
+# upload finishes. Files upload in any order.
+function Get-MissingReleaseMessage([string]$ReleaseVersion, [string]$Url, [string]$Latest, [string]$File, [string]$Tag) {
+  if ($Latest -ceq $ReleaseVersion) {
+    return "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
+  }
+  $hint = ''
+  if ($Latest) { $hint = ". The latest version is $Latest; omit -Version to install it" }
+  switch ($Tag) {
+    'exists' { return "Release $ReleaseVersion exists but has no $File (missing $Url); its files may still be uploading, or it has no build for win32-x64" }
+    'missing' { return "a4 $ReleaseVersion does not exist (missing $Url)$hint" }
+    default { return "a4 $ReleaseVersion was not found (missing $Url), and whether that release exists could not be checked$hint" }
+  }
+}
+
 function Get-Download([string]$Url, [string]$Dest, [string]$ReleaseVersion) {
   try {
     Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
   } catch {
     $status = Get-HttpStatus $_
     if ($status -eq 404) {
-      throw "Release $ReleaseVersion is still publishing; retry in a few minutes (missing $Url)"
+      $latest = Get-LatestVersion
+      $tag = 'unknown'
+      if ($latest -cne $ReleaseVersion) { $tag = Get-ReleaseTagState $Url }
+      throw (Get-MissingReleaseMessage $ReleaseVersion $Url $latest ($Url -replace '^.*/', '') $tag)
     }
     throw "download of $Url failed (HTTP $status): $($_.Exception.Message). Check network/proxy settings and retry"
   }
@@ -280,7 +339,7 @@ if (-not $Version) {
   if (-not $match.Success) { throw "no ""version"" field in $LatestUrl. Pass -Version x.y.z or set A4_VERSION" }
   $Version = $match.Groups[1].Value
 }
-$Version = $Version.TrimStart('v')
+$Version = Get-ValidVersion $Version
 
 # 3. Download asset, checksums.txt, checksums.txt.minisig into a temp dir.
 if ($env:A4_MANIFEST_BASE_URL) {
@@ -297,9 +356,9 @@ try {
   $checksums = Join-Path $tmp 'checksums.txt'
   $signature = Join-Path $tmp 'checksums.txt.minisig'
   Write-Log "Installing a4 $Version ($platform) from $base"
-  Get-Download "$base/$asset" $exe $Version
   Get-Download "$base/checksums.txt" $checksums $Version
   Get-Download "$base/checksums.txt.minisig" $signature $Version
+  Get-Download "$base/$asset" $exe $Version
 
   # 4. minisign signature over checksums.txt, bound to this release's tag, so
   #    neither a tampered file nor another release's signed checksums pass.

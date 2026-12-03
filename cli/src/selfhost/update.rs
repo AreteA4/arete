@@ -9,6 +9,7 @@
 //! `self-replace` crate so it works while this very binary is running, on
 //! Windows too.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde_json::json;
 
-use super::latest::{fetch_latest, is_newer};
+use super::latest::{compare_versions, fetch_latest, is_newer, parse_version_arg};
 use super::manifest::{download_client, download_release_file, fetch_manifest};
 use super::platform::{asset_name, platform_key};
 use super::receipt::Receipt;
@@ -37,18 +38,26 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
         Some(receipt) => receipt,
         None => bail!("{}", not_installed_message()),
     };
-    let current = current_version();
+    // Receipt metadata describes the recorded binary; with that binary gone it
+    // must not make a surviving copy report "up to date".
+    if !receipt.binary.exists() {
+        bail!("{}", missing_binary_message(&receipt.binary));
+    }
+    // The version being replaced. The swap targets `receipt.binary`, so when
+    // another copy runs this command, compare against the recorded install,
+    // not this binary.
+    let running_is_recorded =
+        std::env::current_exe().is_ok_and(|exe| same_file(&exe, &receipt.binary));
+    let current = if running_is_recorded {
+        current_version()
+    } else {
+        receipt.version.as_str()
+    };
 
     // 2. Target version.
     let explicit = args.version.is_some();
     let target = match args.version.as_deref() {
-        Some(version) => {
-            let version = version.trim().trim_start_matches('v').to_string();
-            semver::Version::parse(&version).with_context(|| {
-                format!("{version:?} is not a semver version (example: 0.13.0)")
-            })?;
-            version
-        }
+        Some(version) => parse_version_arg(version)?,
         None => {
             fetch_latest(LATEST_TIMEOUT)
                 .context("Could not determine the latest a4 version")?
@@ -61,8 +70,16 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
         is_newer(&target, current).unwrap_or(false)
     };
 
-    // 3. --check.
+    // 3. --check. An explicit VERSION is reported as available only when its
+    //    release exists (its manifest downloads), lists a build for this
+    //    platform, and is newer than the installed version; anything else
+    //    is never "available".
     if args.check {
+        if explicit {
+            fetch_manifest(&download_client(LATEST_TIMEOUT)?, &target)?
+                .require_platform(&target, platform_key()?)?;
+        }
+        let update_available = is_newer(&target, current).unwrap_or(false);
         if json {
             println!(
                 "{}",
@@ -74,7 +91,14 @@ pub fn run(args: UpdateArgs, json: bool) -> Result<()> {
                 }))?
             );
         } else if update_available {
-            eprintln!("a4 {target} is available (you have {current}). Run: a4 self update");
+            let command = if explicit {
+                format!("a4 self update {target}")
+            } else {
+                "a4 self update".to_string()
+            };
+            eprintln!("a4 {target} is available (you have {current}). Run: {command}");
+        } else if explicit && compare_versions(&target, current) == Some(Ordering::Less) {
+            eprintln!("a4 {target} is older than the installed a4 {current}; not an update");
         } else {
             eprintln!("a4 {current} is up to date");
         }
@@ -181,6 +205,19 @@ pub fn not_installed_message() -> String {
     message
 }
 
+/// Error when the receipt names a binary that no longer exists.
+pub fn missing_binary_message(binary: &Path) -> String {
+    let reinstall = if cfg!(windows) {
+        "irm https://docs.arete.run/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://arete.run/install.sh | sh"
+    };
+    format!(
+        "The installed a4 at {} is missing, so there is nothing to update. Reinstall with: {reinstall}",
+        binary.display()
+    )
+}
+
 fn running_from_cargo_bin() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -206,6 +243,7 @@ fn download_and_verify(version: &str, asset: &str, dir: &Path) -> Result<PathBuf
         symbols::ARROW.blue().bold()
     );
     let manifest = fetch_manifest(&client, version)?;
+    manifest.require_platform(version, platform_key()?)?;
     let asset_path = dir.join(asset);
     let checksums_path = dir.join(&manifest.checksums);
     let signature_path = dir.join(&manifest.signature);
