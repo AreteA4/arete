@@ -304,7 +304,8 @@ it passes the same rules, limits and checks as any other action:
    arrays of an Orca Whirlpool or Raydium CLMM swap itself, at preview and
    invoke; leave them out. Setup such as creating a token account or
    wrapping SOL is baseline plumbing: put it in the same action, in order.
-4. **`sandbox_preview`** with the same `action` and `args` until it passes,
+4. **`sandbox_preview`** of that single action, with the same `action` and
+   `args`, until it passes,
    then **`sandbox_invoke`**.
 
 Jupiter lists two swap functions, `transactions.swap.exactIn` and
@@ -388,8 +389,8 @@ On the CLI:
 
 ```bash
 a4 sandbox preview --chain steps.json
-a4 sandbox preview --step call:<program>/transactions.obligation.deposit=@deposit.json \
-                   --step call:<program>/transactions.obligation.borrow=@borrow.json
+a4 sandbox preview --step 'call:<program>/transactions.obligation.deposit=@deposit.json' \
+                   --step 'call:<program>/transactions.obligation.borrow=@borrow.json'
 ```
 
 Each step in the answer has a `status` (`passed`, `warned`, `failed` or
@@ -411,8 +412,8 @@ chain: a failed step carries the refusal a single preview would answer as
   chain's own codes.
 
 Nothing from a chain is signed, sent, recorded or applied, and a chain can't
-be invoked or applied. Run each action on its own with `sandbox_invoke`,
-which checks it again on the wallet's real state.
+be invoked or applied: `sandbox_invoke` only ever takes a single action, and
+checks it again on the wallet's real state.
 
 ## Transaction format
 

@@ -61,7 +61,7 @@ sequence whose steps depend on each other (deposit, then borrow), pass
 `sandbox_preview` `steps` (1 to 8 `{ call }` / `{ invoke }`) instead of
 `action`: later steps run on the simulated state earlier ones left, and the
 first step that does not pass stops the chain. A chain is a preview only; it
-is never invoked or applied, so run each action with `sandbox_invoke`. When
+is never invoked or applied (`sandbox_invoke` only takes a single action). When
 `sandbox_rules` lists `functions` for a program, run one with the `call`
 action instead of hand-assembling an `invoke`: it plans the whole instruction
 sequence (account setup, refreshes, wrapping SOL). Each function's `input`

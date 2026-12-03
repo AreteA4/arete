@@ -107,10 +107,12 @@ pub enum SandboxCommands {
     /// state and each later step on the simulated state the steps before it
     /// left. The first step that does not pass (warned included) stops the
     /// chain and the steps after it are not run. Prints one row per step
-    /// (index, kind, function, status, state, what it ran on), then the
-    /// failed step's code, error and hint and which steps were not run.
-    /// Exits 0 when the chain passes and 1 when a step fails or it returns
-    /// `pass: false`; a refusal of the whole chain exits as above. Each
+    /// (index, kind, function, status, state, what it ran on; `-` for a step
+    /// not run), then the failed step's code, error and hint and which steps
+    /// were not run. Exits 0 only when every step sent passed, and 1 when a
+    /// step fails, it returns `pass: false` or its answer does not report
+    /// every step (`sandbox-response-unreadable`); a refusal of the whole
+    /// chain exits as above. Each
     /// step counts as one preview against the rate limit. Nothing from a
     /// chain is signed, sent, recorded or applied, and a chain cannot be
     /// invoked or applied. With --chain or --step, --json prints the API's
@@ -124,8 +126,8 @@ pub enum SandboxCommands {
     ///   a4 sandbox preview --withdraw 50000000
     ///   a4 sandbox preview --chain steps.json
     ///   a4 sandbox preview \
-    ///     --step call:<program>/transactions.obligation.deposit=@deposit.json \
-    ///     --step call:<program>/transactions.obligation.borrow=@borrow.json
+    ///     --step 'call:<program>/transactions.obligation.deposit=@deposit.json' \
+    ///     --step 'call:<program>/transactions.obligation.borrow=@borrow.json'
     ///
     /// A steps file is `{"steps": [...]}` (or the array alone), each step
     /// `{"call": {program, function, input}}` or `{"invoke": {instructions}}`
@@ -963,7 +965,7 @@ fn preview_chain(target: &SandboxTarget, steps: &[ChainStep], json: bool) -> Res
     } else {
         print!("{}", render_chain(&body, steps));
     }
-    if chain::passed(&body) {
+    if chain::passed(&body, steps) {
         Ok(())
     } else {
         Err(ExitCode(1).into())

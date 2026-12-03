@@ -845,13 +845,10 @@ fn a_chain_file_is_one_dry_run_and_prints_each_step() {
     );
     row(
         "2 ",
-        &[
-            "invoke",
-            "repayObligationLiquidity",
-            "not run",
-            "simulated state from steps 0..1",
-        ],
+        &["invoke", "repayObligationLiquidity", "not run", " -"],
     );
+    // A step that never ran is not said to have run on anything.
+    assert!(!stdout.contains("from steps 0..1"), "{stdout}");
     assert!(
         stdout.contains(
             "Step 1 failed: The program's spend window has 0.05 SOL left (sandbox-limit-program-window)"
@@ -923,7 +920,14 @@ fn steps_are_given_in_order_and_a_passing_chain_exits_0() {
     assert!(!stdout.contains("not run"), "{stdout}");
     assert!(!stdout.contains("a4 sandbox invoke"), "{stdout}");
 
-    // The same with --json: the API's answer.
+    // One step with --json: the API's answer as is.
+    let one = json!({
+        "pass": true, "requestId": "req-q", "simulatedAccounts": 1, "simulatedBytes": 100,
+        "steps": [
+            { "index": 0, "kind": "call", "status": "passed", "state": "chain", "requestId": "req-q:0" },
+        ],
+    });
+    let (api, seen) = stub_api(vec![(CHAIN_ROUTE, 200, one.clone())]);
     let output = a4(
         home.path(),
         &api,
@@ -936,10 +940,10 @@ fn steps_are_given_in_order_and_a_passing_chain_exits_0() {
         ],
     );
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(json_out(&output), passed);
+    assert_eq!(json_out(&output), one);
     let requests = action_requests(&seen);
     assert_eq!(
-        requests[1].body,
+        requests[0].body,
         json!({ "steps": [{ "call": { "program": "KLend",
                                       "function": "transactions.obligation.deposit" } }] })
     );
@@ -1116,4 +1120,74 @@ fn a_chain_is_a_preview_alone_and_never_mixed_with_one_action() {
         assert!(stderr.contains(words), "{args:?}: {stderr}");
     }
     assert!(action_requests(&seen).is_empty());
+}
+
+/// An answer that does not report a result for every step sent is never
+/// read as a pass: it is an unreadable answer, exit 1, with or without
+/// --json.
+#[test]
+fn a_malformed_chain_answer_never_passes() {
+    for answer in [
+        json!({}),
+        json!({ "steps": [] }),
+        json!({ "pass": true, "steps": [] }),
+        json!({ "pass": true, "steps": [
+            { "index": 0, "kind": "call", "status": "passed" },
+            { "index": 1, "kind": "call", "status": "notRun" },
+        ] }),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (api, _seen) = stub_api(vec![(CHAIN_ROUTE, 200, answer.clone())]);
+        let args = [
+            "sandbox",
+            "preview",
+            "--step",
+            "call:KLend/transactions.obligation.deposit",
+            "--step",
+            "call:KLend/transactions.obligation.borrow",
+        ];
+        let mut with_json = vec!["--json"];
+        with_json.extend(args);
+        let output = a4(home.path(), &api, &with_json);
+        assert_eq!(output.status.code(), Some(1), "{answer}: {output:?}");
+        let shown = json_out(&output);
+        assert_eq!(shown["code"], "sandbox-response-unreadable", "{answer}");
+        assert_eq!(shown["chainSteps"], 2);
+
+        let output = a4(home.path(), &api, &args);
+        assert_eq!(output.status.code(), Some(1), "{answer}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("passes"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("sandbox-response-unreadable"), "{stderr}");
+    }
+}
+
+/// A bare 429 from the chain route (a proxy's, with no body) keeps the
+/// step count but not the claim that nothing was charged.
+#[test]
+fn a_bare_rate_limit_on_a_chain_keeps_the_generic_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let (api, _seen) = stub_api(vec![(CHAIN_ROUTE, 429, Value::Null)]);
+    let output = a4(
+        home.path(),
+        &api,
+        &[
+            "--json",
+            "sandbox",
+            "preview",
+            "--step",
+            "call:KLend/transactions.obligation.deposit",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    let shown = json_out(&output);
+    assert_eq!(shown["code"], "sandbox-rate-limited");
+    assert_eq!(shown["chainSteps"], 1);
+    assert!(
+        !shown["hint"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was charged"),
+        "{shown}"
+    );
 }

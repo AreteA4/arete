@@ -174,16 +174,17 @@ recorded or applied. The MCP tool takes `steps` in place of `action` and
 
 ```bash
 a4 sandbox preview --chain steps.json   # {"steps":[{"call":{...}},{"invoke":{...}}]}
-a4 sandbox preview --step call:<program>/transactions.obligation.deposit=@deposit.json \
-                   --step call:<program>/transactions.obligation.borrow=@borrow.json
+a4 sandbox preview --step 'call:<program>/transactions.obligation.deposit=@deposit.json' \
+                   --step 'call:<program>/transactions.obligation.borrow=@borrow.json'
 ```
 
-A chain can't be invoked or applied. Run each action on its own with
-`invoke`, which checks it again on the wallet's real state. See
+A chain can't be invoked or applied: `invoke` only ever takes a single
+action, and checks it again on the wallet's real state. See
 [Chained preview](/cli/commands/#chained-preview) for the limits and
 refusals.
 
-Preview until it passes, then run `invoke` with the same flags. After a
+For a single action, preview until it passes, then run `invoke` with the
+same flags. After a
 timeout, rerun `invoke` with the same `--idempotency-key` (it returns the
 original result) or look the run up with
 `a4 sandbox action --idempotency-key <key>`; never rerun it under a new key.

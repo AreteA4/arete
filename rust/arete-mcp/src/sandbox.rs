@@ -99,6 +99,10 @@ pub enum CallKind {
     Read,
     /// A dry run: nothing is signed, sent or recorded.
     Preview,
+    /// A chained dry run of dependent steps ([`chain`]): nothing is
+    /// signed, sent, recorded or applied. Its refusals are told to change
+    /// the steps, never to run an action.
+    ChainPreview,
     /// May sign and send a transaction, under an idempotency key.
     Action,
 }
@@ -108,7 +112,7 @@ impl CallKind {
     fn timeout(self) -> Duration {
         match self {
             Self::Read => READ_TIMEOUT,
-            Self::Preview | Self::Action => ACTION_TIMEOUT,
+            Self::Preview | Self::ChainPreview | Self::Action => ACTION_TIMEOUT,
         }
     }
 
@@ -120,6 +124,8 @@ impl CallKind {
             || path.ends_with("/sessions")
         {
             Self::Read
+        } else if path == chain::PATH || path.ends_with(chain::PATH) {
+            Self::ChainPreview
         } else if path.ends_with("/preview") {
             Self::Preview
         } else {
@@ -202,8 +208,21 @@ impl SandboxRefusal {
         // nothing, so without the marker the SOL hint stands.
         let token_shortfall = code == "sandbox-guard-insufficient-funds"
             && out.get("shortfall").and_then(Value::as_str) == Some("token");
+        // Only the chain route's own rate-limit refusal, with the API's
+        // code, says the steps did not fit and nothing was charged: a
+        // proxy's bare 429 or a refusal while setting up says nothing
+        // about the chain.
+        let chain_rate_limited = code == "sandbox-rate-limited"
+            && self.kind == CallKind::ChainPreview
+            && out.contains_key(chain::STEPS_FIELD)
+            && self
+                .body
+                .get("code")
+                .and_then(Value::as_str)
+                .is_some_and(|code| code == "sandbox-rate-limited");
         let hint = token_shortfall
             .then(|| TOKEN_FUNDS_HINT.to_string())
+            .or_else(|| chain_rate_limited.then(|| chain::RATE_LIMITED_HINT.to_string()))
             .or_else(|| hint_for(&code, retryable, self.kind, &out))
             .or_else(|| out.get("hint").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| generic_hint(retryable, self.kind).to_string());
@@ -361,6 +380,12 @@ fn generic_hint(retryable: bool, kind: CallKind) -> &'static str {
         (true, CallKind::Preview) => {
             "A dry run signs and records nothing: retry the same call in a few seconds (retryAfterSeconds when present)."
         }
+        (true, CallKind::ChainPreview) => {
+            "A chained preview signs, records and applies nothing: retry the same chain in a few seconds (retryAfterSeconds when present)."
+        }
+        (false, CallKind::ChainPreview) => {
+            "This chain was refused, and the same chain would be refused the same way: change the steps before previewing it again."
+        }
         (true, CallKind::Action) => LOOK_UP_THE_ACTION,
         (false, CallKind::Action) => {
             "Refused before anything was signed, and the same call would be refused the same way: change the request, then run it with a new idempotencyKey."
@@ -382,7 +407,7 @@ fn missing_obligation_hint(kind: CallKind) -> String {
         CallKind::Action => format!(
             "{HINT} After depositing, run it with a new idempotencyKey: this one is recorded as refused, and the same key only replays this refusal."
         ),
-        CallKind::Read | CallKind::Preview => HINT.to_string(),
+        CallKind::Read | CallKind::Preview | CallKind::ChainPreview => HINT.to_string(),
     }
 }
 
@@ -456,6 +481,11 @@ fn hint_for(
     kind: CallKind,
     details: &Map<String, Value>,
 ) -> Option<String> {
+    if kind == CallKind::ChainPreview {
+        if let Some(hint) = chain::step_hint(code, details) {
+            return Some(hint);
+        }
+    }
     if code == "sandbox-function-not-allowlisted" {
         return Some(function_not_allowlisted(details));
     }
@@ -556,9 +586,6 @@ fn hint_for(
         }
         "sandbox-preview-chain-cleanup-pending" => {
             "The previous step's simulated state could not be confirmed cleaned up, so the chain stopped; nothing was signed, recorded or applied. Retry the same chain in a few seconds (retryAfterSeconds when present)."
-        }
-        "sandbox-rate-limited" if details.contains_key(chain::STEPS_FIELD) => {
-            "Too many previews this minute: each step of a chain counts as one preview, and a chain is charged only when all its steps fit, so nothing was charged. Wait for retryAfterSeconds, or send fewer steps."
         }
         "sandbox-intent-invalid" | "sandbox-intent-foreign-signer" => {
             "Fix the instruction: names, args and accounts must match sandbox_rules; the sandbox wallet is the only signer. A `program` name that matches no program, or several, comes back with `candidates` (`programId` and `names`): use one of those programIds. Accounts with a `fill` in sandbox_rules can be left out; `missingAccounts` lists the ones still needed, and `accountGuidance` says per account how to find it (its `lookup`) or what Arete fills it from once another is given (`waitingOn`): give the accounts to find first."
@@ -1818,19 +1845,44 @@ impl SandboxClient {
     /// request carries [`chain::STEPS_FIELD`], the number of steps sent.
     /// There is no invoke counterpart: a chain is never applied.
     pub async fn preview_chain(&self, steps: &[chain::ChainStep]) -> Result<Value, SandboxRefusal> {
-        self.call(
-            reqwest::Method::POST,
-            chain::PATH,
-            Some(chain::body(steps)),
-            None,
-        )
-        .await
-        .map_err(|mut refusal| {
-            if let Some(object) = refusal.body.as_object_mut() {
-                object.insert(chain::STEPS_FIELD.into(), json!(steps.len()));
-            }
-            refusal
-        })
+        let count = json!(steps.len());
+        let answer = self
+            .call(
+                reqwest::Method::POST,
+                chain::PATH,
+                Some(chain::body(steps)),
+                None,
+            )
+            .await
+            .map_err(|mut refusal| {
+                // Only the chain route's own refusals carry the count:
+                // choosing the sandbox or minting its token is not the
+                // chain being refused.
+                if refusal.kind == CallKind::ChainPreview {
+                    refusal.body = match std::mem::take(&mut refusal.body) {
+                        Value::Object(mut object) => {
+                            object.insert(chain::STEPS_FIELD.into(), count.clone());
+                            Value::Object(object)
+                        }
+                        Value::Null => json!({ chain::STEPS_FIELD: count }),
+                        other => json!({ "error": other, chain::STEPS_FIELD: count }),
+                    };
+                }
+                refusal
+            })?;
+        // A pass is reported only from an answer that shows one for every
+        // step sent.
+        chain::check_answer(&answer, steps).map_err(|problem| SandboxRefusal {
+            status: 200,
+            body: json!({
+                "code": "sandbox-response-unreadable",
+                "error": format!("The Arete API answered 200 but not with a chain result: {problem}"),
+                "retryable": true,
+                chain::STEPS_FIELD: count,
+            }),
+            kind: CallKind::ChainPreview,
+        })?;
+        Ok(answer)
     }
 
     /// Run `action` with `args` under `idempotency_key`.
@@ -2173,6 +2225,22 @@ pub struct SandboxInvokeArgs {
     /// key is refused. Generated when omitted and returned in the result.
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Never accepted: `steps` is a chained preview, which cannot be
+    /// invoked. Kept only so a call that carries it (even as null) is
+    /// refused before anything is sent, instead of running `action`.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(skip)]
+    pub steps: Option<Value>,
+}
+
+/// A field that was given, even as `null`: `Some` whenever the key is
+/// present (with `#[serde(default)]`, absent is `None`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2185,11 +2253,11 @@ pub struct SandboxPreviewArgs {
     pub sandbox: Option<String>,
     /// A single preview: the action, as for `sandbox_invoke`. Give either
     /// `action` (with `args`) or `steps`, not both.
-    #[serde(default)]
-    pub action: Option<SandboxActionName>,
+    #[serde(default, deserialize_with = "present")]
+    pub action: Option<Option<SandboxActionName>>,
     /// A single preview: the same arguments `sandbox_invoke` takes for
     /// `action`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub args: Option<Value>,
     /// A chained preview instead of a single one: 1 to 8 dependent steps in
     /// order, each `{ "call": <call args> }` or `{ "invoke": <invoke args> }`
@@ -2198,10 +2266,10 @@ pub struct SandboxPreviewArgs {
     /// later step on the simulated state the steps before it left, such as
     /// a deposit then a borrow against it. The first step that does not
     /// pass stops the chain. Nothing is signed, recorded or applied, and a
-    /// chain cannot be invoked or applied: run each action with
-    /// `sandbox_invoke`, which checks it again on the wallet's real state.
-    #[serde(default)]
-    pub steps: Option<Vec<chain::ChainStep>>,
+    /// chain cannot be invoked or applied: `sandbox_invoke` only ever takes
+    /// a single action, and refuses `steps`.
+    #[serde(default, deserialize_with = "present")]
+    pub steps: Option<Option<Vec<chain::ChainStep>>>,
 }
 
 /// What a `sandbox_preview` call asks for.
@@ -2214,20 +2282,32 @@ pub enum PreviewRequest {
 }
 
 impl SandboxPreviewArgs {
-    /// A single preview or a chain, never both and never neither.
+    /// A single preview or a chain, never both and never neither. Fields
+    /// count by presence: `steps` with `action` or `args` beside it, even
+    /// as null, is refused, as is `steps: null`. A single preview keeps
+    /// taking `args: null` as no args.
     pub fn request(self) -> Result<PreviewRequest, String> {
-        match (self.action, self.steps) {
-            (Some(_), Some(_)) => Err(
-                "give either `action` (with `args`) for a single preview or `steps` for a chained preview, not both"
-                    .into(),
-            ),
-            (None, Some(_)) if self.args.is_some() => Err(
-                "`args` belongs to a single preview's `action`; in a chain each step carries its own args"
-                    .into(),
-            ),
-            (None, Some(steps)) => Ok(PreviewRequest::Chain(steps)),
-            (Some(action), None) => Ok(PreviewRequest::Single(action, action_args(self.args)?)),
-            (None, None) => Err(
+        if let Some(steps) = self.steps {
+            if self.action.is_some() {
+                return Err(
+                    "give either `action` (with `args`) for a single preview or `steps` for a chained preview, not both"
+                        .into(),
+                );
+            }
+            if self.args.is_some() {
+                return Err(
+                    "`args` belongs to a single preview's `action`; in a chain each step carries its own args"
+                        .into(),
+                );
+            }
+            return match steps {
+                Some(steps) => Ok(PreviewRequest::Chain(steps)),
+                None => Err("`steps` is an array of steps, not null".into()),
+            };
+        }
+        match self.action.flatten() {
+            Some(action) => Ok(PreviewRequest::Single(action, action_args(self.args)?)),
+            None => Err(
                 "give `action` (with `args`) for a single preview, or `steps` for a chained preview"
                     .into(),
             ),
@@ -4026,8 +4106,86 @@ pub(crate) mod tests {
         );
         assert_eq!(
             CallKind::of(&reqwest::Method::POST, chain::PATH),
+            CallKind::ChainPreview
+        );
+        assert_eq!(
+            CallKind::of(&reqwest::Method::POST, "/actions/call/preview"),
             CallKind::Preview
         );
+    }
+
+    /// The step count and the no-charge hint belong to the chain route's
+    /// own refusals: a bare 429 from it keeps the count with the generic
+    /// hint, and a rate limit while minting the token has neither.
+    #[tokio::test]
+    async fn only_the_chain_routes_own_rate_limit_says_nothing_was_charged() {
+        let generic = "Too many requests: wait for retryAfterSeconds.";
+        // A proxy's 429 with no readable body.
+        let (base, _seen) = stub(vec![(
+            "POST",
+            "/api/sandbox/v1/actions/chain/preview",
+            429,
+            Value::Null,
+        )]);
+        let shown = client(&base)
+            .preview_chain(&chain_steps())
+            .await
+            .unwrap_err()
+            .to_json();
+        assert_eq!(shown["code"], "sandbox-rate-limited");
+        assert_eq!(shown[chain::STEPS_FIELD], 2);
+        assert_eq!(shown["hint"], generic, "{shown}");
+        // A rate limit while setting up: the chain was never sent.
+        let (base, seen) = stub(vec![(
+            "POST",
+            "/ws/sessions",
+            429,
+            json!({ "code": "sandbox-rate-limited", "error": "slow down" }),
+        )]);
+        let shown = client(&base)
+            .preview_chain(&chain_steps())
+            .await
+            .unwrap_err()
+            .to_json();
+        assert_eq!(shown["code"], "sandbox-rate-limited");
+        assert!(shown.get(chain::STEPS_FIELD).is_none(), "{shown}");
+        assert_eq!(shown["hint"], generic, "{shown}");
+        assert!(!requests(&seen)
+            .iter()
+            .any(|request| request.contains("/chain/preview")));
+    }
+
+    /// An answer that does not show a result for every step sent is never
+    /// read as a pass.
+    #[tokio::test]
+    async fn a_malformed_chain_answer_is_unreadable_not_a_pass() {
+        for answer in [
+            json!({}),
+            json!({ "steps": [] }),
+            json!({ "pass": true, "steps": [] }),
+            json!({ "pass": true, "steps": [
+                { "index": 0, "status": "passed" }, { "index": 1, "status": "notRun" }] }),
+        ] {
+            let (base, _seen) = stub(vec![(
+                "POST",
+                "/api/sandbox/v1/actions/chain/preview",
+                200,
+                answer.clone(),
+            )]);
+            let refusal = client(&base)
+                .preview_chain(&chain_steps())
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.kind, CallKind::ChainPreview);
+            let shown = refusal.to_json();
+            assert_eq!(shown["code"], "sandbox-response-unreadable", "{answer}");
+            assert_eq!(shown["retryable"], true);
+            assert_eq!(shown[chain::STEPS_FIELD], 2);
+            assert!(shown["hint"]
+                .as_str()
+                .unwrap()
+                .contains("retry the same chain"));
+        }
     }
 
     /// The chain's own refusals keep their code and get a hint that says
@@ -4049,6 +4207,7 @@ pub(crate) mod tests {
                 true,
                 "nothing was charged",
             ),
+            (503, "sandbox-api-unavailable", true, "retry the same chain"),
             (
                 422,
                 "sandbox-preview-chain-state-too-large",
@@ -4142,20 +4301,49 @@ pub(crate) mod tests {
             .unwrap(),
             PreviewRequest::Chain(chain_steps())
         );
+        // A single preview still takes `args: null` as no args.
+        assert_eq!(
+            parse(json!({ "action": "withdraw", "args": null })).unwrap(),
+            PreviewRequest::Single(SandboxActionName::Withdraw, json!({}))
+        );
+        // Fields count by presence: null beside the other form is still
+        // the other form.
         for (value, words) in [
             (
                 json!({ "action": "call", "steps": [{ "call": {} }] }),
                 "not both",
             ),
             (
+                json!({ "action": null, "steps": [{ "call": {} }] }),
+                "not both",
+            ),
+            (json!({ "action": "withdraw", "steps": null }), "not both"),
+            (
                 json!({ "args": {}, "steps": [{ "call": {} }] }),
                 "each step",
             ),
+            (
+                json!({ "args": null, "steps": [{ "call": {} }] }),
+                "each step",
+            ),
+            (json!({ "steps": null }), "not null"),
             (json!({}), "give `action`"),
+            (json!({ "action": null }), "give `action`"),
         ] {
             let error = parse(value.clone()).unwrap_err();
             assert!(error.contains(words), "{value}: {error}");
         }
+        // `sandbox_invoke` notices `steps`, even null, so it can refuse it.
+        for steps in [json!([{ "call": {} }]), Value::Null] {
+            let invoke: SandboxInvokeArgs = serde_json::from_value(
+                json!({ "action": "withdraw", "args": { "lamports": "1" }, "steps": steps }),
+            )
+            .unwrap();
+            assert!(invoke.steps.is_some());
+        }
+        let invoke: SandboxInvokeArgs =
+            serde_json::from_value(json!({ "action": "withdraw" })).unwrap();
+        assert!(invoke.steps.is_none());
         // A step is a call or an invoke: never a withdraw, an apply or an
         // invoke of the chain.
         for step in [
@@ -4683,7 +4871,7 @@ pub(crate) mod tests {
         for action in ["invoke", "call", "withdraw"] {
             let args: SandboxPreviewArgs =
                 serde_json::from_value(json!({ "action": action })).unwrap();
-            assert_eq!(args.action.unwrap().as_str(), action);
+            assert_eq!(args.action.flatten().unwrap().as_str(), action);
         }
     }
 

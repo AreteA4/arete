@@ -1676,8 +1676,8 @@ a4 sandbox preview --call <program> <function> --input @input.json   # dry-run a
 a4 sandbox preview --invoke @instructions.json    # dry-run named instructions
 a4 sandbox preview --withdraw 50000000            # dry-run a withdraw (lamports)
 a4 sandbox preview --chain steps.json             # dry-run dependent steps, each on the state the last left
-a4 sandbox preview --step call:<program>/transactions.obligation.deposit=@deposit.json \
-  --step call:<program>/transactions.obligation.borrow=@borrow.json   # the same, step by step
+a4 sandbox preview --step 'call:<program>/transactions.obligation.deposit=@deposit.json' \
+  --step 'call:<program>/transactions.obligation.borrow=@borrow.json'   # the same, step by step
 a4 sandbox invoke --call <program> <function> --input @input.json    # run it
 a4 sandbox invoke --withdraw 50000000 --idempotency-key <key>         # run, with your own key
 a4 sandbox action --idempotency-key <key>         # look a run up (after a timeout)
@@ -1755,7 +1755,7 @@ and prints whether it passes, the wallet's SOL change, what it spends (the
 network fee included), new account rent, the guard pipeline and, for a
 call, the planned instructions. It exits 0 when the preview passes and 1
 when it returns `pass: false`. API refusals use the exit codes above.
-`invoke` then runs the same flags: it builds, checks, signs and sends the
+For a single action, `invoke` then runs the same flags: it builds, checks, signs and sends the
 transaction and waits for it to confirm, and prints the action id, status,
 signature and the wallet's change. It exits 1 when its transaction failed.
 Every run has an idempotency key (`--idempotency-key`, else generated) that
@@ -1801,11 +1801,14 @@ order given; only one step can read stdin.
 `preview` prints one row per step (index, kind, function, status `passed`,
 `warned`, `failed` or `not run`, its `state`, and what it ran on: the
 sandbox's current chain state for step 0, simulated state from steps
-`0..n-1` after that), then the failed step's `code`, error, rule, request id
-(`<requestId>:<index>`) and hint. The first step that doesn't pass, a
-warned one included, stops the chain, and the output says which later steps
-were not run. It exits 0 when the chain passes and 1 when a step fails or
-the chain returns `pass: false`. A refusal of the whole chain exits as any
+`0..n-1` after that, `-` for a step not run), then the failed step's
+`code`, error, rule, request id (`<requestId>:<index>`) and a hint that
+changes the steps. The first step that doesn't pass, a warned one included,
+stops the chain, and the output says which later steps were not run. It
+exits 0 only when the chain returns `pass: true` with every step sent
+`passed`, and 1 when a step fails or the chain returns `pass: false`. An
+answer that doesn't report every step sent is never read as a pass: it is
+`sandbox-response-unreadable` (exit 1, retryable). A refusal of the whole chain exits as any
 refusal above: 77 for the rules, the guard or the grant, 75 for a rate
 limit, 1 otherwise. `--json` prints the API's answer as is: `pass`,
 `failedStep`, `steps` (each with `index`, `kind`, `status`, `requestId`,

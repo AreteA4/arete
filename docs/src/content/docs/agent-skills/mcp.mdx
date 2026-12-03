@@ -505,11 +505,14 @@ or `simulated`), `preview` (what a single preview of the step answers),
 `simulatedWrites`, and for a failed step `httpStatus` and `error`, the refusal
 a single preview would answer), `simulatedAccounts`, `simulatedBytes` and
 `requestId`. The tool adds `summary`: each step's `index`, `kind`,
-`function`, `status`, `state` and `basis` (what it ran on), `stoppedAt` (the
-step that stopped the chain, with its refusal's `code`, `error`, `retryable`
-and `hint`), `notRun` with `notRunNote`, and `note`. The first step that
-doesn't pass, a warned one included, stops the chain, and the steps after it
-are `notRun`.
+`function`, `status`, `state` and `basis` (what it ran on; absent for a step
+not run), `stoppedAt` (the step that stopped the chain, with its refusal's
+`code`, `error`, `retryable` and a `hint` that changes the steps), `notRun`
+with `notRunNote`, and `note`. The first step that doesn't pass, a warned one
+included, stops the chain, and the steps after it are `notRun`. A chain
+passes only with `pass: true` and every step sent reported `passed`; an
+answer that doesn't report every step is refused as
+`sandbox-response-unreadable` (retryable), never read as a pass.
 
 Each step counts as one preview against the sandbox's rate limit, charged
 for all steps at once after the chain is admitted; when they don't all fit
@@ -528,9 +531,8 @@ would change a program, ProgramData, loader-owned or sysvar account),
 [Chained preview](/cli/commands/#chained-preview) for the full list.
 
 Nothing from a chain is signed, sent, recorded or applied, and a chain can't
-be invoked or applied: there is no chained `sandbox_invoke`. Run each action
-on its own with `sandbox_invoke`, which checks it again on the wallet's real
-state.
+be invoked or applied: there is no chained `sandbox_invoke`, which only ever
+takes a single action and checks it again on the wallet's real state.
 
 ### Reading through a sandbox
 

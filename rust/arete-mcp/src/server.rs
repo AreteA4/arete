@@ -2198,7 +2198,7 @@ impl AreteMcp {
     }
 
     #[tool(
-        description = "Dry-run one sandbox action: the same `action` and `args` as `sandbox_invoke`. Arete builds the transaction and runs every check (rules at every CPI depth, account owners, no authority or delegate changes, caps) without signing or recording anything. Returns `pass` with the wallet's change, the `guardPipeline` that checked it and the transaction it built, or the refusal with its code, the `rule` that refused and details (program, instruction, mint, attempted, cap). SOL: `walletLamportsChange` is the signed change (negative: SOL left the wallet; positive: the wallet received SOL, e.g. selling a token for SOL or withdrawing SOL from a lending protocol; it counts wrapped SOL as SOL, so it matches `solDelta` in `sandbox_history` unless the action wraps or unwraps SOL, which can change the figure and even the sign) and `outflowLamports` everything that left it (0 when the wallet gained); both already include the network fee, and `networkFeeLamports` is that fee alone, not extra (here the most it can be). `tokenOutflow` is the raw amount lost per mint; `feeLamports` the protocol's own fees, when given. The older `outflow: { lamports, mints }` counts SOL lost as positive. Read `walletLamportsChange` for the direction and `outflowLamports` for what was spent. Every action has a dry run, `withdraw` included. An `invoke` result lists the accounts Arete filled for each instruction (`filled`); a `call` result adds the `plan` it built. Rent: `newAccounts` lists the accounts the transaction creates and leaves open, and `closedAccounts` those it closes, each `{ address, owner, space, rentLamports }` (a wrapped-SOL account counts its rent reserve, not the SOL in it); an account it creates and closes again in the same transaction, such as a temporary wSOL account, is in `closedAccounts` with `temporary: true` and not in `newAccounts`. `newAccountRentLamports` totals `newAccounts`; `closedAccountRentLamports` totals the closed accounts that existed before (a temporary account's rent comes back in the same transaction, so neither total counts it). `outflowParts` splits the outflow: `principalLamports` (the SOL the action itself moves, such as a deposit's amount as the program took it), `rentLamports` (new rent less rent refunded), `networkFeeLamports` and `areteFeeLamports`; the four add up to the negated `walletLamportsChange`, and each is negative when SOL comes back. A `call` the API refused while checking it says how far it got: `stages` (each stage it passed, in order: `request`, `plan`, `rebuild`, `fees`, `build`, `check`, `guard`, then the one that refused it, with its `code` and `reason`), `failedStage` (that stage's name), the `plan` as far as it got (with the planned `instructions` once the function planned) and `guardPipeline` (the pipeline that ran, or for a refusal before the guard, the one that checks this sandbox: `stages` says whether it ran), plus `walletLamportsChange` and `outflowLamports` when the guard's trial ran before refusing. A passing preview lists no `stages`, and an error before the API checks the call (`sandbox-api-unreachable`, no sandbox chosen) has none of these fields; its `code` and `hint` say what went wrong. A refusal's `path` is the index in your `instructions` (`transactionPath` adds the transaction's own index when they differ, `addedBy` when Arete added the instruction, such as a v0 compute budget). Iterate here until it passes, then `sandbox_invoke`. Chained preview: instead of `action` and `args`, pass `steps`, 1 to 8 dependent steps in order, each `{ \"call\": <call args> }` or `{ \"invoke\": <invoke args> }` (the args a single preview of that action takes; a withdraw has no chained form), e.g. a deposit then a borrow, repay and withdraw of the same position. Step 0 runs on the sandbox's chain state; each later step runs on the simulated state the steps before it left, not on the wallet's real state. A request is a single preview or a chain, never both. Returns `pass`, `failedStep` (the index of the step that failed, when one did), `steps` (each `{ index, kind, status: passed | warned | failed | notRun, state: chain | simulated, requestId (<requestId>:<index>), preview (what a single preview of the step answers), simulatedWrites, httpStatus? and error? (the refusal a single preview would answer) }`), `simulatedAccounts`, `simulatedBytes`, `requestId`, and `summary`: each step's `index`, `kind`, `function`, `status`, `state` and `basis` (what it ran on), `stoppedAt` (the step that stopped the chain, with its refusal's `code`, `error`, `retryable` and `hint`), `notRun` (the indices of the steps not run, with `notRunNote`) and `note`. The first step that does not pass, warned included, stops the chain and the steps after it are `notRun`. Each step counts as one preview against the sandbox's rate limit, charged only once the chain is admitted and all at once (`sandbox-rate-limited` when the steps do not all fit in the minute; nothing is charged). The chain shares one time budget of about 40 s; a program's spend window applies to the whole chain, so two steps that each fit but together exceed it do not both pass. Refusals of the whole chain: `sandbox-preview-chain-invalid` (not 1 to 8 well-formed steps), `sandbox-preview-chain-timeout` and `sandbox-preview-chain-busy` (retryable; nothing charged for busy), `sandbox-preview-chain-state-too-large` (simulated state over 256 accounts or 16 MiB), `sandbox-preview-chain-guard-unsupported` (this sandbox's guard pipeline cannot run a later step on simulated state; preview steps one at a time). A step can fail with `sandbox-preview-chain-state-unsupported` (it would change a program, ProgramData, loader-owned or sysvar account), `sandbox-preview-chain-cleanup-pending` (retryable), `sandbox-preview-chain-timeout`, or `sandbox-intent-invalid` with `reason: sandbox-preview-chain-fill-unsupported` (give the accounts an earlier step creates explicitly). Nothing from a chain is signed, sent, recorded or applied, and a chain cannot be invoked or applied: there is no chained `sandbox_invoke`. Each action runs on its own with `sandbox_invoke`, which checks it again on the wallet's real state."
+        description = "Dry-run one sandbox action: the same `action` and `args` as `sandbox_invoke`. Arete builds the transaction and runs every check (rules at every CPI depth, account owners, no authority or delegate changes, caps) without signing or recording anything. Returns `pass` with the wallet's change, the `guardPipeline` that checked it and the transaction it built, or the refusal with its code, the `rule` that refused and details (program, instruction, mint, attempted, cap). SOL: `walletLamportsChange` is the signed change (negative: SOL left the wallet; positive: the wallet received SOL, e.g. selling a token for SOL or withdrawing SOL from a lending protocol; it counts wrapped SOL as SOL, so it matches `solDelta` in `sandbox_history` unless the action wraps or unwraps SOL, which can change the figure and even the sign) and `outflowLamports` everything that left it (0 when the wallet gained); both already include the network fee, and `networkFeeLamports` is that fee alone, not extra (here the most it can be). `tokenOutflow` is the raw amount lost per mint; `feeLamports` the protocol's own fees, when given. The older `outflow: { lamports, mints }` counts SOL lost as positive. Read `walletLamportsChange` for the direction and `outflowLamports` for what was spent. Every action has a dry run, `withdraw` included. An `invoke` result lists the accounts Arete filled for each instruction (`filled`); a `call` result adds the `plan` it built. Rent: `newAccounts` lists the accounts the transaction creates and leaves open, and `closedAccounts` those it closes, each `{ address, owner, space, rentLamports }` (a wrapped-SOL account counts its rent reserve, not the SOL in it); an account it creates and closes again in the same transaction, such as a temporary wSOL account, is in `closedAccounts` with `temporary: true` and not in `newAccounts`. `newAccountRentLamports` totals `newAccounts`; `closedAccountRentLamports` totals the closed accounts that existed before (a temporary account's rent comes back in the same transaction, so neither total counts it). `outflowParts` splits the outflow: `principalLamports` (the SOL the action itself moves, such as a deposit's amount as the program took it), `rentLamports` (new rent less rent refunded), `networkFeeLamports` and `areteFeeLamports`; the four add up to the negated `walletLamportsChange`, and each is negative when SOL comes back. A `call` the API refused while checking it says how far it got: `stages` (each stage it passed, in order: `request`, `plan`, `rebuild`, `fees`, `build`, `check`, `guard`, then the one that refused it, with its `code` and `reason`), `failedStage` (that stage's name), the `plan` as far as it got (with the planned `instructions` once the function planned) and `guardPipeline` (the pipeline that ran, or for a refusal before the guard, the one that checks this sandbox: `stages` says whether it ran), plus `walletLamportsChange` and `outflowLamports` when the guard's trial ran before refusing. A passing preview lists no `stages`, and an error before the API checks the call (`sandbox-api-unreachable`, no sandbox chosen) has none of these fields; its `code` and `hint` say what went wrong. A refusal's `path` is the index in your `instructions` (`transactionPath` adds the transaction's own index when they differ, `addedBy` when Arete added the instruction, such as a v0 compute budget). For a single preview, iterate here until it passes, then run the same `action` and `args` with `sandbox_invoke`. Chained preview: instead of `action` and `args`, pass `steps`, 1 to 8 dependent steps in order, each `{ \"call\": <call args> }` or `{ \"invoke\": <invoke args> }` (the args a single preview of that action takes; a withdraw has no chained form), e.g. a deposit then a borrow, repay and withdraw of the same position. Step 0 runs on the sandbox's chain state; each later step runs on the simulated state the steps before it left, not on the wallet's real state. A request is a single preview or a chain, never both. Returns `pass`, `failedStep` (the index of the step that failed, when one did), `steps` (each `{ index, kind, status: passed | warned | failed | notRun, state: chain | simulated, requestId (<requestId>:<index>), preview (what a single preview of the step answers), simulatedWrites, httpStatus? and error? (the refusal a single preview would answer) }`), `simulatedAccounts`, `simulatedBytes`, `requestId`, and `summary`: each step's `index`, `kind`, `function`, `status`, `state` and `basis` (what it ran on; absent for a step not run), `stoppedAt` (the step that stopped the chain, with its refusal's `code`, `error`, `retryable` and `hint`, a hint that changes the steps), `notRun` (the indices of the steps not run, with `notRunNote`) and `note`. The first step that does not pass, warned included, stops the chain and the steps after it are `notRun`. Each step counts as one preview against the sandbox's rate limit, charged only once the chain is admitted and all at once (`sandbox-rate-limited` when the steps do not all fit in the minute; nothing is charged). The chain shares one time budget of about 40 s; a program's spend window applies to the whole chain, so two steps that each fit but together exceed it do not both pass. Refusals of the whole chain: `sandbox-preview-chain-invalid` (not 1 to 8 well-formed steps), `sandbox-preview-chain-timeout` and `sandbox-preview-chain-busy` (retryable; nothing charged for busy), `sandbox-preview-chain-state-too-large` (simulated state over 256 accounts or 16 MiB), `sandbox-preview-chain-guard-unsupported` (this sandbox's guard pipeline cannot run a later step on simulated state; preview steps one at a time). A step can fail with `sandbox-preview-chain-state-unsupported` (it would change a program, ProgramData, loader-owned or sysvar account), `sandbox-preview-chain-cleanup-pending` (retryable), `sandbox-preview-chain-timeout`, or `sandbox-intent-invalid` with `reason: sandbox-preview-chain-fill-unsupported` (give the accounts an earlier step creates explicitly). A chain passes only with `pass: true` and every step `passed`; an answer that does not report every step sent is refused as `sandbox-response-unreadable`. Nothing from a chain is signed, sent, recorded or applied, and a chain cannot be invoked or applied: there is no chained `sandbox_invoke`: it only ever takes a single action, refuses `steps`, and checks the action again on the wallet's real state."
     )]
     async fn sandbox_preview(
         &self,
@@ -2232,6 +2232,14 @@ impl AreteMcp {
         &self,
         Parameters(args): Parameters<crate::sandbox::SandboxInvokeArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // A chain is previewed, never run: refuse it before any credential,
+        // key or request, rather than run `action` and drop the steps.
+        if args.steps.is_some() {
+            return Err(McpError::invalid_params(
+                "sandbox_invoke runs one action and takes no `steps`: a chain is a preview only (sandbox_preview with `steps`) and cannot be invoked or applied. Remove `steps` to run `action` on its own.",
+                None,
+            ));
+        }
         let body = crate::sandbox::action_args(args.args)
             .map_err(|error| McpError::invalid_params(error, None))?;
         let key = args
@@ -9900,9 +9908,11 @@ mod describe_sdk_tests {
             "transactions.obligation.borrow"
         );
         assert_eq!(
-            summary["steps"][2]["basis"],
-            "on simulated state from steps 0..1"
+            summary["steps"][1]["basis"],
+            "on simulated state from step 0"
         );
+        // Step 2 never ran, so it ran on nothing.
+        assert!(summary["steps"][2].get("basis").is_none(), "{summary}");
         assert_eq!(summary["stoppedAt"]["index"], 1);
         assert_eq!(
             summary["stoppedAt"]["error"]["code"],
@@ -9932,20 +9942,74 @@ mod describe_sdk_tests {
         assert!(!sent[0].to_ascii_lowercase().contains("idempotency-key"));
 
         // A single preview and a chain at once is refused before anything
-        // is sent.
-        let both: crate::sandbox::SandboxPreviewArgs = serde_json::from_value(serde_json::json!({
-            "action": "call", "args": {}, "steps": [{ "call": {} }]
+        // is sent, null fields included.
+        let before = seen.lock().unwrap().len();
+        for mixed in [
+            serde_json::json!({ "action": "call", "args": {}, "steps": [{ "call": {} }] }),
+            serde_json::json!({ "action": null, "steps": [{ "call": {} }] }),
+            serde_json::json!({ "args": null, "steps": [{ "call": {} }] }),
+            serde_json::json!({ "action": "withdraw", "args": { "lamports": "1" }, "steps": null }),
+        ] {
+            let args: crate::sandbox::SandboxPreviewArgs =
+                serde_json::from_value(mixed.clone()).unwrap();
+            assert!(
+                server.sandbox_preview(Parameters(args)).await.is_err(),
+                "{mixed}"
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), before, "nothing more was sent");
+    }
+
+    /// `sandbox_invoke` never runs a request that carries `steps`, even
+    /// with a valid single action beside them: a chain is a preview only.
+    /// The refusal comes before any listing, token or key, and a plain
+    /// single action still runs.
+    #[tokio::test]
+    async fn sandbox_invoke_refuses_steps_before_anything_is_sent() {
+        let (base, seen) = crate::sandbox::tests::stub(vec![(
+            "POST",
+            "/api/sandbox/v1/actions/withdraw",
+            200,
+            serde_json::json!({ "status": "landed", "actionId": "a-1" }),
+        )]);
+        let server = AreteMcp::with_agents(
+            crate::protocol_agent::ProtocolAgent::new(None),
+            crate::sandbox::SandboxClient::from_values(
+                Some(TEST_SANDBOX_ID.into()),
+                Some("a4_sk_secret".into()),
+                Some(base),
+            ),
+        );
+        for steps in [
+            serde_json::json!([{ "call": { "program": "P", "function": "f" } }]),
+            serde_json::Value::Null,
+        ] {
+            let args: crate::sandbox::SandboxInvokeArgs =
+                serde_json::from_value(serde_json::json!({
+                    "action": "withdraw", "args": { "lamports": "1" },
+                    "idempotencyKey": "k-1", "steps": steps,
+                }))
+                .unwrap();
+            let error = server.sandbox_invoke(Parameters(args)).await.unwrap_err();
+            assert!(
+                error.message.contains("cannot be invoked"),
+                "{}",
+                error.message
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+
+        let args: crate::sandbox::SandboxInvokeArgs = serde_json::from_value(serde_json::json!({
+            "action": "withdraw", "args": { "lamports": "1" }, "idempotencyKey": "k-2",
         }))
         .unwrap();
-        assert!(server.sandbox_preview(Parameters(both)).await.is_err());
-        assert_eq!(
-            seen.lock()
-                .unwrap()
-                .iter()
-                .filter(|request| request.contains("/api/sandbox/v1/"))
-                .count(),
-            1
-        );
+        let result = server.sandbox_invoke(Parameters(args)).await.unwrap();
+        assert_eq!(result.is_error, Some(false));
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.starts_with("POST /api/sandbox/v1/actions/withdraw ")));
     }
 
     /// Swaps go through the venue: a `call` of a function the program lists

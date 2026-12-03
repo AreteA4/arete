@@ -38,6 +38,13 @@ pub const MAX_STEPS: usize = 8;
 /// a rate limit counts one preview per step.
 pub const STEPS_FIELD: &str = "chainSteps";
 
+/// The hint for the chain route's own `sandbox-rate-limited`: the steps
+/// did not all fit in what the minute had left.
+pub const RATE_LIMITED_HINT: &str = "Too many previews this minute: each step of a chain counts as one preview, and a chain is charged only when all its steps fit, so nothing was charged. Wait for retryAfterSeconds, or send fewer steps.";
+
+/// The statuses a step can have.
+const STATUSES: [&str; 4] = ["passed", "warned", "failed", "notRun"];
+
 /// What every chain result says it is, and is not.
 pub const NOTE: &str = "A chained preview: each step after the first ran on the simulated state the earlier steps left, not on the wallet's real state. Nothing was signed, sent, recorded or applied, and a chain cannot be invoked or applied.";
 
@@ -97,6 +104,76 @@ fn instruction_names(instructions: &Value) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
+/// Whether `answer` is a chain result for `sent`: a boolean `pass`, and
+/// one step object per step sent, in order, each with a known `status`.
+/// `pass: true` must have every step `passed`. Anything else is not read
+/// as a result at all, so a pass is never reported from a malformed or
+/// partial answer.
+pub fn check_answer(answer: &Value, sent: &[ChainStep]) -> Result<(), String> {
+    let Some(pass) = answer.get("pass").and_then(Value::as_bool) else {
+        return Err("`pass` is missing or not a boolean".into());
+    };
+    let Some(steps) = answer.get("steps").and_then(Value::as_array) else {
+        return Err("`steps` is missing or not an array".into());
+    };
+    if steps.len() != sent.len() {
+        return Err(format!(
+            "{} steps were sent and {} reported",
+            sent.len(),
+            steps.len()
+        ));
+    }
+    for (position, step) in steps.iter().enumerate() {
+        if !step.is_object() {
+            return Err(format!("step {position} is not an object"));
+        }
+        if let Some(index) = step.get("index") {
+            if index.as_u64() != Some(position as u64) {
+                return Err(format!("step {position} reports index {index}"));
+            }
+        }
+        let status = step.get("status").and_then(Value::as_str);
+        if !status.is_some_and(|status| STATUSES.contains(&status)) {
+            return Err(format!("step {position} has no known `status`"));
+        }
+        if pass && status != Some("passed") {
+            return Err(format!(
+                "`pass` is true but step {position} is `{}`",
+                status.unwrap_or_default()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The hint for a step's refusal that would otherwise send the caller to
+/// run an action: in a chain the fix is always to change the steps.
+pub(super) fn step_hint(code: &str, details: &Map<String, Value>) -> Option<String> {
+    Some(match code {
+        "sandbox-function-failed" if super::missing_obligation(details) => {
+            "At this step the wallet has no open obligation in the lending market the call targets. An obligation is per wallet and lending market, so a deposit into a different market would not help: add a step before this one that deposits into this same market (the program's deposit function, sandbox_rules lists it), then preview the chain again.".to_string()
+        }
+        "sandbox-function-not-installed" => {
+            "This Arete build has no planner for that function. Use one sandbox_rules lists under the program's `functions` in this step, or make it an `{ \"invoke\": ... }` step of the program's instructions, then preview the chain again.".to_string()
+        }
+        "sandbox-function-not-allowlisted" => {
+            let allowed: Option<Vec<&str>> = details
+                .get("allowedFunctions")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect());
+            match allowed.as_deref() {
+                Some([]) => "The sandbox's rules allow no functions of this program. Make this step an `{ \"invoke\": ... }` step of instructions sandbox_rules allows, or ask the owner to allow the function, in the dashboard; then preview the chain again.".to_string(),
+                Some(names) => format!(
+                    "The sandbox's rules allow only these functions of this program: {}. Use one of them in this step (sandbox_rules lists each one's `input`), or ask the owner to allow this one, in the dashboard; then preview the chain again.",
+                    names.join(", ")
+                ),
+                None => "The sandbox's rules do not allow that function. Use one sandbox_rules lists under the program's `functions` in this step, or ask the owner to allow it, in the dashboard; then preview the chain again.".to_string(),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// The state a step runs on: the chain for step 0, else the simulated
 /// state the steps before it left.
 pub fn basis(index: u64) -> String {
@@ -141,8 +218,11 @@ pub fn summary(body: &Value, sent: &[ChainStep]) -> Value {
             "index": index,
             "kind": kind,
             "status": status,
-            "basis": basis(index),
         });
+        // What it ran on: a step that never ran has none.
+        if status != "notRun" {
+            row["basis"] = json!(basis(index));
+        }
         if let Some(label) = &label {
             row["function"] = json!(label);
         }
@@ -160,7 +240,7 @@ pub fn summary(body: &Value, sent: &[ChainStep]) -> Value {
             _ => {}
         }
     }
-    let pass = body["pass"] != false && stopped.is_none();
+    let pass = passed(body, sent);
     let mut out = json!({
         "pass": pass,
         "steps": rows,
@@ -185,13 +265,19 @@ pub fn with_summary(mut body: Value, sent: &[ChainStep]) -> Value {
     body
 }
 
-/// Whether the chain passed: `pass` is not false and no step stopped it.
-pub fn passed(body: &Value) -> bool {
-    summary(body, &[])["pass"] == true
+/// Whether the chain passed: `pass: true`, one step reported per step
+/// sent, and every one of them `passed`. Nothing less counts.
+pub fn passed(body: &Value, sent: &[ChainStep]) -> bool {
+    check_answer(body, sent).is_ok()
+        && body["pass"] == true
+        && body["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().all(|step| step["status"] == "passed"))
 }
 
 /// The step that stopped the chain: its refusal, normalized as a single
-/// preview's, for a failed step; what its preview says, for a warned one.
+/// preview's but with hints that change the steps rather than run
+/// anything, for a failed step; what its preview says, for a warned one.
 fn stopped_step(index: u64, kind: &str, label: Option<String>, step: &Value) -> Value {
     let status = step["status"].as_str().unwrap_or("unknown");
     let mut out = json!({ "index": index, "kind": kind, "status": status });
@@ -205,7 +291,7 @@ fn stopped_step(index: u64, kind: &str, label: Option<String>, step: &Value) -> 
                 .and_then(|status| u16::try_from(status).ok())
                 .unwrap_or(400),
             body: step["error"].clone(),
-            kind: CallKind::Preview,
+            kind: CallKind::ChainPreview,
         };
         let mut error = refusal.to_json();
         if let Some(object) = error.as_object_mut() {
@@ -292,7 +378,7 @@ pub fn render(body: &Value, sent: &[ChainStep], hint: impl Fn(&str) -> String) -
             row["function"].as_str().unwrap_or("-"),
             status_words(row["status"].as_str().unwrap_or("?")),
             row["state"].as_str().unwrap_or("-"),
-            row["basis"].as_str().unwrap_or(""),
+            row["basis"].as_str().unwrap_or("-"),
         );
     }
     let stopped = &summary["stoppedAt"];
@@ -436,7 +522,8 @@ mod tests {
         assert_eq!(steps[1]["function"], "transactions.obligation.borrow");
         assert_eq!(steps[1]["state"], "simulated");
         assert_eq!(steps[1]["basis"], "on simulated state from step 0");
-        assert_eq!(steps[2]["basis"], "on simulated state from steps 0..1");
+        // A step that never ran ran on nothing.
+        assert!(steps[2].get("basis").is_none(), "{}", steps[2]);
         assert_eq!(steps[2]["status"], "notRun");
         let stopped = &summary["stoppedAt"];
         assert_eq!(stopped["index"], 1);
@@ -477,7 +564,7 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Steps 1..2 were not run"));
-        assert!(!passed(&body));
+        assert!(!passed(&body, &[deposit(), borrow(), repay()]));
     }
 
     #[test]
@@ -493,7 +580,19 @@ mod tests {
         assert_eq!(summary["pass"], true);
         assert!(summary.get("stoppedAt").is_none());
         assert!(summary.get("notRun").is_none());
-        assert!(passed(&body));
+        assert!(passed(&body, &[deposit(), borrow()]));
+        // Not for fewer steps than were sent.
+        assert!(!passed(&body, &[deposit(), borrow(), repay()]));
+        // A passing chain is still only a preview: nothing offers to run it.
+        let text = render(&body, &[deposit(), borrow()], str::to_string);
+        assert!(
+            text.starts_with("Chained preview of 2 steps: passes"),
+            "{text}"
+        );
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("sandbox invoke"), "{text}");
+        assert!(!lower.contains("sandbox_invoke"), "{text}");
+        assert!(text.contains("cannot be invoked or applied"), "{text}");
     }
 
     #[test]
@@ -508,7 +607,8 @@ mod tests {
         assert!(text.contains("transactions.obligation.borrow"), "{text}");
         assert!(text.contains("failed "), "{text}");
         assert!(text.contains("not run"), "{text}");
-        assert!(text.contains("simulated state from steps 0..1"), "{text}");
+        assert!(text.contains("on simulated state from step 0"), "{text}");
+        assert!(!text.contains("from steps 0..1"), "{text}");
         assert!(
             text.contains(
                 "Step 1 failed: Over the program's spend window (sandbox-limit-program-window)"
@@ -523,5 +623,107 @@ mod tests {
         assert!(!lower.contains("sandbox invoke"), "{text}");
         assert!(!lower.contains("sandbox_invoke"), "{text}");
         assert!(!lower.contains("run it with"), "{text}");
+    }
+
+    /// Only an answer that reports every step sent, with a boolean `pass`
+    /// that agrees with them, is read as a chain result.
+    #[test]
+    fn a_pass_needs_an_answer_for_every_step() {
+        let sent = [deposit(), borrow()];
+        let step = |index: u64, status: &str| json!({ "index": index, "status": status });
+        for (answer, problem) in [
+            (json!({}), "`pass`"),
+            (json!({ "pass": true }), "`steps`"),
+            (json!({ "pass": "true", "steps": [] }), "`pass`"),
+            (
+                json!({ "pass": true, "steps": [] }),
+                "2 steps were sent and 0",
+            ),
+            (
+                json!({ "pass": true, "steps": [step(0, "passed")] }),
+                "2 steps were sent and 1",
+            ),
+            (
+                json!({ "pass": true, "steps": [step(0, "passed"), step(1, "notRun")] }),
+                "step 1 is `notRun`",
+            ),
+            (
+                json!({ "pass": false, "steps": [step(0, "passed"), step(2, "failed")] }),
+                "index 2",
+            ),
+            (
+                json!({ "pass": false, "steps": [step(0, "passed"), step(1, "skipped")] }),
+                "known `status`",
+            ),
+            (
+                json!({ "pass": false, "steps": [step(0, "passed"), 7] }),
+                "not an object",
+            ),
+        ] {
+            let error = check_answer(&answer, &sent).unwrap_err();
+            assert!(error.contains(problem), "{answer}: {error}");
+            assert!(!passed(&answer, &sent), "{answer}");
+            assert_eq!(summary(&answer, &sent)["pass"], false, "{answer}");
+        }
+        let ok = json!({ "pass": true, "steps": [step(0, "passed"), step(1, "passed")] });
+        check_answer(&ok, &sent).unwrap();
+        assert!(passed(&ok, &sent));
+        // A chain that did not pass is a result too.
+        let stopped = json!({ "pass": false, "steps": [step(0, "failed"), step(1, "notRun")] });
+        check_answer(&stopped, &sent).unwrap();
+        assert!(!passed(&stopped, &sent));
+    }
+
+    /// A failed step's hint changes the steps; it never sends the caller to
+    /// run a deposit, an invoke or the call itself.
+    #[test]
+    fn a_failed_steps_hint_edits_the_chain() {
+        for (error, words) in [
+            (
+                json!({ "code": "sandbox-function-failed",
+                        "error": "Kamino obligation 7xKX was not found" }),
+                "add a step before this one that deposits",
+            ),
+            (
+                json!({ "code": "sandbox-function-not-installed", "error": "no planner" }),
+                "make it an `{ \"invoke\": ... }` step",
+            ),
+            (
+                json!({ "code": "sandbox-function-not-allowlisted", "error": "no",
+                        "allowedFunctions": [] }),
+                "Make this step an `{ \"invoke\": ... }` step",
+            ),
+            (
+                json!({ "code": "sandbox-function-not-allowlisted", "error": "no",
+                        "allowedFunctions": ["transactions.obligation.deposit"] }),
+                "Use one of them in this step",
+            ),
+            (
+                json!({ "code": "sandbox-guard-trial-failed", "error": "trial failed",
+                        "retryable": false }),
+                "",
+            ),
+        ] {
+            let body = json!({
+                "pass": false,
+                "steps": [
+                    { "index": 0, "kind": "call", "status": "failed", "state": "chain",
+                      "httpStatus": 422, "error": error },
+                    { "index": 1, "kind": "call", "status": "notRun" },
+                ],
+            });
+            let summary = summary(&body, &[borrow(), repay()]);
+            let hint = summary["stoppedAt"]["error"]["hint"].as_str().unwrap();
+            assert!(hint.contains(words), "{error}: {hint}");
+            for never in [
+                "sandbox_invoke",
+                "then run this call",
+                "send the instructions as an `invoke`",
+                "Send its instructions as an `invoke`",
+                "idempotencyKey",
+            ] {
+                assert!(!hint.contains(never), "{error}: {never}: {hint}");
+            }
+        }
     }
 }

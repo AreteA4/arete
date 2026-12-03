@@ -1135,17 +1135,21 @@ resolves, the call is refused before any token is minted, with
   `<requestId>:<index>`, `state`: `chain` | `simulated`, the single-preview
   answer as `preview`, `simulatedWrites`, and `httpStatus` and `error` for
   a failed step), `simulatedAccounts` and `simulatedBytes`, plus `summary`:
-  each step's `function`, `status`, `state` and `basis`, `stoppedAt` (the
-  failed or warned step, with its refusal's `code`, `error`, `retryable`
-  and `hint`), `notRun` with `notRunNote`, and `note`. The first step that
-  does not pass stops the chain. Each step counts as one preview against
-  the rate limit (charged all at once after admission; nothing is charged
-  on `sandbox-rate-limited`). Chain refusals: `sandbox-preview-chain-invalid`,
+  each step's `function`, `status`, `state` and `basis` (absent for a step
+  not run), `stoppedAt` (the failed or warned step, with its refusal's
+  `code`, `error`, `retryable` and a `hint` that changes the steps),
+  `notRun` with `notRunNote`, and `note`. The first step that does not pass
+  stops the chain. A chain passes only with `pass: true` and every step
+  sent `passed`; an answer that does not report every step is refused as
+  `sandbox-response-unreadable`. Each step counts as one preview against
+  the rate limit (charged all at once after admission; the chain route's
+  own `sandbox-rate-limited` charges nothing). Chain refusals: `sandbox-preview-chain-invalid`,
   `-timeout`, `-busy`, `-state-too-large`, `-guard-unsupported`,
   `-state-unsupported`, `-cleanup-pending`, and `sandbox-intent-invalid`
   with `reason: sandbox-preview-chain-fill-unsupported`. Nothing is signed,
   sent, recorded or applied, and a chain cannot be invoked or applied:
-  there is no chained `sandbox_invoke`. `a4 sandbox preview --chain <file>`
+  there is no chained `sandbox_invoke`, which refuses `steps` before
+  sending anything. `a4 sandbox preview --chain <file>`
   or repeated `--step` is the CLI form.
 - `sandbox_invoke({ action, args, idempotencyKey? })` — runs one action.
   This is the only tool that moves funds; there are no per-action tools.
