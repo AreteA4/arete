@@ -21,8 +21,14 @@ and logs go to stderr. Input that is not JSON gets a `Parse error`
 8 KiB, a header line that starts with whitespace, a line that is not a
 header, or a `Content-Length` that is missing, repeated or not a byte
 count), so that where the message ends is unknown, gets a `Parse error` and
-the stream is closed. A line (newline included) or framed body over 16 MiB
-is dropped without a reply and logged. A request that repeats the id of one
+the stream is closed. A message may be at most 16 MiB (16,777,216 bytes): a
+line, its newline included, or a framed body. A longer one is skipped as it
+arrives, never buffered past that limit, and answered once it ends with an
+`Invalid request` error (`-32600`), `Message too large`, whose `data` states
+the limit, in the message's framing: with the request's id when the server
+can read it from the message (a request whose top-level `id` is a number or
+a string, wherever it sits in the object), and with no id otherwise. The
+stream then goes on with the next message. A request that repeats the id of one
 awaiting a reply is answered with a `Duplicate request id` error
 (`-32600`), and one that takes the string ids of the requests awaiting a
 reply past 64 KiB between them with a `Server busy` error (`-32000`), each
@@ -59,20 +65,36 @@ line counts toward, is not sent: its request is answered with an `Internal
 error` (`-32603`) instead.
 
 A cancelled request (`notifications/cancelled`) gives its place among those
-32 back at once, but its handler is not stopped: it runs to its end and its
-reply is dropped; a result it had already returned stays counted toward the
-32 MiB until then. So request handlers are capped as well, at 1024: each
-request keeps a place under that cap until its handler finishes, cancelled
-or not, and until its reply is written or, once cancelled, dropped. A
-request past that cap is answered with the same `Server busy` error without
-being run, before more input is decoded. Cancelling calls to a slow tool so
-never piles up running handlers, or the tasks and memory they hold, and
-refusals wait on a stalled stdout rather than pile up. An id is free again
-once its request is answered; a cancelled request's id stays taken, and its
-bytes counted, until its handler's reply comes back and is dropped, and a
-request repeating it is answered with `Duplicate request id` until then. A
-handler that panics is answered with an `Internal error` (`-32603`) and
-gives its place back.
+32 back at once and is never answered. Its tool call is stopped as soon as
+the cancellation is read: the requests it has in flight are dropped, their
+connections closed, and its task ends. A call that changes something is
+stopped that way only until it sends the change: a transaction submitted, a
+sandbox action, an execution prepared, a dev environment or account changed.
+Code about to send such a request marks the call's point of no return
+(`cancel::point_of_no_return`), after any token it needs is minted.
+`subscribe` and `disconnect` mark theirs at their first change to the stream
+connection, which they then finish without waiting on the network. Cancelled
+after that, the call runs to its own end under its existing time limits, so
+the change is never cut off from the call's record of it, and only its reply
+is dropped; a result it had already returned stays counted toward the 32 MiB
+until then. So request handlers are capped as well, at 1024: each request
+keeps a place under that cap until its handler stops, and until its reply is
+written or, once cancelled, dropped. A request past that cap is answered
+with the same `Server busy` error without being run, before more input is
+decoded. A cancelled call gives its place back as soon as it stops, so
+cancelling calls never piles up running handlers, or the tasks and memory
+they hold, and refusals wait on a stalled stdout rather than pile up. An id
+is free again once its request is answered; a cancelled request's id stays
+taken, and its bytes counted, until its handler has stopped and its reply is
+dropped (at once for a call that has sent no change), and a request
+repeating it is answered with `Duplicate request id` until then. A handler
+that panics is answered with an `Internal error` (`-32603`) and gives its
+place back. A `read_view` that is cancelled, or fails (its snapshot not in
+by its deadline, say), stops its stream connection's task at once, even
+mid-way through a token refresh. A `describe_sdk` reads the project's SDKs
+from disk, which cannot be interrupted: cancelled while still queued, the
+read never runs; once started, it runs to its end. At most 4 of these reads
+are queued or running at once, so cancelled calls cannot pile them up.
 
 Once stdin ends, the server goes on passing on the requests it holds for as
 long as stdout takes bytes. When stdout has taken none for 5 seconds,
@@ -452,8 +474,10 @@ within one `a4 mcp` session.
 **What survives what.**
 
 - _A host that cancels a call or gives up on it_ (`notifications/cancelled`,
-  or its own timeout): everything. The call keeps running and its result
-  is remembered, though its answer is lost. A retry while it runs gets
+  or its own timeout): everything. A cancellation read before the step is
+  prepared stops the call with nothing prepared or signed; past that, and
+  on a host's own timeout, the call keeps running and its result is
+  remembered, though its answer is lost. A retry while it runs gets
   `step-in-flight` with the execution to read; a retry after it finished
   is answered from memory.
 - _A restart of `a4 mcp`_: nothing. The server then knows of no run, so a

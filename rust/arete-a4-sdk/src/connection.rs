@@ -80,6 +80,9 @@ struct ConnectionManagerInner {
     /// Why a disabled manager has no socket, when it is not HTTP-only: a
     /// dev environment refused the stack.
     refused: Option<AreteError>,
+    /// The connection task, for [`ConnectionManager::abort`]; none for a
+    /// disabled manager.
+    task: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone)]
@@ -148,7 +151,7 @@ impl ConnectionManager {
         let last_socket_issue = Arc::new(RwLock::new(None));
         let (socket_issue_tx, _) = broadcast::channel(100);
 
-        let inner = ConnectionManagerInner {
+        let mut inner = ConnectionManagerInner {
             url: url.clone(),
             state: state.clone(),
             subscriptions: subscriptions.clone(),
@@ -160,9 +163,10 @@ impl ConnectionManager {
             store: store.clone(),
             disabled: false,
             refused: None,
+            task: None,
         };
 
-        spawn_connection_loop(
+        let task = spawn_connection_loop(
             url,
             state,
             subscriptions,
@@ -174,12 +178,18 @@ impl ConnectionManager {
             socket_issue_tx,
             initial_connect_tx,
         );
+        // A caller that stops waiting for the first connection leaves no
+        // manager to stop the task with, so the task is stopped here.
+        let mut unclaimed = AbortOnDrop(Some(task.clone()));
+        inner.task = Some(task);
 
         let manager = Self {
             inner: Arc::new(inner),
         };
 
-        match initial_connect_rx.await {
+        let connected = initial_connect_rx.await;
+        unclaimed.0 = None;
+        match connected {
             Ok(Ok(())) => Ok(manager),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(AreteError::ConnectionFailed(
@@ -212,6 +222,7 @@ impl ConnectionManager {
                 store,
                 disabled: true,
                 refused: None,
+                task: None,
             }),
         }
     }
@@ -381,6 +392,18 @@ impl ConnectionManager {
             .command_tx
             .send(ConnectionCommand::Unsubscribe(unsubscription))
             .map_err(|error| AreteError::ChannelError(error.to_string()))
+    }
+
+    /// Stop the connection at once, wherever its task is: a token request
+    /// or a socket write it is waiting on is dropped with it, and the socket
+    /// is closed without a close frame. Unlike [`Self::disconnect`], which
+    /// the task acts on the next time it reads its commands, this does not
+    /// wait for the task to get there. Leases on the connection get no more
+    /// updates.
+    pub fn abort(&self) {
+        if let Some(task) = &self.inner.task {
+            task.abort();
+        }
     }
 
     pub async fn disconnect(&self) {
@@ -651,8 +674,8 @@ fn spawn_connection_loop(
     last_socket_issue: Arc<RwLock<Option<SocketIssue>>>,
     socket_issue_tx: broadcast::Sender<SocketIssue>,
     initial_connect_tx: oneshot::Sender<Result<(), AreteError>>,
-) {
-    tokio::spawn(async move {
+) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(async move {
         let mut auth_state = RuntimeAuthState::new(
             url.clone(),
             config.auth.clone(),
@@ -1023,6 +1046,18 @@ fn spawn_connection_loop(
             let _ = tx.send(Err(error));
         }
     });
+    task.abort_handle()
+}
+
+/// Aborts the task it holds, if any, when dropped.
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
 }
 
 async fn set_last_error(last_error: &Arc<RwLock<Option<Arc<AreteError>>>>, error: AreteError) {

@@ -503,6 +503,7 @@ impl EnvApi {
         if let Some(template) = template {
             body["template"] = json!(template);
         }
+        crate::cancel::point_of_no_return();
         self.post("/dev/environments", body).await
     }
 
@@ -528,16 +529,19 @@ impl EnvApi {
     }
 
     pub async fn delete(&self, env: &str) -> Result<()> {
+        crate::cancel::point_of_no_return();
         self.call(reqwest::Method::DELETE, &Self::env_path(env, "")?, None)
             .await
             .map(|_| ())
     }
 
     pub async fn wake(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/wake")?, json!({})).await
     }
 
     pub async fn sleep(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/sleep")?, json!({})).await
     }
 
@@ -546,6 +550,7 @@ impl EnvApi {
             Some(name) => json!({ "name": name }),
             None => json!({}),
         };
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/checkpoints")?, body).await
     }
 
@@ -566,6 +571,7 @@ impl EnvApi {
                 .and_then(|item| item["id"].as_str().map(str::to_string))
                 .ok_or_else(|| anyhow!("No checkpoint named '{checkpoint}'"))?
         };
+        crate::cancel::point_of_no_return();
         self.call(
             reqwest::Method::DELETE,
             &Self::env_path(env, &format!("/checkpoints/{id}"))?,
@@ -580,6 +586,7 @@ impl EnvApi {
         if !valid_env_name(name) {
             bail!("Environment names are 1-63 lowercase letters, digits or '-' (got '{name}')");
         }
+        crate::cancel::point_of_no_return();
         self.post(
             &Self::env_path(env, "/branch")?,
             json!({ "checkpoint": checkpoint, "name": name }),
@@ -588,6 +595,7 @@ impl EnvApi {
     }
 
     pub async fn restore(&self, env: &str, checkpoint: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(
             &Self::env_path(env, "/restore")?,
             json!({ "checkpoint": checkpoint }),
@@ -598,11 +606,13 @@ impl EnvApi {
     /// Refresh every account the environment never wrote (and did not pin)
     /// from mainnet; `keep` adds accounts to leave alone this time.
     pub async fn rebase(&self, env: &str, keep: &[String]) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/rebase")?, json!({ "pinned": keep }))
             .await
     }
 
     pub async fn reset(&self, env: &str) -> Result<Value> {
+        crate::cancel::point_of_no_return();
         self.post(&Self::env_path(env, "/reset")?, json!({})).await
     }
 
@@ -650,6 +660,7 @@ impl EnvApi {
         if let Some(alias) = live_alias {
             body["liveAlias"] = json!(alias);
         }
+        crate::cancel::point_of_no_return();
         self.call_leased(
             reqwest::Method::POST,
             &Self::env_path(env, "/stacks")?,
@@ -681,6 +692,7 @@ impl EnvApi {
         holder: &str,
         force: bool,
     ) -> Result<Option<Lease>> {
+        crate::cancel::point_of_no_return();
         let answer = self
             .post(
                 &Self::env_path(env, "/lease")?,
@@ -703,6 +715,7 @@ impl EnvApi {
         holder: &str,
         generation: i64,
     ) -> Result<Lease> {
+        crate::cancel::point_of_no_return();
         let answer = self
             .post(
                 &Self::env_path(env, "/lease")?,
@@ -714,6 +727,7 @@ impl EnvApi {
 
     /// Release lease `generation` (a stale one releases nothing).
     pub async fn release_lease(&self, env: &str, generation: i64) -> Result<()> {
+        crate::cancel::point_of_no_return();
         self.call_leased(
             reqwest::Method::DELETE,
             &Self::env_path(env, "/lease")?,
@@ -943,7 +957,21 @@ impl EnvRpc {
     /// renewing it on a 401 and waiting out a wake (503 with
     /// `Retry-After`). Returns the HTTP status and the body.
     pub async fn post_raw(&self, body: &[u8]) -> Result<(u16, Vec<u8>, Option<String>)> {
+        self.post_raw_as(body, false).await
+    }
+
+    /// [`Self::post_raw`]; for a body that `changes` the environment, the
+    /// call's point of no return is marked once the token is in hand, just
+    /// before the body is first sent (see [`crate::cancel`]).
+    async fn post_raw_as(
+        &self,
+        body: &[u8],
+        changes: bool,
+    ) -> Result<(u16, Vec<u8>, Option<String>)> {
         let mut token = self.token(false).await?;
+        if changes {
+            crate::cancel::point_of_no_return();
+        }
         let mut renewed = false;
         let mut attempts = 0;
         loop {
@@ -994,8 +1022,16 @@ impl EnvRpc {
 
     /// One JSON-RPC call; a JSON-RPC error is an [`RpcFailure`].
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_as(method, params, false).await
+    }
+
+    /// [`Self::call`], marking the point of no return before a call that
+    /// `changes` the environment is sent.
+    async fn call_as(&self, method: &str, params: Value, changes: bool) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let (status, bytes, _) = self.post_raw(body.to_string().as_bytes()).await?;
+        let (status, bytes, _) = self
+            .post_raw_as(body.to_string().as_bytes(), changes)
+            .await?;
         let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         if let Some(error) = parsed.get("error").filter(|error| !error.is_null()) {
             return Err(RpcFailure {
@@ -1031,7 +1067,20 @@ impl EnvRpc {
     /// The operation's own result: the endpoint answers `{result: ...}`
     /// inside the JSON-RPC result, which is unwrapped here.
     pub async fn op(&self, op: &str, params: Value) -> Result<Value> {
-        let answer = self.call(&format!("devenv_{op}"), params).await?;
+        self.op_as(op, params, false).await
+    }
+
+    /// An operation that changes the environment: [`Self::op`], with the
+    /// call's point of no return marked just before it is sent, after the
+    /// token is minted.
+    async fn change(&self, op: &str, params: Value) -> Result<Value> {
+        self.op_as(op, params, true).await
+    }
+
+    async fn op_as(&self, op: &str, params: Value, changes: bool) -> Result<Value> {
+        let answer = self
+            .call_as(&format!("devenv_{op}"), params, changes)
+            .await?;
         Ok(unwrap_op_result(answer))
     }
 
@@ -1041,7 +1090,7 @@ impl EnvRpc {
         if lamports > MAX_FUND_LAMPORTS {
             bail!("At most 1,000,000 SOL per fund");
         }
-        self.op("fund", json!({ "pubkey": pubkey, "lamports": lamports }))
+        self.change("fund", json!({ "pubkey": pubkey, "lamports": lamports }))
             .await
     }
 
@@ -1064,19 +1113,19 @@ impl EnvRpc {
             check_pubkey(program, "tokenProgram")?;
             params["tokenProgram"] = json!(program);
         }
-        self.op("setTokenBalance", params).await
+        self.change("setTokenBalance", params).await
     }
 
     pub async fn warp(&self, target: WarpTarget) -> Result<Value> {
-        self.op("warp", target.params()).await
+        self.change("warp", target.params()).await
     }
 
     pub async fn pause(&self) -> Result<Value> {
-        self.op("pause", json!({})).await
+        self.change("pause", json!({})).await
     }
 
     pub async fn resume(&self) -> Result<Value> {
-        self.op("resume", json!({})).await
+        self.change("resume", json!({})).await
     }
 
     /// Drop one account so the next read refetches it from mainnet.
@@ -1086,7 +1135,7 @@ impl EnvRpc {
         if include_owned {
             params["includeOwned"] = json!(true);
         }
-        self.op("resetAccount", params).await
+        self.change("resetAccount", params).await
     }
 
     /// Pin an account (never refreshed, skipped by rebase), or unpin it.
@@ -1098,7 +1147,7 @@ impl EnvRpc {
         } else if include_owned {
             params["includeOwned"] = json!(true);
         }
-        self.op("pin", params).await
+        self.change("pin", params).await
     }
 
     /// Follow an account (refetched from mainnet every block), or stop.
@@ -1108,7 +1157,7 @@ impl EnvRpc {
         if stop {
             params["stop"] = json!(true);
         }
-        self.op("follow", params).await
+        self.change("follow", params).await
     }
 
     /// Run an `arete.scenario/v1` document (or only encode it, `dry_run`).
@@ -1119,8 +1168,9 @@ impl EnvRpc {
         let mut params = json!({ "scenario": scenario });
         if dry_run {
             params["dryRun"] = json!(true);
+            return self.op("scenario", params).await;
         }
-        self.op("scenario", params).await
+        self.change("scenario", params).await
     }
 
     /// Simulate one transaction (base64) without committing it: compute
@@ -1148,12 +1198,11 @@ impl EnvRpc {
         if transactions.is_empty() || transactions.len() > 5 {
             bail!("A bundle has 1 to 5 transactions");
         }
-        let op = if simulate {
-            "simulateBundle"
-        } else {
-            "sendBundle"
-        };
-        self.op(op, json!({ "transactions": transactions })).await
+        let params = json!({ "transactions": transactions });
+        if simulate {
+            return self.op("simulateBundle", params).await;
+        }
+        self.change("sendBundle", params).await
     }
 }
 
@@ -1460,5 +1509,148 @@ mod tests {
         };
         assert!(failure.to_string().contains("devenv-environment-quota"));
         assert!(failure.hint().is_some());
+    }
+
+    /// The cancellation of a dev environment change, around its token mint.
+    mod cancel {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{watch, Notify};
+
+        use super::*;
+
+        const ENV: &str = "denv_01hzx3k8m9q2r4s5t6v7w8x9yz";
+        const PUBKEY: &str = "11111111111111111111111111111111";
+
+        /// The Arete API and the environment's RPC endpoint on one loopback
+        /// port. Each records its request line and answers only once
+        /// released: the mint (`mint`) with a token for `/rpc`, the endpoint
+        /// (`rpc`) with an empty result.
+        struct DevApi {
+            requests: Mutex<Vec<String>>,
+            mint: watch::Sender<bool>,
+            rpc: watch::Sender<bool>,
+        }
+
+        impl DevApi {
+            async fn start() -> (String, Arc<Self>) {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let api = Arc::new(Self {
+                    requests: Mutex::new(Vec::new()),
+                    mint: watch::channel(false).0,
+                    rpc: watch::channel(false).0,
+                });
+                let served = Arc::clone(&api);
+                let rpc_url = format!("{base}/rpc");
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let api = Arc::clone(&served);
+                        let rpc_url = rpc_url.clone();
+                        tokio::spawn(async move {
+                            let mut seen = Vec::new();
+                            let mut buffer = [0u8; 4096];
+                            while !seen.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                                match stream.read(&mut buffer).await {
+                                    Ok(read @ 1..) => seen.extend_from_slice(&buffer[..read]),
+                                    _ => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&seen).to_string();
+                            let line = head.lines().next().unwrap_or_default().to_string();
+                            api.requests.lock().unwrap().push(line.clone());
+                            let minting = line.contains("/token ");
+                            let gate = if minting { &api.mint } else { &api.rpc };
+                            let _ = gate.subscribe().wait_for(|go| *go).await;
+                            let body = if minting {
+                                json!({
+                                    "token": "t",
+                                    "expiresAt": crate::dev::unix_now() + 3600,
+                                    "rpcUrl": rpc_url,
+                                })
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": 1, "result": { "result": {} } })
+                            }
+                            .to_string();
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                });
+                (base, api)
+            }
+
+            fn requested(&self, start: &str) -> bool {
+                let requests = self.requests.lock().unwrap();
+                requests.iter().any(|line| line.starts_with(start))
+            }
+
+            async fn wait_for(&self, start: &str) {
+                for _ in 0..500 {
+                    if self.requested(start) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("no `{start}` request");
+            }
+        }
+
+        /// A `reset_account` run by [`crate::cancel::unless_cancelled`]
+        /// against `base`, cancelled when `cancel` is notified.
+        fn reset(
+            base: &str,
+            cancel: Arc<Notify>,
+        ) -> tokio::task::JoinHandle<Option<Result<Value>>> {
+            let api = EnvApi::new(reqwest::Client::new(), base, "a4_sk_test").unwrap();
+            let rpc = EnvRpc::new(api, ENV).unwrap();
+            tokio::spawn(async move {
+                let call = rpc.reset_account(PUBKEY, false);
+                crate::cancel::unless_cancelled(cancel.notified(), call).await
+            })
+        }
+
+        #[tokio::test]
+        async fn a_change_cancelled_while_its_token_is_minted_is_dropped_and_never_sent() {
+            let (base, api) = DevApi::start().await;
+            let cancel = Arc::new(Notify::new());
+            let call = reset(&base, Arc::clone(&cancel));
+            api.wait_for(&format!("POST /api/dev/environments/{ENV}/token "))
+                .await;
+            cancel.notify_one();
+            let output = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .expect("the cancelled call stops while its token is minted")
+                .unwrap();
+            assert!(output.is_none());
+            // The mint answers after all: nothing is left to send the change.
+            api.mint.send_replace(true);
+            api.rpc.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!api.requested("POST /rpc"));
+        }
+
+        #[tokio::test]
+        async fn a_change_cancelled_once_sent_runs_to_its_end() {
+            let (base, api) = DevApi::start().await;
+            let cancel = Arc::new(Notify::new());
+            let call = reset(&base, Arc::clone(&cancel));
+            api.wait_for(&format!("POST /api/dev/environments/{ENV}/token "))
+                .await;
+            api.mint.send_replace(true);
+            api.wait_for("POST /rpc ").await;
+            cancel.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            api.rpc.send_replace(true);
+            let output = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("the call ends")
+                .unwrap();
+            assert!(output.expect("not dropped").is_ok());
+        }
     }
 }

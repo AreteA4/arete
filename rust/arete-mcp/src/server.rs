@@ -143,7 +143,19 @@ pub struct AreteMcp {
     /// Replaces the bound of every tool [`deadline::tool_call_timeout`]
     /// bounds (tests).
     tool_call_timeout: Option<std::time::Duration>,
+    /// The places of `describe_sdk` jobs on the blocking pool, at most
+    /// [`MAX_RUNNING_DESCRIPTIONS`]; see [`describe_off_thread`].
+    descriptions: Arc<tokio::sync::Semaphore>,
 }
+
+/// How many `describe_sdk` jobs may be queued or running on the blocking
+/// pool at once, across sessions. A job reads the project's SDKs from disk,
+/// which cannot be interrupted, so one whose call is cancelled still runs
+/// to its end, and one aborted while queued stays on the pool's queue until
+/// a thread takes it off. The bound keeps cancelled calls from leaving more
+/// than this many such jobs behind, although their handlers have given
+/// their places back.
+pub const MAX_RUNNING_DESCRIPTIONS: usize = 4;
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ConnectArgs {
@@ -1761,6 +1773,7 @@ impl AreteMcp {
             account_key: None,
             connect_timeout: deadline::REQUEST_TIMEOUT,
             tool_call_timeout: None,
+            descriptions: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_DESCRIPTIONS)),
         }
     }
 
@@ -2971,9 +2984,7 @@ impl AreteMcp {
             ));
         };
         let request = args.into_request()?;
-        let result = tokio::task::spawn_blocking(move || source.describe(&request))
-            .await
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let result = describe_off_thread(&self.descriptions, source, request).await?;
         match result {
             Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
             Err(error) => Err(McpError::invalid_params(format!("{error:#}"), None)),
@@ -4375,12 +4386,14 @@ impl AreteMcp {
         &self,
         Parameters(args): Parameters<DisconnectArgs>,
     ) -> Result<CallToolResult, McpError> {
-        // ConnectionRegistry::disconnect removes the entry from the
-        // DashMap, then acquires the per-entry write lock to wait out any
-        // in-flight `subscribe` calls holding a read guard. Only after that
-        // is it safe to sweep the SubscriptionRegistry — otherwise a
-        // subscribe that was mid-flight could insert a new entry after our
-        // sweep and leave an orphan. See connections.rs module docs.
+        // ConnectionRegistry::disconnect acquires the per-entry write lock
+        // to wait out any in-flight `subscribe` calls holding a read guard,
+        // then removes the entry from the DashMap. Only after that is it
+        // safe to sweep the SubscriptionRegistry — otherwise a subscribe
+        // that was mid-flight could insert a new entry after our sweep and
+        // leave an orphan. Once it holds the lock the call is past its point
+        // of no return, and the sweep below does not yield. See
+        // connections.rs module docs.
         let entry = self.connections.disconnect(&args.connection_id).await;
         if entry.is_some() {
             self.subscriptions
@@ -4653,6 +4666,9 @@ impl AreteMcp {
         if let Some(snap) = args.with_snapshot {
             sub = sub.with_snapshot(snap);
         }
+        // Subscribing changes the connection's state before it returns the
+        // lease that undoes it, so from here the call runs to its end.
+        crate::cancel::point_of_no_return();
         let lease = conn.manager.subscribe(sub).await.map_err(|error| {
             McpError::internal_error(format!("failed to subscribe: {error}"), None)
         })?;
@@ -6191,6 +6207,43 @@ fn narrow_for(tool: &str) -> &'static str {
     }
 }
 
+/// `source.describe(request)` on the blocking pool, in one of the places
+/// `places` holds ([`MAX_RUNNING_DESCRIPTIONS`]). The place is taken before
+/// the job is spawned and moves into the job, so it is given back only
+/// when the pool lets go of the job: when the job has run, or when the
+/// pool takes an aborted job off its queue. A call dropped while it waits
+/// for a place leaves nothing behind. One dropped while its job is still
+/// queued aborts the job, which then never runs, but holds its place until
+/// a pool thread dequeues it, so jobs queued or running never pass the
+/// bound. A job that has started reads the filesystem, which cannot be
+/// interrupted, and runs to its end in its place.
+async fn describe_off_thread(
+    places: &Arc<tokio::sync::Semaphore>,
+    source: Arc<dyn SdkReferenceSource>,
+    request: DescribeRequest,
+) -> Result<anyhow::Result<String>, McpError> {
+    /// Aborts its job when dropped; a job that has started is not stopped.
+    struct Job<T>(tokio::task::JoinHandle<T>);
+
+    impl<T> Drop for Job<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let place = Arc::clone(places)
+        .acquire_owned()
+        .await
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    let mut job = Job(tokio::task::spawn_blocking(move || {
+        let _place = place;
+        source.describe(&request)
+    }));
+    (&mut job.0)
+        .await
+        .map_err(|error| McpError::internal_error(error.to_string(), None))
+}
+
 /// What `tool` returned, if it fits the 512 KiB tool-result cap: the one
 /// place every tool's result passes, so the cap holds for the tools that
 /// do not check it themselves, and for what rmcp answers in a tool's
@@ -6325,10 +6378,30 @@ impl ServerHandler for AreteMcp {
     /// own, bounded answer; a timed-out tool that changes something
     /// ([`deadline::CHANGING_TOOLS`]) is not called retryable.
     ///
+    /// A call whose request is cancelled is dropped at once, its requests in
+    /// flight and their connections with it, unless it has passed its point
+    /// of no return (it has sent a change); see [`crate::cancel`]. No reply
+    /// is written for it either way.
+    ///
     /// Not the call `tool_handler` would write for a second reason: every
     /// tool's result is held to the tool-result cap here, on its way out of
     /// the router, with or without a deadline.
     async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let cancelled = context.ct.clone();
+        let call = self.call_tool_until_its_deadline(request, context);
+        crate::cancel::unless_cancelled(cancelled.cancelled(), call)
+            .await
+            .unwrap_or_else(|| Err(McpError::internal_error("Request cancelled", None)))
+    }
+}
+
+impl AreteMcp {
+    /// The tool call, bounded by its deadline; see `call_tool`.
+    async fn call_tool_until_its_deadline(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -11878,5 +11951,570 @@ mod stream_read_tests {
             text(get_recent_result(&sorted, "unknown", VIEW, true, None).await),
             r#"{"entities":[],"ready":true,"returned":0,"total_cached":0,"view":"Thing/list"}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{
+        AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
+    };
+
+    use super::*;
+    use crate::handler_budget::{Budget, MAX_RUNNING_HANDLERS};
+    use crate::stdio_framing::MAX_REQUESTS_IN_FLIGHT;
+
+    /// How soon after its cancellation is read a call that has not passed
+    /// its point of no return must have closed its connection and given its
+    /// place back.
+    const BOUND: Duration = Duration::from_secs(1);
+
+    /// An API that accepts every connection and never answers, counting the
+    /// connections it accepted and those the client closed, and recording
+    /// the first line of each request.
+    #[derive(Default)]
+    struct Hanging {
+        accepted: AtomicUsize,
+        closed: AtomicUsize,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl Hanging {
+        fn start() -> (String, Arc<Self>) {
+            use std::io::Read;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let api = Arc::new(Self::default());
+            let counts = Arc::clone(&api);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    counts.accepted.fetch_add(1, Ordering::SeqCst);
+                    let counts = Arc::clone(&counts);
+                    std::thread::spawn(move || {
+                        let mut seen = Vec::new();
+                        let mut recorded = false;
+                        let mut buffer = [0u8; 8192];
+                        while let Ok(read @ 1..) = stream.read(&mut buffer) {
+                            if recorded {
+                                continue;
+                            }
+                            seen.extend_from_slice(&buffer[..read]);
+                            if let Some(end) = seen.windows(2).position(|bytes| bytes == b"\r\n") {
+                                let line = String::from_utf8_lossy(&seen[..end]).to_string();
+                                counts.requests.lock().unwrap().push(line);
+                                recorded = true;
+                            }
+                        }
+                        counts.closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            (format!("http://{address}"), api)
+        }
+
+        fn open(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst) - self.closed.load(Ordering::SeqCst)
+        }
+
+        fn requested(&self, line: &str) -> bool {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().any(|request| request.starts_with(line))
+        }
+    }
+
+    /// A server whose registry, recovery and sandbox requests go to `base`.
+    fn server(base: &str) -> AreteMcp {
+        AreteMcp {
+            registry: RegistryClient::with_base_url(base),
+            recovery: RecoveryClient::for_api(base, "a4_sk_agent", Duration::from_millis(1500)),
+            ..AreteMcp::with_agents(
+                crate::protocol_agent::ProtocolAgent::new(None),
+                crate::sandbox::SandboxClient::from_values(
+                    Some(crate::sandbox::tests::SANDBOX.into()),
+                    Some("a4_sk_agent".into()),
+                    Some(base.to_string()),
+                ),
+            )
+        }
+    }
+
+    /// A client of `server` served as `a4 mcp` serves it, under `budget`.
+    struct Session {
+        input: WriteHalf<DuplexStream>,
+        replies: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    }
+
+    impl Session {
+        async fn open(server: AreteMcp, budget: &Budget) -> Self {
+            let (client, server_end) = tokio::io::duplex(1 << 20);
+            let (read, write) = tokio::io::split(server_end);
+            tokio::spawn(crate::serve_under(server, read, write, budget.clone()));
+            let (output, input) = tokio::io::split(client);
+            let mut session = Self {
+                input,
+                replies: BufReader::new(output).lines(),
+            };
+            session
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": { "name": "cancel-test", "version": "0" },
+                    },
+                })])
+                .await;
+            assert_eq!(session.next().await["id"], json!(0));
+            session
+                .send(&[json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })])
+                .await;
+            session
+        }
+
+        async fn send(&mut self, messages: &[Value]) {
+            let mut input = String::new();
+            for message in messages {
+                input += &format!("{message}\n");
+            }
+            self.input.write_all(input.as_bytes()).await.unwrap();
+        }
+
+        async fn next(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.replies.next_line());
+            let line = line.await.expect("a reply within 10 s").unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// That nothing was written for the cancelled calls: the next reply
+        /// is that of a ping sent now.
+        async fn assert_only_the_ping_is_answered(&mut self, id: u64) {
+            self.send(&[json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })])
+                .await;
+            let reply = self.next().await;
+            assert_eq!(
+                reply["id"],
+                json!(id),
+                "a cancelled call was answered: {reply}"
+            );
+        }
+    }
+
+    fn call(id: u64, tool: &str, arguments: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        })
+    }
+
+    fn cancel(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": id },
+        })
+    }
+
+    /// Wait until `ready`, or fail once `limit` has passed since `since`.
+    async fn within(limit: Duration, since: Instant, what: &str, ready: impl Fn() -> bool) {
+        while !ready() {
+            assert!(since.elapsed() < limit, "{what} not within {limit:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    // Cancelled calls to a read tool whose API never answers: each is
+    // dropped as soon as its cancellation is read, so the API sees every
+    // connection closed within the bound, every handler place is free
+    // again, and the tasks the calls ran on are gone. A second round finds
+    // nothing left of the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_read_calls_close_their_connections_and_end_their_tasks_at_once() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        // The tasks the session keeps, counted once it has settled: a
+        // request has been answered, and the task that answered it is gone.
+        session.assert_only_the_ping_is_answered(1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tasks_before = alive_tasks();
+        let calls = 100;
+        for round in 1..=2u64 {
+            let ids: Vec<u64> = (0..calls).map(|call| round * 1000 + call).collect();
+            let opened_before = api.accepted.load(Ordering::SeqCst);
+            let requests: Vec<Value> = ids
+                .iter()
+                .map(|id| call(*id, "explore_programs", json!({})))
+                .collect();
+            session.send(&requests).await;
+            // As many calls as the transport passes on at once reach the
+            // API and wait there.
+            within(
+                Duration::from_secs(10),
+                Instant::now(),
+                "the calls reaching the API",
+                || api.accepted.load(Ordering::SeqCst) - opened_before >= MAX_REQUESTS_IN_FLIGHT,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(api.open(), MAX_REQUESTS_IN_FLIGHT, "round {round}");
+            assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - MAX_REQUESTS_IN_FLIGHT);
+
+            let cancels: Vec<Value> = ids.iter().map(|id| cancel(*id)).collect();
+            session.send(&cancels).await;
+            let cancelled = Instant::now();
+            within(BOUND, cancelled, "every connection closed", || {
+                api.open() == 0
+            })
+            .await;
+            within(BOUND, cancelled, "every place free", || {
+                budget.free() == MAX_RUNNING_HANDLERS
+            })
+            .await;
+            within(BOUND, cancelled, "the calls' tasks gone", || {
+                alive_tasks() <= tasks_before
+            })
+            .await;
+            session
+                .assert_only_the_ping_is_answered(round * 1000 + 999)
+                .await;
+        }
+        let opened = api.accepted.load(Ordering::SeqCst);
+        assert!(opened >= 2 * MAX_REQUESTS_IN_FLIGHT, "{opened} connections");
+        assert_eq!(api.open(), 0);
+    }
+
+    // A change cancelled once it has been sent runs on: its connection
+    // stays open and its place taken until the call ends on its own, here
+    // when its request times out, and still no reply is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_cancelled_past_its_point_of_no_return_runs_to_its_end() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        let rename = call(5, "rename_agent", json!({ "display_name": "Renamed" }));
+        session.send(&[rename]).await;
+        within(
+            Duration::from_secs(10),
+            Instant::now(),
+            "the change sent",
+            || api.requested("PATCH /api/agents/me "),
+        )
+        .await;
+
+        session.send(&[cancel(5)]).await;
+        let cancelled = Instant::now();
+        tokio::time::sleep(BOUND / 2).await;
+        assert_eq!(api.open(), 1, "the change in flight was dropped");
+        assert_eq!(budget.free(), MAX_RUNNING_HANDLERS - 1);
+
+        within(
+            Duration::from_secs(10),
+            cancelled,
+            "the change's own end",
+            || api.open() == 0 && budget.free() == MAX_RUNNING_HANDLERS,
+        )
+        .await;
+        assert!(cancelled.elapsed() > BOUND, "{:?}", cancelled.elapsed());
+        session.assert_only_the_ping_is_answered(6).await;
+    }
+
+    // A change cancelled before it is sent is dropped like a read, and the
+    // change is never sent: a sandbox action whose token mint does not
+    // answer never reaches the action route.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_cancelled_before_its_point_of_no_return_is_dropped_and_never_sent() {
+        let (base, api) = Hanging::start();
+        let budget = Budget::new();
+        let mut session = Session::open(server(&base), &budget).await;
+        let invoke = call(
+            7,
+            "sandbox_invoke",
+            json!({ "action": "withdraw", "args": { "lamports": "5" } }),
+        );
+        session.send(&[invoke]).await;
+        within(
+            Duration::from_secs(10),
+            Instant::now(),
+            "the token mint sent",
+            || api.requested("POST /ws/sessions "),
+        )
+        .await;
+
+        session.send(&[cancel(7)]).await;
+        let cancelled = Instant::now();
+        within(BOUND, cancelled, "the mint's connection closed", || {
+            api.open() == 0
+        })
+        .await;
+        within(BOUND, cancelled, "the place free", || {
+            budget.free() == MAX_RUNNING_HANDLERS
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let requests = api.requests.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("/actions/")),
+            "{requests:?}"
+        );
+        session.assert_only_the_ping_is_answered(8).await;
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::{watch, Semaphore};
+
+    use super::*;
+
+    /// A source whose descriptions all wait until it is opened, as on
+    /// storage that stalls, counting how many have started and how many
+    /// ran at once at most.
+    #[derive(Default)]
+    struct Stalled {
+        open: Mutex<bool>,
+        opened: Condvar,
+        started: AtomicUsize,
+        running: AtomicUsize,
+        most: AtomicUsize,
+        /// The sources alive: one per call waiting for a place, and per
+        /// job queued or running.
+        held: AtomicUsize,
+    }
+
+    impl Stalled {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        fn held(&self) -> usize {
+            self.held.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Opens the source when dropped, so that a test that fails leaves no
+    /// job waiting, which the runtime would wait on as it shuts down.
+    struct OpenOnDrop(Arc<Stalled>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    struct Source(Arc<Stalled>);
+
+    impl Source {
+        fn new(stalled: &Arc<Stalled>) -> Self {
+            stalled.held.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(stalled))
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.0.held.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl SdkReferenceSource for Source {
+        fn describe(&self, _: &DescribeRequest) -> anyhow::Result<String> {
+            let stalled = &self.0;
+            stalled.started.fetch_add(1, Ordering::SeqCst);
+            let running = stalled.running.fetch_add(1, Ordering::SeqCst) + 1;
+            stalled.most.fetch_max(running, Ordering::SeqCst);
+            let mut open = stalled.open.lock().unwrap();
+            while !*open {
+                open = stalled.opened.wait(open).unwrap();
+            }
+            drop(open);
+            stalled.running.fetch_sub(1, Ordering::SeqCst);
+            Ok("described".into())
+        }
+    }
+
+    /// A description run as `describe_sdk` runs it, under `places`, and
+    /// dropped once `cancel` is set.
+    fn describe(
+        places: &Arc<Semaphore>,
+        stalled: &Arc<Stalled>,
+        cancel: &watch::Sender<bool>,
+    ) -> tokio::task::JoinHandle<Option<Result<anyhow::Result<String>, McpError>>> {
+        let (places, mut cancel) = (Arc::clone(places), cancel.subscribe());
+        let source: Arc<dyn SdkReferenceSource> = Arc::new(Source::new(stalled));
+        tokio::spawn(async move {
+            let call = describe_off_thread(&places, source, DescribeRequest::default());
+            let cancelled = async move {
+                let _ = cancel.wait_for(|cancelled| *cancelled).await;
+            };
+            crate::cancel::unless_cancelled(cancelled, call).await
+        })
+    }
+
+    async fn within(limit: Duration, what: &str, ready: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !ready() {
+            assert!(since.elapsed() < limit, "{what} not within {limit:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Cancelled descriptions waiting for a place stop at once and leave
+    // nothing behind; those already reading go on to their end in their
+    // places, so the descriptions called after them wait rather than run
+    // past the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_descriptions_leave_no_more_jobs_than_the_bound() {
+        let places = Arc::new(Semaphore::new(MAX_RUNNING_DESCRIPTIONS));
+        let stalled = Arc::new(Stalled::default());
+        let _open = OpenOnDrop(Arc::clone(&stalled));
+        let cancel = watch::channel(false).0;
+        let calls: Vec<_> = (0..3 * MAX_RUNNING_DESCRIPTIONS)
+            .map(|_| describe(&places, &stalled, &cancel))
+            .collect();
+        within(Duration::from_secs(5), "the bound's jobs started", || {
+            stalled.started() >= MAX_RUNNING_DESCRIPTIONS
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            stalled.started(),
+            MAX_RUNNING_DESCRIPTIONS,
+            "no job past the bound"
+        );
+
+        cancel.send_replace(true);
+        let cancelled = Instant::now();
+        for call in calls {
+            let output = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .expect("a cancelled description stops at once")
+                .unwrap();
+            assert!(output.is_none());
+        }
+        assert!(cancelled.elapsed() < Duration::from_secs(1));
+        // The calls waiting for a place took none, and spawned no job.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stalled.started(), MAX_RUNNING_DESCRIPTIONS);
+        assert_eq!(
+            places.available_permits(),
+            0,
+            "the running jobs keep theirs"
+        );
+
+        // New descriptions wait for the jobs the cancelled calls left.
+        let again = watch::channel(false).0;
+        let replacements: Vec<_> = (0..MAX_RUNNING_DESCRIPTIONS)
+            .map(|_| describe(&places, &stalled, &again))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(stalled.started(), MAX_RUNNING_DESCRIPTIONS);
+
+        stalled.open();
+        for call in replacements {
+            let output = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("a description ends once its source answers")
+                .unwrap();
+            assert_eq!(output.unwrap().unwrap().unwrap(), "described");
+        }
+        assert_eq!(stalled.started(), 2 * MAX_RUNNING_DESCRIPTIONS);
+        assert_eq!(
+            stalled.most.load(Ordering::SeqCst),
+            MAX_RUNNING_DESCRIPTIONS
+        );
+        within(Duration::from_secs(1), "every place free", || {
+            places.available_permits() == MAX_RUNNING_DESCRIPTIONS
+        })
+        .await;
+    }
+
+    // Descriptions whose jobs are queued on a saturated blocking pool (here
+    // a pool of one thread, which a stalled job holds) are aborted when
+    // their calls are cancelled, and never run. An aborted job keeps its
+    // place until a pool thread takes it off the queue, so however many
+    // calls are made and cancelled meanwhile, no more jobs than the bound
+    // are queued or running; once the thread is free, every place comes
+    // back.
+    #[test]
+    fn cancelled_descriptions_queued_on_a_saturated_pool_never_run_or_pass_the_bound() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let places = Arc::new(Semaphore::new(MAX_RUNNING_DESCRIPTIONS));
+            let stalled = Arc::new(Stalled::default());
+            let _open = OpenOnDrop(Arc::clone(&stalled));
+            let stays = watch::channel(false).0;
+            let running = describe(&places, &stalled, &stays);
+            within(Duration::from_secs(5), "the first job started", || {
+                stalled.started() == 1
+            })
+            .await;
+
+            for round in 1..=3 {
+                let cancel = watch::channel(false).0;
+                let calls: Vec<_> = (0..2 * MAX_RUNNING_DESCRIPTIONS)
+                    .map(|_| describe(&places, &stalled, &cancel))
+                    .collect();
+                within(Duration::from_secs(5), "the places taken", || {
+                    places.available_permits() == 0
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.send_replace(true);
+                for call in calls {
+                    let output = tokio::time::timeout(Duration::from_secs(1), call)
+                        .await
+                        .expect("a cancelled description stops at once")
+                        .unwrap();
+                    assert!(output.is_none());
+                }
+                // Only the jobs in places are left: the running one, and
+                // the aborted ones still on the queue.
+                assert!(
+                    stalled.held() <= MAX_RUNNING_DESCRIPTIONS,
+                    "round {round}: {} jobs held",
+                    stalled.held()
+                );
+                assert_eq!(places.available_permits(), 0, "round {round}");
+                assert_eq!(stalled.started(), 1, "round {round}: no queued job ran");
+            }
+
+            stalled.open();
+            let output = tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.unwrap().unwrap().unwrap(), "described");
+            within(Duration::from_secs(1), "every place back", || {
+                places.available_permits() == MAX_RUNNING_DESCRIPTIONS
+            })
+            .await;
+            assert_eq!(stalled.started(), 1, "the aborted jobs never ran");
+            assert_eq!(stalled.held(), 0);
+        });
     }
 }

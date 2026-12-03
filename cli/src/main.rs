@@ -143,9 +143,14 @@ enum Commands {
     /// cannot be used (over 8 KiB, a header line that starts with
     /// whitespace, a line that is not a header, or a `Content-Length` that
     /// is missing, repeated or not a byte count) gets a `Parse error` and
-    /// the stream is closed. A line (newline included)
-    /// or framed body over 16 MiB is dropped without a reply and logged; a
-    /// reply over that limit is not sent, and its request gets an
+    /// the stream is closed. A message may be at most 16 MiB (16777216
+    /// bytes): a line, its newline included, or a framed body. A longer one
+    /// is skipped, never buffered past that limit, and answered once it
+    /// ends with an `Invalid request` error (-32600), `Message too large`,
+    /// that states the limit, with the request's id when it can be read
+    /// from the message (a request with a number or string id) and without
+    /// one otherwise; the stream goes on with the next message. A reply
+    /// over that limit is not sent, and its request gets an
     /// `Internal error` (-32603) instead. A client that does not read stdout
     /// is held back rather than buffered for: at most 32 requests are
     /// passed on whose reply is not yet written, and the next ones, a
@@ -158,12 +163,18 @@ enum Commands {
     /// most one reply for each of those 32 requests, none over 512 KiB: a
     /// tool result past that is refused, an error past it is cut short,
     /// and the other results are of fixed size (`tools/list`, the largest,
-    /// is about 130 KiB). Requests are capped a second way
-    /// too, at 1024: each keeps its place until its handler finishes,
-    /// cancelled or not (a cancelled call is not stopped, only its reply
-    /// dropped), and until its reply is written to stdout or, once
-    /// cancelled, dropped, so a finished handler whose reply waits on
-    /// stdout still holds a place. A request past that cap gets a
+    /// is about 130 KiB). A cancelled call (`notifications/cancelled`) is
+    /// never answered, and is stopped as soon as the cancellation is read:
+    /// its requests in flight are dropped and their connections closed. A
+    /// call that changes something is stopped so only until it sends the
+    /// change (a transaction submitted, a sandbox action, a prepared
+    /// execution, a dev environment or account change); cancelled after
+    /// that, it runs to its own end under its own time limits, and only its
+    /// reply is dropped. Requests are capped a second way too, at 1024:
+    /// each keeps its place until its handler stops, and until its reply is
+    /// written to stdout or, once cancelled, dropped, so a finished handler
+    /// whose reply waits on stdout still holds a place, and so does a
+    /// cancelled call that runs on. A request past that cap gets a
     /// `Server busy` error (-32000) with its id, in its framing, before
     /// more input is decoded, so no client can pile up running handlers.
     /// The string ids of the requests awaiting a reply are held to 64 KiB
@@ -172,8 +183,9 @@ enum Commands {
     /// `Duplicate request id` error (-32600) and takes none of that room.
     /// An id is free again once its request is answered; a
     /// cancelled request's id stays taken, and its bytes counted, until its
-    /// handler's reply comes back and is dropped, and a request repeating
-    /// it gets `Duplicate request id` until then. A handler that panics is
+    /// handler has stopped and its reply is dropped (at once for a call
+    /// that has sent no change), and a request repeating it gets
+    /// `Duplicate request id` until then. A handler that panics is
     /// answered with an `Internal error` (-32603). Once stdin ends, the
     /// requests still waiting are passed on for as long as stdout takes
     /// bytes; when it has taken none for 5 seconds they are dropped and
@@ -2739,8 +2751,9 @@ mod tests {
             "`Parse error` (-32700)",
             "`Invalid request` (-32600), both without an id",
             "a header line that starts with whitespace, a line that is not a header, or a `Content-Length` that is missing, repeated or not a byte count) gets a `Parse error` and the stream is closed",
-            "over 16 MiB is dropped without a reply",
-            "a reply over that limit is not sent, and its request gets an `Internal error` (-32603) instead",
+            "A message may be at most 16 MiB (16777216 bytes): a line, its newline included, or a framed body",
+            "A longer one is skipped, never buffered past that limit, and answered once it ends with an `Invalid request` error (-32600), `Message too large`, that states the limit, with the request's id when it can be read from the message (a request with a number or string id) and without one otherwise; the stream goes on with the next message",
+            "A reply over that limit is not sent, and its request gets an `Internal error` (-32603) instead",
             // A client that does not read is held back: past 32 requests
             // whose reply is not written the next ones wait, not refused,
             // and the results waiting to be written are bounded.
@@ -2748,18 +2761,22 @@ mod tests {
             "past 64 KiB of waiting requests the rest of stdin is left to back up",
             "held to 32 MiB between them until they are written",
             "none over 512 KiB",
+            // A cancelled call is stopped at once, unless it has sent a
+            // change: then it runs on to its own end.
+            "A cancelled call (`notifications/cancelled`) is never answered, and is stopped as soon as the cancellation is read: its requests in flight are dropped and their connections closed",
+            "A call that changes something is stopped so only until it sends the change (a transaction submitted, a sandbox action, a prepared execution, a dev environment or account change); cancelled after that, it runs to its own end under its own time limits, and only its reply is dropped",
             // The second cap: a request holds its place until its handler
-            // finishes and its reply is written or dropped, so a reply
+            // stops and its reply is written or dropped, so a reply
             // waiting on stdout counts although its handler has finished.
-            "Requests are capped a second way too, at 1024: each keeps its place until its handler finishes, cancelled or not (a cancelled call is not stopped, only its reply dropped), and until its reply is written to stdout or, once cancelled, dropped",
-            "so a finished handler whose reply waits on stdout still holds a place",
+            "Requests are capped a second way too, at 1024: each keeps its place until its handler stops, and until its reply is written to stdout or, once cancelled, dropped",
+            "so a finished handler whose reply waits on stdout still holds a place, and so does a cancelled call that runs on",
             "A request past that cap gets a `Server busy` error (-32000) with its id, in its framing, before more input is decoded",
             // The string-id budget and duplicate ids.
             "The string ids of the requests awaiting a reply are held to 64 KiB between them: a request that takes them past that gets the same error",
             "`Duplicate request id` error (-32600)",
             // `a4 mcp` serves under that cap, so a cancelled request's id
-            // is held until its reply comes back.
-            "An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler's reply comes back and is dropped",
+            // is held until its handler has stopped.
+            "An id is free again once its request is answered; a cancelled request's id stays taken, and its bytes counted, until its handler has stopped and its reply is dropped (at once for a call that has sent no change)",
             "a request repeating it gets `Duplicate request id` until then",
             "A handler that panics is answered with an `Internal error` (-32603)",
             "Once stdin ends, the requests still waiting are passed on for as long as stdout takes bytes; when it has taken none for 5 seconds they are dropped and the session ends",

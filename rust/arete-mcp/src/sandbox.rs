@@ -1492,6 +1492,9 @@ impl SandboxClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
+        if kind == CallKind::Action {
+            crate::cancel::point_of_no_return();
+        }
         let response = request.send().await.map_err(|error| {
             // Without the URL: it is the configured API origin, not a
             // secret, but keep tool output to what the agent needs.
