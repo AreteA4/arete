@@ -23,6 +23,25 @@ The loop is: **discover → preview → invoke.**
    lose and the transaction it built, or the refusal.
 4. `sandbox_invoke`: runs it.
 
+Each `sandbox_preview` (or `a4 sandbox preview`) is one action, checked
+against the chain as it is now, and independent of the last preview. A
+preview signs nothing and keeps nothing: the accounts it would create and the
+balances and positions it would change exist only in that dry run. Later
+previews, invokes and `sandbox_holdings` read on-chain state, and a preview
+adds no entry to `sandbox_history`, the sandbox's log of its actions. A
+preview of one step therefore can't see what an earlier step would create. A
+first Kamino Lend or Save deposit, for example, creates the obligation that a
+borrow, repay or withdraw then uses. Preview the earlier step and invoke it
+once the user has authorized it, and check that it `landed` before you
+preview the next. An invoke can return `status: "sent"` (and
+`a4 sandbox invoke` can exit successfully) before the transaction lands, when
+the account it creates may not exist yet: look the action up with
+`sandbox_action` (or `a4 sandbox action --idempotency-key <key>`) by its
+idempotency key until it is `landed`. Or use a wallet that already holds that
+state on-chain. A passing deposit preview does not make the next preview
+pass, and don't deposit just to make a later preview pass unless the user has
+explicitly authorized that deposit.
+
 Without a stdio MCP server, the same loop runs in one-shot CLI commands:
 `a4 sandbox status` and `a4 sandbox rules show`, then `a4 sandbox preview`
 and `a4 sandbox invoke` with one action:
@@ -166,12 +185,32 @@ the instructions the owner adds to allow it. A program with no such function
 answers `sandbox-function-not-installed`: send the instruction itself as an
 `invoke`.
 
-One baseline function makes a seeded account: System
-`transactions.account.createWithSeed` (`program: "system"`, input
-`{ seed, owner, space, lamports?, base? }`). It derives the seeded address
-from the wallet and answers it in `plan.resolved`. Its refusals are
-`sandbox-seed-base-not-wallet`, `sandbox-seed-owner-not-linked` and
-`sandbox-seed-account-exists`.
+SPL Token and Token-2022 each offer `transactions.tokenAccount.createAssociated`
+(the wallet's associated token account for a `mint`),
+`transactions.tokenAccount.transferToOwner` and
+`transactions.tokenAccount.createWithSeed`. Like every baseline function,
+each is refused with `sandbox-function-not-allowlisted` until the owner's
+rules name it.
+
+Two baseline functions make a seeded account:
+
+- System `transactions.account.createWithSeed` (`program: "system"`, input
+  `{ seed, owner, space, lamports?, base? }`). It derives the seeded address
+  from the wallet and answers it in `plan.resolved`. Its refusals are
+  `sandbox-seed-base-not-wallet`, `sandbox-seed-owner-not-linked` and
+  `sandbox-seed-account-exists`.
+- SPL Token or Token-2022 `transactions.tokenAccount.createWithSeed`: a
+  token account the wallet owns, beside its associated one. It creates the
+  account at `createWithSeed(wallet, seed, <token program>)`, then
+  initializes it with `InitializeAccount3`, the wallet as owner. Input:
+  `seed` (at most 32 bytes, one the wallet hasn't used for that token
+  program) and `mint`. `payer` and `owner` are the sandbox wallet and can be
+  left out; leave out `rentLamports` too. On Token-2022, leave out `space`
+  and `immutableOwner` (it adds `initializeImmutableOwner`, refused unless
+  the rules name that instruction). For a Token-2022 transfer-fee mint, pass
+  `reserveExtensions: ["TransferFeeAmount"]`; for other mints, the
+  function's `input` in `sandbox_rules` lists what it takes. Prefer
+  `createAssociated` unless you need a seeded address.
 
 | Argument                        | Meaning                                                      |
 | ------------------------------- | ------------------------------------------------------------ |

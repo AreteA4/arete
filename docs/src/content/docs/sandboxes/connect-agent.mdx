@@ -204,7 +204,13 @@ without skills, put guidance like this in the agent's instructions:
 - Read `sandbox_status` and `sandbox_rules` before acting; use only programs
   and instructions they list.
 - Preview every action with `sandbox_preview` before `sandbox_invoke`
-  (`a4 sandbox preview` before `a4 sandbox invoke` without MCP).
+  (`a4 sandbox preview` before `a4 sandbox invoke` without MCP). Each
+  preview is one action and persists nothing, so a later preview still sees
+  the chain as it is: when a step needs accounts an earlier step creates,
+  invoke the authorized earlier step first and confirm it is `landed` (a
+  `sent` result may not have landed yet: look it up with `sandbox_action` by
+  its idempotency key) before previewing the next. See
+  [Actions](/sandboxes/actions/).
 - Pass amounts as decimal strings in the smallest unit.
 - On a refusal, follow its `hint`. With `retryable: false`, change the request
   before trying again.
