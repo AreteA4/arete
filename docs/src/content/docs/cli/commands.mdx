@@ -703,6 +703,14 @@ Check local authentication status.
 a4 auth status
 ```
 
+It shows the target API, the selected profile and whether a key is stored for
+them, then lists every stored profile by name and API. It prints no part of
+any stored key, and shows each API URL as its origin (scheme, host and port),
+so a username, password, path or query in the URL is not printed either. A
+credentials file that cannot be read or used is reported as such, not as a
+missing key. That report names only the API origin, and for a file that is not
+valid TOML only the line and column.
+
 ### a4 auth whoami
 
 Verify authentication with server.
@@ -710,6 +718,29 @@ Verify authentication with server.
 ```bash
 a4 auth whoami
 ```
+
+With no key for the selected profile and API, whoami exits `1` and says what to
+run: `a4 --profile agent auth signup --if-missing` for the `agent` profile,
+`a4 auth login` for a human key. When `--api-url` or a non-default
+`ARETE_API_URL` chose the API, the hint also says to pass the same `--api-url`
+(or `ARETE_API_URL`), without repeating the URL. `--json` then prints one
+object on stdout:
+
+```json
+{ "authenticated": false, "credentialSource": "none", "hint": "Run `a4 --profile agent auth signup --if-missing` to create or reuse the agent account.", "principalKind": "unknown", "profile": "agent", "schemaVersion": 1 }
+```
+
+`profile` is `null` when no profile is selected. A credentials file that
+cannot be read or used is an error instead: whoami prints it on stderr, writes
+nothing on stdout and exits `1`. whoami never prints any part of the key. Its
+request errors are written by the CLI: the request, the API origin and the
+HTTP status, with the problem's `code` when it is a known auth error code. They
+never repeat text from the server's error body, not even a request id, with or
+without `--verbose`, because a gateway can echo the request URL and any
+credentials in it. The same applies, for every command, when a claim-required
+refusal is followed by a claim link that cannot be created: the failure is
+named by HTTP status or a fixed text, and `--verbose` does not print that
+request's error body.
 
 It shows the account's plan, its dev environment tier, the surfaces the
 account can use and, for each one it can't, the reason and how to unlock it.

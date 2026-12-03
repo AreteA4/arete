@@ -215,11 +215,12 @@ pub struct ApiClient {
     client: reqwest::blocking::Client,
 }
 
+/// A stored credential's profile and API. It deliberately carries no part
+/// of the key, so listing credentials can never print one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCredential {
     pub profile: Option<String>,
     pub api_url: String,
-    pub masked_key: String,
 }
 
 /// A process-scoped exclusive lock for credentials mutations. The lock file
@@ -232,13 +233,6 @@ impl Drop for CredentialsLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.file);
     }
-}
-
-fn mask_api_key(api_key: &str) -> String {
-    if api_key.len() <= 12 {
-        return "****".to_string();
-    }
-    format!("{}...{}", &api_key[..8], &api_key[api_key.len() - 4..])
 }
 
 fn remove_url_key(keys: &mut toml::map::Map<String, toml::Value>, api_url: &str) -> bool {
@@ -2661,7 +2655,7 @@ impl ApiClient {
     fn response_error(response: reqwest::blocking::Response) -> ApiClientError {
         let status = response.status();
         let headers = response.headers().clone();
-        let route = response.url().path().to_string();
+        let route = transport::endpoint(response.url());
         let body = response.text().unwrap_or_default();
         let problem = serde_json::from_str::<ApiProblemV1>(&body)
             .or_else(|_| problem_from_message(&body))
@@ -2956,11 +2950,10 @@ impl ApiClient {
                     continue;
                 };
                 for (url, key_value) in keys {
-                    if let Some(key) = key_value.as_str() {
+                    if key_value.is_str() {
                         result.push(StoredCredential {
                             profile: Some(profile.clone()),
                             api_url: url.clone(),
-                            masked_key: mask_api_key(key),
                         });
                     }
                 }
@@ -2970,21 +2963,19 @@ impl ApiClient {
         // Preserve visibility into legacy URL-keyed entries during migration.
         if let Some(keys) = creds.get("keys").and_then(|k| k.as_table()) {
             for (url, key_value) in keys.iter() {
-                if let Some(key) = key_value.as_str() {
+                if key_value.is_str() {
                     result.push(StoredCredential {
                         profile: None,
                         api_url: url.clone(),
-                        masked_key: mask_api_key(key),
                     });
                 }
             }
         }
 
-        if let Some(key) = creds.get("api_key").and_then(toml::Value::as_str) {
+        if creds.get("api_key").is_some_and(toml::Value::is_str) {
             result.push(StoredCredential {
                 profile: None,
                 api_url: DEFAULT_API_URL.to_string(),
-                masked_key: mask_api_key(key),
             });
         }
 
@@ -3594,8 +3585,10 @@ impl ApiClient {
                 DEFAULT_APP_ORIGIN.to_string()
             }
         });
+        // The value is not repeated: a malformed one can still hold
+        // credentials.
         let mut origin = url::Url::parse(&value)
-            .with_context(|| format!("Invalid ARETE_APP_ORIGIN: {value}"))?;
+            .map_err(|error| anyhow::anyhow!("ARETE_APP_ORIGIN is not a valid URL ({error})"))?;
         if !origin.username().is_empty()
             || origin.password().is_some()
             || origin.query().is_some()
@@ -4584,12 +4577,12 @@ mod stack_destroy_tests {
             message.starts_with("Stack destroy status request timed out: GET http://127.0.0.1:"),
             "{message}"
         );
+        // The message names the API origin; the route is left out.
         assert!(
-            message.contains(&format!(
-                "/api/specs/42/destroy/{OPERATION_ID} sent no response within"
-            )),
+            message.contains(&format!("{} sent no response within", server.base_url())),
             "{message}"
         );
+        assert!(!message.contains("/api/specs"), "{message}");
         assert!(message.contains("Retry in a moment"), "{message}");
         assert_eq!(
             server.request().request_line,

@@ -73,6 +73,19 @@ pub fn resolve_auth_profile(
         .transpose()
 }
 
+/// Whether `--api-url` chose the API for this run (it is passed on as
+/// ARETE_API_URL, so the value alone cannot tell).
+static API_URL_FROM_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that `--api-url` chose the API for this run.
+pub fn note_api_url_flag() {
+    API_URL_FROM_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn api_url_from_flag() -> bool {
+    API_URL_FROM_FLAG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Get the API URL from CLI override, environment variable, or use default.
 pub fn get_api_url(override_url: Option<&str>) -> String {
     override_url

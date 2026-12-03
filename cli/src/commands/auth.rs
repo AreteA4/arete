@@ -4,7 +4,8 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::api_client::{
-    api_error_details, AccountEntitlements, AgentMeResponse, ApiClient, PendingAgentSignup,
+    api_error_details, AccountEntitlements, AgentMeResponse, ApiClient, ApiClientError,
+    ApiTransportError, PendingAgentSignup,
 };
 use crate::config;
 use crate::ui;
@@ -190,9 +191,10 @@ pub fn status(json: bool) -> Result<()> {
         return Ok(());
     }
 
+    let shown_api_url = display_api_url(&api_url);
     println!("{}", "Authentication Status".bold());
     println!();
-    println!("Current target API: {}", api_url.yellow());
+    println!("Current target API: {}", shown_api_url.yellow());
     println!(
         "Credential profile: {}",
         selected_profile.as_deref().unwrap_or("auto").yellow()
@@ -200,23 +202,14 @@ pub fn status(json: bool) -> Result<()> {
     println!();
 
     // Try to load key for current URL
-    match ApiClient::load_api_key_for_url(&api_url) {
-        Ok(api_key) => {
+    match ApiClient::load_optional_api_key_for_url(&api_url) {
+        Ok(Some(api_key)) => {
             println!(
                 "{} {}",
                 ui::symbols::SUCCESS.green().bold(),
                 "Authenticated".green().bold()
             );
             println!();
-            println!(
-                "  API key: {}...{}",
-                &api_key[..8.min(api_key.len())],
-                if api_key.len() > 12 {
-                    &api_key[api_key.len() - 4..]
-                } else {
-                    ""
-                }
-            );
             println!("  Credentials: {}", credentials_path().dimmed());
             println!(
                 "  Principal:   {}",
@@ -232,7 +225,9 @@ pub fn status(json: bool) -> Result<()> {
                 "a4 auth whoami".cyan()
             );
         }
-        Err(error) if is_credentials_file_error(&error) => {
+        // An unreadable, unsafe or ambiguous credentials file is not a
+        // missing key: say what to fix instead of "Not authenticated".
+        Err(error) => {
             println!(
                 "{} {}",
                 ui::symbols::FAILURE.red().bold(),
@@ -241,18 +236,19 @@ pub fn status(json: bool) -> Result<()> {
             println!();
             println!("{error}");
         }
-        Err(_) => {
+        Ok(None) => {
             println!(
                 "{} {}",
                 ui::symbols::FAILURE.red().bold(),
                 "Not authenticated".red().bold()
             );
             println!();
-            println!("Run 'a4 auth login' to authenticate.");
+            println!("{}", sign_in_hint(selected_profile.as_deref(), &api_url));
         }
     }
 
-    // List all stored credentials
+    // List the stored profiles without any key material: this output ends
+    // up in logs, and the other profiles may hold someone else's key.
     match ApiClient::list_credentials() {
         Ok(creds) if !creds.is_empty() => {
             println!();
@@ -265,16 +261,15 @@ pub fn status(json: bool) -> Result<()> {
                 let marker = if is_current { "→ " } else { "  " };
                 let profile = credential.profile.as_deref().unwrap_or("legacy");
                 println!(
-                    "{}[{}] {} {} ({})",
+                    "{}[{}] {} {}",
                     marker,
                     profile,
-                    credential.api_url,
+                    display_api_url(&credential.api_url),
                     if is_current {
                         "(current)".green()
                     } else {
                         "".normal()
                     },
-                    credential.masked_key,
                 );
             }
         }
@@ -284,26 +279,88 @@ pub fn status(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A malformed credentials file or an ambiguous profile: say what to fix
-/// instead of "Not authenticated".
-fn is_credentials_file_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<arete_mcp::credentials::CredentialsFileError>()
-        .is_some()
+/// An API URL as status output shows it: its origin (scheme, host and
+/// port) only, so credentials in the userinfo, path or query never reach
+/// logs.
+fn display_api_url(api_url: &str) -> String {
+    match url::Url::parse(api_url) {
+        Ok(url) if url.origin().is_tuple() => url.origin().ascii_serialization(),
+        _ => "(unrecognised URL, not shown)".to_string(),
+    }
+}
+
+/// What to run to store a key for the selected profile: an agent creates or
+/// reuses its own account, a human logs in with a key. When `--api-url` or
+/// a non-default API chose the target, the command must target the same
+/// API (an explicit default can override a different ARETE_API_URL); the
+/// URL itself is not repeated, as it may carry credentials.
+fn sign_in_hint(profile: Option<&str>, api_url: &str) -> String {
+    let command = sign_in_command(profile);
+    if api_url == config::DEFAULT_API_URL && !config::api_url_from_flag() {
+        command
+    } else {
+        format!("{command} Pass the same `--api-url` (or ARETE_API_URL) as this command.")
+    }
+}
+
+fn sign_in_command(profile: Option<&str>) -> String {
+    use arete_mcp::credentials::{AGENT_PROFILE, HUMAN_PROFILE};
+    match profile {
+        Some(AGENT_PROFILE) => {
+            "Run `a4 --profile agent auth signup --if-missing` to create or reuse the agent account."
+                .to_string()
+        }
+        Some(HUMAN_PROFILE) => "Run `a4 auth login` to store a human API key.".to_string(),
+        Some(profile) => {
+            format!("Run `a4 --profile {profile} auth login` to store a key for this profile.")
+        }
+        None => "Run `a4 --profile agent auth signup --if-missing` for an agent, or `a4 auth login` for a human API key.".to_string(),
+    }
+}
+
+/// No key for the selected profile and API: report it (as JSON with
+/// `--json`) and exit 1, so a script never reads success.
+fn not_authenticated(json: bool, api_url: &str) -> Result<()> {
+    let profile = ApiClient::selected_profile()?;
+    let hint = sign_in_hint(profile.as_deref(), api_url);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schemaVersion": 1,
+                "authenticated": false,
+                "principalKind": "unknown",
+                "credentialSource": "none",
+                "profile": profile,
+                "hint": hint,
+            }))?
+        );
+    } else {
+        ui::print_error("Not authenticated");
+        println!();
+        println!("  {hint}");
+    }
+    Err(ui::ExitCode(1).into())
 }
 
 pub fn whoami(json: bool) -> Result<()> {
     let api_url = config::get_api_url(None);
 
-    let api_key = match ApiClient::load_api_key_for_url(&api_url) {
-        Ok(key) => key,
-        Err(error) if is_credentials_file_error(&error) => return Err(error),
-        Err(_) => {
-            ui::print_error("Not authenticated");
-            println!();
-            println!("  Run {} to authenticate.", "a4 auth login".cyan());
-            return Ok(());
-        }
+    // Only a confirmed missing key gets the sign-in hint: an unreadable or
+    // invalid credentials file is an error, so a script never provisions an
+    // account because of a configuration fault.
+    let api_key = match ApiClient::load_optional_api_key_for_url(&api_url)? {
+        Some(key) => key,
+        None => return not_authenticated(json, &api_url),
+    };
+
+    // whoami prints only diagnostics written here (see
+    // `whoami_request_error`), so no server response body is printed, even
+    // with --verbose.
+    crate::api_client::set_verbose_api_errors(false);
+    let target = api_url.as_str();
+    let request_error = |operation: &'static str| {
+        move |error: anyhow::Error| whoami_request_error(error, operation, target)
     };
 
     let spinner = (!json).then(|| ui::create_spinner("Verifying authentication..."));
@@ -311,11 +368,15 @@ pub fn whoami(json: bool) -> Result<()> {
 
     // What the account can use. Older APIs don't report it (404); any other
     // failure is shown rather than dropped.
-    let (entitlements, entitlements_error) = entitlements_lookup(client.account_entitlements());
+    let (entitlements, entitlements_error) = entitlements_lookup(
+        client
+            .account_entitlements()
+            .map_err(request_error("account entitlements")),
+    );
     let entitlements_error = entitlements_error.as_deref();
 
     if api_key.starts_with("a4_ak_") {
-        let identity = client.agent_me()?;
+        let identity = client.agent_me().map_err(request_error("agent identity"))?;
         if json {
             print_agent_identity_json(&identity, entitlements.as_ref(), entitlements_error)?;
             return Ok(());
@@ -368,12 +429,12 @@ pub fn whoami(json: bool) -> Result<()> {
             }
         }
         print_entitlements(entitlements.as_ref(), entitlements_error, "  ");
-        println!("  Target API:  {}", api_url.yellow());
+        println!("  Target API:  {}", display_api_url(&api_url).yellow());
         println!("  Credentials: {}", credentials_path().dimmed());
         return Ok(());
     }
 
-    match client.list_specs() {
+    match client.list_specs().map_err(request_error("list specs")) {
         Ok(specs) => {
             if let Some(spinner) = spinner.as_ref() {
                 spinner.finish_and_clear();
@@ -400,17 +461,12 @@ pub fn whoami(json: bool) -> Result<()> {
                 "Authenticated".green().bold()
             );
             println!();
-            println!(
-                "  API key: {}...{}",
-                &api_key[..8.min(api_key.len())],
-                &api_key[api_key.len().saturating_sub(4)..]
-            );
             println!("  Stacks: {}", specs.len());
             if let Some(plan) = entitlements.as_ref().and_then(|e| e.plan.as_deref()) {
                 println!("  Plan: {plan}");
             }
             print_entitlements(entitlements.as_ref(), entitlements_error, "  ");
-            println!("  Target API: {}", api_url.yellow());
+            println!("  Target API: {}", display_api_url(&api_url).yellow());
             println!("  Credentials: {}", credentials_path().dimmed());
         }
         Err(e) => {
@@ -426,6 +482,61 @@ pub fn whoami(json: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A failed whoami request as an error written here: the operation, the API
+/// origin and the HTTP status, plus the problem's retry fields, its code when
+/// it is a known auth error code, and a claim recovery action. A gateway in
+/// front of a custom API URL can echo the request URL, and credentials in it,
+/// anywhere in its error body, so no server text is kept: not the message,
+/// not an opaque request id, not an unknown code. A refusal stays an
+/// `ApiClientError`, so its exit code and the claim recovery still apply.
+fn whoami_request_error(error: anyhow::Error, operation: &str, api_url: &str) -> anyhow::Error {
+    let origin = display_api_url(api_url);
+    // A transport error names only the operation, the origin and an OS-level
+    // cause.
+    if error.downcast_ref::<ApiTransportError>().is_some() {
+        return error;
+    }
+    let Some(refusal) = error.downcast_ref::<ApiClientError>() else {
+        return anyhow::anyhow!(
+            "Could not read the {operation} response from {origin}. If this a4 is older than \
+             the API, run `a4 self update`, then retry."
+        );
+    };
+    let problem = &refusal.problem;
+    let code = problem
+        .code
+        .as_deref()
+        .and_then(arete_sdk::AuthErrorCode::from_wire)
+        .map(|code| code.as_wire().to_string());
+    let action = problem
+        .action
+        .as_ref()
+        .filter(|action| action.is_claim_agent_materializer())
+        .map(|action| arete_sdk::RecoveryAction {
+            action_type: action.action_type.clone(),
+            label: None,
+            method: action.method.clone(),
+            path: action.path.clone(),
+            extra: Default::default(),
+        });
+    ApiClientError {
+        status: refusal.status,
+        headers: refusal.headers.clone(),
+        problem: arete_sdk::ApiProblemV1 {
+            schema_version: problem.schema_version,
+            error: format!("The {operation} request to {origin} was refused"),
+            code,
+            retryable: problem.retryable,
+            request_id: None,
+            retry_after_seconds: problem.retry_after_seconds,
+            usage: None,
+            action,
+            extra: Default::default(),
+        },
+    }
+    .into()
 }
 
 /// The line saying what happens once the allowance is used, when the

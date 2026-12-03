@@ -227,7 +227,8 @@ impl std::fmt::Display for CredentialsFileError {
                 write!(
                     f,
                     "No profile selected and more than one profile in the {file} holds a \
-                     key for {api_url}: {}. ",
+                     key for {}: {}. ",
+                    display_api_origin(api_url),
                     profiles.join(", ")
                 )?;
                 if cli_path.is_some() {
@@ -251,6 +252,15 @@ impl std::fmt::Display for CredentialsFileError {
 }
 
 impl std::error::Error for CredentialsFileError {}
+
+/// `api_url` for messages: its origin (scheme, host and port) only, so a
+/// username, password, path or query in it is never printed.
+fn display_api_origin(api_url: &str) -> String {
+    match url::Url::parse(api_url) {
+        Ok(url) if url.origin().is_tuple() => url.origin().ascii_serialization(),
+        _ => "the configured API".to_string(),
+    }
+}
 
 /// For the `a4` CLI: name `path` in a [`CredentialsFileError`] returned by
 /// [`lookup_credentials`] and add the CLI's own fixes to its message. Other
@@ -281,7 +291,9 @@ pub fn validate_credentials_file(content: &str) -> Result<(), CredentialsFileErr
 }
 
 /// Parse a credentials document without echoing its contents: TOML errors
-/// render with the offending source line, which can hold a key.
+/// render with the offending source line, which can hold a key, and their
+/// messages can quote a table key, which is an API URL. Only the position is
+/// reported.
 fn parse_credentials_file(content: &str) -> Result<CredentialsFile, CredentialsFileError> {
     let value = toml::from_str::<toml::Value>(content).map_err(|error| {
         let location = error
@@ -295,7 +307,7 @@ fn parse_credentials_file(content: &str) -> Result<CredentialsFile, CredentialsF
             .unwrap_or_default();
         CredentialsFileError::Malformed {
             cli_path: None,
-            detail: format!("{location}{}", error.message()),
+            detail: format!("{location}not valid TOML"),
         }
     })?;
     // Shape errors quote the offending value, which can be a key, so they
@@ -755,6 +767,49 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains(AGENT), "{message}");
+    }
+
+    #[test]
+    fn duplicate_entries_are_malformed_and_do_not_echo_the_url() {
+        let url = "https://ops:hunter2@example.test/SECRET";
+        let content = format!(
+            "[profiles.agent.keys]\n\"https://api.arete.run\" = \"{AGENT}\"\n\
+             [profiles.human.keys]\n\"{url}\" = \"{HUMAN}\"\n\"{url}\" = \"{HUMAN}\"\n"
+        );
+        let message = lookup_error(&content, Some(AGENT_PROFILE)).to_string();
+        assert!(
+            message.starts_with("Failed to parse credentials file: line 5"),
+            "{message}"
+        );
+        for secret in ["hunter2", "SECRET", "example.test", AGENT, HUMAN] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_profiles_name_only_the_api_origin() {
+        let url = "https://ops:hunter2@example.test:8443/t/SECRET?token=SECRET";
+        let content = format!(
+            "[profiles.agent.keys]\n\"{url}\" = \"{AGENT}\"\n\
+             [profiles.human.keys]\n\"{url}\" = \"{HUMAN}\"\n"
+        );
+        let error = lookup_credentials(&content, url, None)
+            .unwrap_err()
+            .downcast::<CredentialsFileError>()
+            .expect("typed credentials error");
+        assert!(
+            matches!(error, CredentialsFileError::AmbiguousProfile { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("key for https://example.test:8443: agent, human"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("hunter2") && !message.contains("SECRET"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -1221,6 +1221,12 @@ fn main() {
     if let Some(ref api_url) = cli.api_url {
         std::env::set_var("ARETE_API_URL", api_url);
     }
+    // clap also fills `api_url` from ARETE_API_URL; only the flag itself
+    // counts as choosing the API on the command line.
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if entitlements::global_option(&raw_args, "--api-url", None).is_some() {
+        config::note_api_url_flag();
+    }
 
     let inherited_profile = std::env::var(arete_mcp::credentials::ENV_VAR_PROFILE).ok();
     let selected_profile = config::resolve_auth_profile(
@@ -1331,6 +1337,10 @@ fn main() {
             } else {
                 eprintln!("{} {}", "Error:".red().bold(), api_error);
                 if has_claim_action && ui::interactive() {
+                    // `--verbose` prints API error bodies as they arrive; a
+                    // gateway can echo the request URL, and credentials in
+                    // it, in this follow-up's body.
+                    api_client::set_verbose_api_errors(false);
                     match api_client::ApiClient::new()
                         .and_then(|client| client.agent_claim_link())
                         .and_then(|ready| {
@@ -1349,7 +1359,8 @@ fn main() {
                             eprintln!("The agent must not open or complete this link itself.");
                         }
                         Err(materialization_error) => eprintln!(
-                            "Could not create a claim link: {materialization_error}. Run `a4 auth claim-link`."
+                            "Could not create a claim link ({}). Run `a4 auth claim-link`.",
+                            claim_link_failure(&materialization_error)
                         ),
                     }
                 } else if has_claim_action {
@@ -1379,6 +1390,35 @@ fn main() {
             api_client::error_report(&e, api_client::verbose_api_errors())
         );
         process::exit(1);
+    }
+}
+
+/// Why the claim link that follows a claim-required refusal could not be
+/// created, written here. A gateway in front of a custom API URL can echo
+/// the request URL, and credentials in it, in its error body, so an API
+/// refusal or an unreadable response is named by status only, and any other
+/// failure by a fixed text.
+fn claim_link_failure(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<api_client::ApiClientError>() {
+        format!("the API answered {}", refusal.status)
+    } else if error
+        .downcast_ref::<api_client::ApiResponseError>()
+        .is_some()
+    {
+        "the API's response could not be read".to_string()
+    } else if let Some(transport) = error.downcast_ref::<api_client::ApiTransportError>() {
+        // The operation, the API origin and an OS-level cause.
+        transport
+            .to_string()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        // For example an unsafe claim URL or an invalid ARETE_APP_ORIGIN,
+        // whose own messages can quote configuration.
+        "the link could not be created or checked against the app origin".to_string()
     }
 }
 

@@ -170,6 +170,9 @@ MCP server load stored credentials for you. To inspect authentication:
     a4 --profile agent auth status
     a4 --profile agent auth whoami --json
 
+Without a stored key, `whoami --json` prints `"authenticated": false` with a
+`hint` and exits 1; run `a4 --profile agent auth signup --if-missing`.
+
 If the user supplies an existing agent key instead, store it with:
 
     a4 auth login --profile agent --key <a4_ak_...>
