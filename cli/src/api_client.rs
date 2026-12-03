@@ -1821,6 +1821,19 @@ impl ApiClient {
         Self::handle_response(response)
     }
 
+    /// The registry program list as the registry sent each row, with keys
+    /// [`RegistryProgramItem`] does not model, for `--fields` to select.
+    pub fn list_registry_program_rows(&self) -> Result<Vec<serde_json::Value>> {
+        let response = self
+            .with_optional_auth(
+                self.client
+                    .get(format!("{}/api/registry/programs", self.base_url)),
+            )
+            .send_api("registry program list")?;
+
+        Self::handle_response(response)
+    }
+
     // ========================================================================
     // Catalog endpoints (public active set; auth widens to global entries)
     // ========================================================================

@@ -71,9 +71,10 @@ pub enum SandboxCommands {
     /// hold the given addresses: the pool, pair, reserve or market an action
     /// starts from. Give 1 to 4 --field filters. Prints each account's
     /// address and decoded fields, how many matched and how they are sorted.
-    /// A refusal by the rules or a missing sign-in exits 77; a rate limit
-    /// exits 75; any other failure exits 1. --json prints the answer as the
-    /// MCP `sandbox_find_accounts` tool returns it.
+    /// A refusal by the rules or the agent's grant, or a missing sign-in,
+    /// exits 77; a rate limit exits 75; any other failure exits 1, among
+    /// them no sandbox chosen (`sandbox-selection-required`). --json prints
+    /// the answer as the MCP `sandbox_find_accounts` tool returns it.
     ///
     /// Examples:
     ///   a4 sandbox accounts pump_amm Pool --field base_mint=<mint>
@@ -92,8 +93,10 @@ pub enum SandboxCommands {
     /// the refusal with its code, rule, requestId and, for a call, the
     /// stages it got through. Exits 0 when it passes and 1 when it returns
     /// `pass: false`. A refusal by the rules, the guard or the agent's
-    /// grant, or a missing sign-in, exits 77; a rate limit exits 75; any
-    /// other failure (input the API rejects) exits 1. --json prints the result as the MCP
+    /// grant (`sandbox-none-granted`, `sandbox-unknown` included), or a
+    /// missing sign-in, exits 77; a rate limit exits 75; any other failure
+    /// exits 1, among them input the API rejects and no sandbox chosen
+    /// (`sandbox-selection-required`). --json prints the result as the MCP
     /// `sandbox_preview` tool returns it.
     ///
     /// Examples:
@@ -115,8 +118,10 @@ pub enum SandboxCommands {
     /// after a timeout retry with the same key, never a new one, or look the
     /// action up with `a4 sandbox action --idempotency-key`. Exits 1 when its
     /// transaction failed. A refusal by the rules, the guard or the agent's
-    /// grant, or a missing sign-in, exits 77; a rate limit exits 75; any
-    /// other failure exits 1. --json prints the result as the MCP
+    /// grant (`sandbox-none-granted`, `sandbox-unknown` included), or a
+    /// missing sign-in, exits 77; a rate limit exits 75; any other failure
+    /// exits 1, among them input the API rejects and no sandbox chosen
+    /// (`sandbox-selection-required`). --json prints the result as the MCP
     /// `sandbox_invoke` tool returns it.
     ///
     /// Examples:
@@ -606,7 +611,7 @@ pub fn cli_terms(hint: &str) -> String {
 
 /// Print a refusal the way API errors are printed (the problem as JSON on
 /// stdout with --json, else the message and a hint on stderr) and exit
-/// with 77 for auth refusals, 75 when rate limited, else 1.
+/// as [`refusal_exit`] says.
 fn refused(refusal: SandboxRefusal, json: bool) -> anyhow::Error {
     let shown = shown_refusal(&refusal);
     if json {
@@ -644,12 +649,14 @@ fn shown_refusal(refusal: &SandboxRefusal) -> Value {
     shown
 }
 
-/// 77 for auth refusals, 75 when rate limited, else 1.
+/// 77 when the rules, the guard or the agent's grant refused it or no
+/// agent key signs in, 75 when rate limited, else 1.
 fn refusal_exit(refusal: &SandboxRefusal) -> anyhow::Error {
-    let code = match refusal.status {
-        401 | 403 => 77,
-        429 => 75,
-        _ => 1,
+    use arete_mcp::sandbox::RefusalClass;
+    let code = match refusal.class() {
+        RefusalClass::Denied => 77,
+        RefusalClass::RateLimited => 75,
+        RefusalClass::Failed => 1,
     };
     ExitCode(code).into()
 }

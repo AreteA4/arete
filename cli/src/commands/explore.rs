@@ -520,11 +520,35 @@ pub fn list(json: bool, service_class: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `a4 explore programs --fields`: the chosen fields of each program as the
+/// registry sent it, so a key the typed list does not model is checked and
+/// selected like the ones it does, as the MCP `explore_programs` tool does.
+fn chosen_program_fields(client: &ApiClient, shape: &catalog_view::Shape) -> Result<Value> {
+    let programs = Value::Array(client.list_registry_program_rows()?);
+    let empty = catalog_view::is_empty_listing(&programs);
+    catalog_view::check_fields(&programs, shape, catalog_view::PROGRAM_LIST_FIELDS, true)
+        .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
+    let mut output = serde_json::json!({
+        "schemaVersion": EXPLORE_SCHEMA_VERSION,
+        "programs": catalog_view::shape_search(&programs, shape),
+    });
+    output = catalog_view::with_hint(output, FIELDS_HINT);
+    if let Some(access) = signed_out_access(client, empty) {
+        output["access"] = access;
+    }
+    Ok(output)
+}
+
 const PROGRAM_LIST_BRIEF_HINT: &str = "Release and spec hashes omitted; use --full for every \
      field or --fields a,b to choose keys. `a4 explore program <ref>` shows one program.";
 
 pub fn list_programs(json: bool, shape: &catalog_view::Shape) -> Result<()> {
     let client = ApiClient::new()?;
+    if catalog_view::chosen_fields(shape) {
+        let output = chosen_program_fields(&client, shape)?;
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
     let programs = client.list_registry_programs()?;
     let access = signed_out_access(&client, programs.is_empty());
     let full = *shape == catalog_view::Shape::Full;
@@ -3114,7 +3138,7 @@ fn catalog_slug(value: &str) -> Result<String> {
 /// server JSON and the text rendering.
 pub fn catalog_output_shape(fields: &[String], brief: bool) -> Option<catalog_view::Shape> {
     if brief {
-        return Some(catalog_view::Shape::Fields(catalog_view::brief_fields()));
+        return Some(catalog_view::brief());
     }
     let fields = catalog_view::parse_fields(fields);
     (!fields.is_empty()).then_some(catalog_view::Shape::Fields(fields))
@@ -3146,6 +3170,9 @@ const CATALOG_BRIEF_HINT: &str = "Showing brief fields; use --full for every fie
      (concepts, score, identity hashes) or --json --fields a,b to choose keys. \
      `a4 explore catalog <kind> <slug>` shows one complete entry.";
 
+/// The hint for a page shaped by `--fields`, in place of the brief one.
+const FIELDS_HINT: &str = "Showing the fields --fields chose; use --full for every field.";
+
 /// The `hint` for one search page: how to see more fields (unless `--full`),
 /// how to fetch the next page, and, for the unfiltered overview, how to
 /// narrow it.
@@ -3164,7 +3191,11 @@ fn catalog_search_hint(
         parts.push(overview.to_string());
     }
     if *shape != catalog_view::Shape::Full {
-        parts.push(CATALOG_BRIEF_HINT.to_string());
+        parts.push(if catalog_view::chosen_fields(shape) {
+            FIELDS_HINT.to_string()
+        } else {
+            CATALOG_BRIEF_HINT.to_string()
+        });
         if catalog_view::has_stacks(value) {
             parts.push(format!(
                 "{} --mode subscribe returns only live stacks.",
@@ -3272,6 +3303,8 @@ pub fn catalog_search(
     if let Some(access) = signed_out_access(&client, catalog_view::is_empty_listing(&value)) {
         value["access"] = access;
     }
+    catalog_view::check_fields(&value, shape, catalog_view::CATALOG_FIELDS, true)
+        .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
     let full = *shape == catalog_view::Shape::Full;
     if json {
         let mut shaped = catalog_view::shape_search(&value, shape);
@@ -3327,7 +3360,11 @@ pub fn catalog_entry(
     })?;
     if json || shape.is_some() {
         let value = match shape {
-            Some(shape) => catalog_view::shape_entry(&value, shape),
+            Some(shape) => {
+                catalog_view::check_fields(&value, shape, catalog_view::CATALOG_FIELDS, false)
+                    .map_err(|unknown| anyhow::anyhow!("--fields: {unknown}"))?;
+                catalog_view::shape_entry(&value, shape)
+            }
             None => value,
         };
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -3716,6 +3753,33 @@ fn render_catalog_entry(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn program_fields_select_registry_keys_the_typed_list_does_not_model() {
+        let rows = serde_json::json!([{
+            "installName": "spl-token", "displayName": "SPL Token", "programId": "Tok",
+            "programReleaseHash": "h1", "programSpecHash": "h2", "sdkTargets": ["rust"],
+            "status": "active"
+        }])
+        .to_string();
+        let server = crate::api_client::test_support::MockServer::json(200, &rows);
+        let client = crate::api_client::ApiClient::with_base_url(server.base_url());
+        let shape = program_list_shape(&["installName,status".to_string()], false);
+        let output = super::chosen_program_fields(&client, &shape).unwrap();
+        assert_eq!(
+            output["programs"],
+            serde_json::json!([{ "installName": "spl-token", "status": "active" }])
+        );
+        assert!(output["hint"].as_str().unwrap().contains("--fields chose"));
+
+        let server = crate::api_client::test_support::MockServer::json(200, &rows);
+        let client = crate::api_client::ApiClient::with_base_url(server.base_url());
+        let shape = program_list_shape(&["installName,statuss".to_string()], false);
+        let error = super::chosen_program_fields(&client, &shape)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field `statuss`"), "{error}");
+        assert!(error.contains("`status`"), "{error}");
+    }
 
     #[test]
     fn explore_protocol_summarises_the_spec_and_checks_its_hash() {
@@ -3773,8 +3837,8 @@ mod tests {
                 "delivery.status".into()
             ]))
         );
-        let Some(catalog_view::Shape::Fields(brief)) = catalog_output_shape(&[], true) else {
-            panic!("brief resolves to a field list");
+        let Some(catalog_view::Shape::Preset(brief)) = catalog_output_shape(&[], true) else {
+            panic!("brief resolves to the preset field list");
         };
         assert!(brief.contains(&"delivery.status".to_string()));
 

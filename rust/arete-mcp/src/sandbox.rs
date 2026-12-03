@@ -239,6 +239,77 @@ fn fallback_code(status: u16) -> &'static str {
     }
 }
 
+/// What kind of refusal a caller that branches on it sees: the CLI exits
+/// 77, 75 or 1 by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalClass {
+    /// Refused by the sandbox's rules, its guard or the agent's grant, or
+    /// no agent key to sign in with: only the owner or a login changes it.
+    Denied,
+    /// Too many requests: the same call passes later.
+    RateLimited,
+    /// Any other failure: input the API rejects, no sandbox chosen, an
+    /// API that could not answer.
+    Failed,
+}
+
+/// The class of each code whose class does not follow from its status.
+/// A code refused here, before anything is sent, has no status to go by;
+/// an API code is listed so its class holds whatever status it comes
+/// with. `sandbox-selection-required` and `sandbox-not-configured` are
+/// usage problems the caller fixes by naming a sandbox, so they stay
+/// [`RefusalClass::Failed`]. A code not listed goes by its status.
+const REFUSAL_CLASSES: &[(&str, RefusalClass)] = &[
+    // The agent's grant.
+    ("sandbox-none-granted", RefusalClass::Denied),
+    ("sandbox-unknown", RefusalClass::Denied),
+    ("sandbox-paused", RefusalClass::Denied),
+    ("sandbox-inactive", RefusalClass::Denied),
+    ("sandbox-grant-missing", RefusalClass::Denied),
+    ("sandbox-consent-unsigned", RefusalClass::Denied),
+    ("sandbox-action-not-granted", RefusalClass::Denied),
+    (READ_REQUIRED, RefusalClass::Denied),
+    // Signing in.
+    ("sandbox-agent-key-required", RefusalClass::Denied),
+    ("sandbox-unauthorized", RefusalClass::Denied),
+    ("sandbox-forbidden", RefusalClass::Denied),
+    ("sandbox-session-invalid", RefusalClass::Denied),
+    ("sandbox-session-revoked", RefusalClass::Denied),
+    ("sandbox-session-expired", RefusalClass::Denied),
+    // The rules and the guard.
+    ("sandbox-program-not-allowlisted", RefusalClass::Denied),
+    ("sandbox-instruction-not-allowlisted", RefusalClass::Denied),
+    ("sandbox-function-not-allowlisted", RefusalClass::Denied),
+    ("sandbox-limit-per-action", RefusalClass::Denied),
+    ("sandbox-limit-window", RefusalClass::Denied),
+    ("sandbox-limit-program-window", RefusalClass::Denied),
+    ("sandbox-program-spend-limit", RefusalClass::Denied),
+    (
+        "sandbox-guard-program-not-allowlisted",
+        RefusalClass::Denied,
+    ),
+    (
+        "sandbox-guard-instruction-not-allowlisted",
+        RefusalClass::Denied,
+    ),
+    ("sandbox-guard-outflow-exceeded", RefusalClass::Denied),
+    ("sandbox-guard-program-spend-limit", RefusalClass::Denied),
+    // Rate limits.
+    ("sandbox-rate-limited", RefusalClass::RateLimited),
+    // Usage: name the sandbox.
+    ("sandbox-selection-required", RefusalClass::Failed),
+    ("sandbox-not-configured", RefusalClass::Failed),
+];
+
+/// The class a status alone gives a code [`REFUSAL_CLASSES`] does not list.
+fn status_class(status: u16) -> RefusalClass {
+    match status {
+        401 | 403 => RefusalClass::Denied,
+        429 => RefusalClass::RateLimited,
+        _ => RefusalClass::Failed,
+    }
+}
+
 /// Whether a status alone says the same call may succeed later.
 fn retryable_status(status: u16) -> bool {
     matches!(status, 0 | 408 | 429 | 500..=599)
@@ -587,6 +658,16 @@ impl SandboxRefusal {
             .and_then(Value::as_str)
             .unwrap_or("sandbox-request-refused")
             .to_string()
+    }
+
+    /// The refusal's class: by its code when [`REFUSAL_CLASSES`] lists it,
+    /// else by its status.
+    pub fn class(&self) -> RefusalClass {
+        let code = self.code();
+        REFUSAL_CLASSES
+            .iter()
+            .find(|(listed, _)| *listed == code)
+            .map_or_else(|| status_class(self.status), |(_, class)| *class)
     }
 
     /// One line for a terminal: the API's message, its code, and the hint.
@@ -2387,6 +2468,65 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) const SANDBOX: &str = "6f1c2c43-6d3c-4a51-9b8e-0e3c1e2a7b10";
+
+    #[test]
+    fn each_refusal_code_has_the_documented_class() {
+        use RefusalClass::{Denied, Failed, RateLimited};
+        let api = |status: u16, code: &str| SandboxRefusal {
+            status,
+            body: json!({ "code": code, "error": "refused" }),
+            kind: CallKind::Action,
+        };
+        // Refused here, with no status: the grant and the sign-in are
+        // denials, naming no sandbox or a bad argument are not.
+        for (reason, class) in [
+            (Unresolved::NoneGranted, Denied),
+            (Unresolved::Unknown("../x".into()), Denied),
+            (Unresolved::AllPaused(Vec::new()), Denied),
+            (Unresolved::SeveralGranted(Vec::new()), Failed),
+            (Unresolved::AmbiguousName("Bot".into(), Vec::new()), Failed),
+        ] {
+            let refusal = unresolved(reason);
+            assert_eq!(refusal.status, 0);
+            assert_eq!(refusal.class(), class, "{}", refusal.code());
+        }
+        let keyless = SandboxClient::from_values(Some(SANDBOX.into()), None, None);
+        assert_eq!(keyless.agent_key().unwrap_err().class(), Denied);
+        for code in [
+            "sandbox-not-configured",
+            "sandbox-untrusted-api",
+            "sandbox-invalid-argument",
+            "sandbox-derive-invalid",
+            "sandbox-accounts-request-invalid",
+            "sandbox-response-unreadable",
+            "sandbox-api-unreachable",
+            rules::UNSUPPORTED_VERSION_CODE,
+        ] {
+            assert_eq!(SandboxRefusal::local(code, "x").class(), Failed, "{code}");
+        }
+        // A listed code keeps its class whatever status it comes with.
+        for (code, class) in REFUSAL_CLASSES {
+            for status in [0, 400, 403, 422, 429, 500] {
+                assert_eq!(api(status, code).class(), *class, "{code} {status}");
+            }
+        }
+        // Any other code goes by its status.
+        let other = "sandbox-function-instruction-not-allowlisted";
+        assert_eq!(api(401, other).class(), Denied);
+        assert_eq!(api(403, other).class(), Denied);
+        assert_eq!(api(429, other).class(), RateLimited);
+        assert_eq!(api(422, "sandbox-function-input-invalid").class(), Failed);
+        assert_eq!(api(503, "sandbox-guard-unavailable").class(), Failed);
+        // An answer with no code at all, by its status.
+        let bare = |status| SandboxRefusal {
+            status,
+            body: Value::Null,
+            kind: CallKind::Read,
+        };
+        assert_eq!(bare(403).class(), Denied);
+        assert_eq!(bare(429).class(), RateLimited);
+        assert_eq!(bare(400).class(), Failed);
+    }
 
     /// An API that records each request (head and body) and answers from
     /// `routes` by method and path; anything else is a 404. `POST

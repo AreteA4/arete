@@ -114,7 +114,9 @@ Read-only lookups against the public `/api/registry/*` endpoints. They work with
 
 List, search and vocabulary tools are **brief by default**. Pass `full: true`
 for every field the server sent, or `fields` (top-level keys or dotted paths)
-to choose your own:
+to choose your own. A `fields` name no result can carry is an invalid-params
+error whose data lists `unknownFields` and `validFields`; a key only some
+results carry is not an error:
 
 - **`search_catalog`** keeps `kind`, `slug`, `name`, `version`, `protocol`,
   `summary`, `modes`, `installName`, `programs`, `stacks`, `sdkTargets` and
@@ -137,8 +139,9 @@ to choose your own:
   `nextCursors.stack` to page one kind with `kind` and `cursor`.
 - **`search_knowledge`** keeps `type`, `slug`, `name`, `protocol`, `summary`
   and `coverage` for each result, returns 10 results unless you pass `limit`,
-  and adds a `hint`; `full: true` adds `score` and `coverage_via`. There is no
-  cursor, so when a page is full the hint says to raise `limit`.
+  and adds a `hint`; `full: true` adds `score` and `coverageVia`, and
+  `fields` accepts `coverage_via` for `coverageVia`. There is no cursor, so
+  when a page is full the hint says to raise `limit`.
 - **`list_catalog_vocabulary`** and **`list_concepts`** keep each concept's and
   category's `slug` and `name`, plus a `hint`. `full: true` adds descriptions,
   synonyms and related slugs.
@@ -280,7 +283,7 @@ Read-only lookups against `/api/registry/knowledge/*` — the curated, human-rev
 >
 > Each result carries coverage flags: `read` (fetch on-chain account state), `build` (construct transactions), `subscribe` (stream live entities from a hosted stack) — pick the mode you need, then drill in with get_protocol, get_program_knowledge, or get_recipe.
 >
-> Results are brief by default (10 of them unless you pass `limit`): each keeps `type`, `slug`, `name`, `protocol`, `summary` and `coverage`, and the response carries a top-level `hint`. Pass `full: true` for every field (`score`, `coverage_via`) or `fields` to choose keys.
+> Results are brief by default (10 of them unless you pass `limit`): each keeps `type`, `slug`, `name`, `protocol`, `summary` and `coverage`, and the response carries a top-level `hint`. Pass `full: true` for every field (`score`, `coverageVia`) or `fields` to choose keys (`coverage_via` selects `coverageVia`; a name no result can carry is an error listing the valid ones).
 >
 > AUTH: unlike the `explore_*` tools, this requires an Arete API key (normally the `agent` profile written by `a4 auth signup`).
 

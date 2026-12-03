@@ -658,7 +658,8 @@ subset. The same HTTPS-origin rule as discovery applies: a key is only sent to
   exact `concept` / `category` slug. At least one of the three is required.
   Each result carries `coverage: { read, build, subscribe }`. Brief by default
   (type, slug, name, protocol, summary, coverage; 10 results) with a `hint`;
-  `full: true` adds `score` and `coverage_via`.
+  `full: true` adds `score` and `coverageVia` (`fields` accepts
+  `coverage_via` for it; a name no result can carry is an error).
 - `get_protocol({ protocol })` — one protocol by slug (e.g. `meteora-damm`):
   description, categories, links, programs with roles
   (core/periphery/deprecated), related protocols, the stacks covering its
