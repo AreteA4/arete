@@ -315,8 +315,9 @@ it passes the same rules, limits and checks as any other action:
    invoke; leave them out. Setup such as creating a token account or
    wrapping SOL is baseline plumbing: put it in the same action, in order.
 4. **`sandbox_preview`** of that single action, with the same `action` and
-   `args`, until it passes,
-   then **`sandbox_invoke`**.
+   `args`, until it passes, and report the result. Run **`sandbox_invoke`**
+   with the same `action` and `args` only if the user asked to execute that
+   swap.
 
 Jupiter lists two swap functions, `transactions.swap.exactIn` and
 `transactions.swap.exactOut`:

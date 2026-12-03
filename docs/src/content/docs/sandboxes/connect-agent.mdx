@@ -183,10 +183,10 @@ action, and checks it again on the wallet's real state. See
 [Chained preview](/cli/commands/#chained-preview) for the limits and
 refusals.
 
-For a single action, preview until it passes, then run `invoke` with the
-same flags. After a
-timeout, rerun `invoke` with the same `--idempotency-key` (it returns the
-original result) or look the run up with
+For a single action, preview until it passes and report the result. Run
+`invoke` with the same flags only if the user asked to execute that action.
+If an `invoke` you were asked to run times out, rerun it with the same
+`--idempotency-key` (it returns the original result) or look the run up with
 `a4 sandbox action --idempotency-key <key>`; never rerun it under a new key.
 See the [CLI reference](/cli/commands/#a4-sandbox).
 

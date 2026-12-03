@@ -9,14 +9,16 @@ A skill is a set of instructions an agent loads when a task calls for it.
 - find its sandbox with `sandbox_list`, and choose one with `sandbox_select`
   when several are granted;
 - read `sandbox_status` and `sandbox_rules` before acting;
-- preview every action with `sandbox_preview`, then run it with
-  `sandbox_invoke`;
+- preview every action with `sandbox_preview` and report the result, and
+  run it with `sandbox_invoke` only when the user asked to execute that
+  action;
 - preview a sequence whose steps depend on each other, such as a deposit
   then a borrow, as one chain (`sandbox_preview` with `steps`), knowing a
   chain is never invoked or applied;
 - pass amounts as decimal strings in the smallest unit;
 - follow a refusal's `hint`, and never route around a rule;
-- after a timeout, look the action up with `sandbox_action` before retrying;
+- after an invoke times out, look the action up with `sandbox_action` before
+  retrying it;
 - answer "what did you do" from `sandbox_history`; and
 - never ask for a private key or the owner's API key.
 

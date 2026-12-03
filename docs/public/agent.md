@@ -56,7 +56,8 @@ refusal with `sandbox-selection-required` or `sandbox-none-granted` means
 list and select first.
 
 Loop: `sandbox_status` and `sandbox_rules` first, `sandbox_preview` every
-action, then `sandbox_invoke` (the only tool that moves funds). To check a
+action and report the result, and `sandbox_invoke` (the only tool that moves
+funds) only when the user asked to execute that action. To check a
 sequence whose steps depend on each other (deposit, then borrow), pass
 `sandbox_preview` `steps` (1 to 8 `{ call }` / `{ invoke }`) instead of
 `action`: later steps run on the simulated state earlier ones left, and the
@@ -232,7 +233,8 @@ output carries an `installCommand`. Without it, explore output carries an
 `installHint` instead, `a4 install` stops with an error naming the group, and
 the registry refuses the install. Don't try to install then: read schemas and
 instructions from the explored descriptor, and act through a sandbox
-(`sandbox_preview`, then `sandbox_invoke`; see Sandbox workflows above).
+(`sandbox_preview`, and `sandbox_invoke` only when the user asks to execute
+an action; see Sandbox workflows above).
 
 With the group:
 

@@ -1755,7 +1755,7 @@ and prints whether it passes, the wallet's SOL change, what it spends (the
 network fee included), new account rent, the guard pipeline and, for a
 call, the planned instructions. It exits 0 when the preview passes and 1
 when it returns `pass: false`. API refusals use the exit codes above.
-For a single action, `invoke` then runs the same flags: it builds, checks, signs and sends the
+To execute a single action the user asked to run, `invoke` takes the same flags: it builds, checks, signs and sends the
 transaction and waits for it to confirm, and prints the action id, status,
 signature and the wallet's change. It exits 1 when its transaction failed.
 Every run has an idempotency key (`--idempotency-key`, else generated) that

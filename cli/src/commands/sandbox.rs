@@ -1275,7 +1275,7 @@ pub fn render_preview(body: &Value, action: SandboxActionName) -> String {
     }
     if passed {
         out.push_str(
-            "Nothing was signed or sent. Run it with `a4 sandbox invoke` and the same flags.\n",
+            "Nothing was signed or sent. To execute it, if that was asked for, run `a4 sandbox invoke` with the same flags.\n",
         );
     } else if let Some(reason) = body["reason"].as_str().or_else(|| body["error"].as_str()) {
         out.push_str(&format!("{reason}\n"));
