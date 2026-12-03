@@ -1135,6 +1135,8 @@ fn a_malformed_chain_answer_never_passes() {
             { "index": 0, "kind": "call", "status": "passed" },
             { "index": 1, "kind": "call", "status": "notRun" },
         ] }),
+        // Status-only rows pass nothing: index and kind must be reported.
+        json!({ "pass": true, "steps": [{ "status": "passed" }, { "status": "passed" }] }),
     ] {
         let home = tempfile::tempdir().unwrap();
         let (api, _seen) = stub_api(vec![(CHAIN_ROUTE, 200, answer.clone())]);
@@ -1190,4 +1192,65 @@ fn a_bare_rate_limit_on_a_chain_keeps_the_generic_hint() {
             .contains("nothing was charged"),
         "{shown}"
     );
+}
+
+/// A step or steps file that does not parse is refused with its index and
+/// what is wrong, never with the values given: an input, arguments, a file's
+/// or stdin's contents.
+#[test]
+fn a_bad_step_never_echoes_its_values() {
+    const MARKER: &str = "INPUT-MARKER-7f3a";
+    let home = tempfile::tempdir().unwrap();
+    let (api, seen) = stub_api(vec![]);
+    let file = home.path().join("bad.json");
+    std::fs::write(&file, format!(r#"[1, "{MARKER}""#)).unwrap();
+    let at_file = format!("call:KLend/f=@{}", file.display());
+    let invoke_string = format!(r#"invoke:"{MARKER}""#);
+    let truncated = format!(r#"call:KLend/f={{"amount":"{MARKER}""#);
+    let unknown = format!("bogus:{MARKER}");
+    let no_function = format!("call:{MARKER}");
+    let call_string = format!(r#"[{{"call":"{MARKER}"}}]"#);
+    let extra_key = format!(r#"{{"steps":[],"{MARKER}":1}}"#);
+    let unknown_step = format!(r#"[{{"{MARKER}":{{}}}}]"#);
+    let cases: Vec<(Vec<&str>, Option<String>, &str)> = vec![
+        (vec!["--step", &invoke_string], None, "--step 0"),
+        (vec!["--step", &truncated], None, "--step 0"),
+        (
+            vec!["--step", "call:KLend/f", "--step", &unknown],
+            None,
+            "--step 1",
+        ),
+        (vec!["--step", &no_function], None, "--step 0"),
+        (vec!["--step", &at_file], None, "--step 0"),
+        (
+            vec!["--step", "invoke:-"],
+            Some(format!(r#""{MARKER}""#)),
+            "--step 0",
+        ),
+        (vec!["--chain", &call_string], None, "--chain step 0"),
+        (
+            vec!["--chain", &extra_key],
+            None,
+            "--chain takes only `steps`",
+        ),
+        (vec!["--chain", &unknown_step], None, "--chain step 0"),
+    ];
+    for (flags, stdin, words) in cases {
+        let mut args = vec!["sandbox", "preview"];
+        args.extend(flags.iter().copied());
+        let output = a4_with_stdin(home.path(), &api, &args, stdin.as_deref());
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stderr.contains(words), "{flags:?}: {stderr}");
+        assert!(
+            !stderr.contains(MARKER),
+            "{flags:?} echoed its value: {stderr}"
+        );
+        assert!(
+            !stdout.contains(MARKER),
+            "{flags:?} echoed its value: {stdout}"
+        );
+    }
+    assert!(action_requests(&seen).is_empty());
 }

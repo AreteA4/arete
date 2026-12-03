@@ -45,8 +45,36 @@ pub const RATE_LIMITED_HINT: &str = "Too many previews this minute: each step of
 /// The statuses a step can have.
 const STATUSES: [&str; 4] = ["passed", "warned", "failed", "notRun"];
 
-/// What every chain result says it is, and is not.
-pub const NOTE: &str = "A chained preview: each step after the first ran on the simulated state the earlier steps left, not on the wallet's real state. Nothing was signed, sent, recorded or applied, and a chain cannot be invoked or applied.";
+/// The note's closing sentence: true of every chain, whatever ran.
+pub const NOTE: &str =
+    "Nothing was signed, sent, recorded or applied, and a chain cannot be invoked or applied.";
+
+/// What a chain result says it is: which later steps ran on simulated state
+/// (only those that ran, never a step that was not run), then [`NOTE`].
+pub fn note(body: &Value) -> String {
+    let later_ran: Vec<u64> = body["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| {
+            step["status"]
+                .as_str()
+                .is_some_and(|status| status != "notRun")
+        })
+        .filter_map(|step| step["index"].as_u64())
+        .filter(|index| *index > 0)
+        .collect();
+    let ran = match later_ran.as_slice() {
+        [] => "A chained preview: no step after the first ran.".to_string(),
+        [one] => format!(
+            "A chained preview: step {one} ran on the simulated state the steps before it left, not on the wallet's real state."
+        ),
+        [first, .., last] => format!(
+            "A chained preview: steps {first}..{last} ran on the simulated state the steps before each left, not on the wallet's real state."
+        ),
+    };
+    format!("{ran} {NOTE}")
+}
 
 /// One step of a chain: exactly one of `call` or `invoke`, with the args a
 /// single preview of that action takes.
@@ -105,7 +133,9 @@ fn instruction_names(instructions: &Value) -> Option<String> {
 }
 
 /// Whether `answer` is a chain result for `sent`: a boolean `pass`, and
-/// one step object per step sent, in order, each with a known `status`.
+/// one step object per step sent, in order, each with its `index` (its
+/// position), the `kind` of the step sent there, and a known `status`.
+/// Nothing missing is filled in from the request.
 /// `pass: true` must have every step `passed`. Anything else is not read
 /// as a result at all, so a pass is never reported from a malformed or
 /// partial answer.
@@ -127,10 +157,17 @@ pub fn check_answer(answer: &Value, sent: &[ChainStep]) -> Result<(), String> {
         if !step.is_object() {
             return Err(format!("step {position} is not an object"));
         }
-        if let Some(index) = step.get("index") {
-            if index.as_u64() != Some(position as u64) {
-                return Err(format!("step {position} reports index {index}"));
-            }
+        match step.get("index") {
+            Some(index) if index.as_u64() == Some(position as u64) => {}
+            Some(index) => return Err(format!("step {position} reports index {index}")),
+            None => return Err(format!("step {position} has no `index`")),
+        }
+        let kind = step.get("kind").and_then(Value::as_str);
+        if kind != Some(sent[position].kind()) {
+            return Err(format!(
+                "step {position} is not reported as the `{}` step sent",
+                sent[position].kind()
+            ));
         }
         let status = step.get("status").and_then(Value::as_str);
         if !status.is_some_and(|status| STATUSES.contains(&status)) {
@@ -196,7 +233,7 @@ pub fn status_words(status: &str) -> &str {
 /// step's index, kind, what it runs, status, state and what it ran on; the
 /// step that stopped the chain, with its refusal's `code`, `error`,
 /// `retryable` and `hint` as a single preview's refusal would give them;
-/// the steps not run; and [`NOTE`]. `sent` are the steps as sent, for the
+/// the steps not run; and the [`note`]. `sent` are the steps as sent, for the
 /// names the answer leaves out.
 pub fn summary(body: &Value, sent: &[ChainStep]) -> Value {
     let steps = body["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -244,7 +281,7 @@ pub fn summary(body: &Value, sent: &[ChainStep]) -> Value {
     let mut out = json!({
         "pass": pass,
         "steps": rows,
-        "note": NOTE,
+        "note": note(body),
     });
     if let Some(stopped) = stopped {
         out["stoppedAt"] = stopped;
@@ -430,7 +467,7 @@ pub fn render(body: &Value, sent: &[ChainStep], hint: impl Fn(&str) -> String) -
     if let Some(request) = body["requestId"].as_str() {
         let _ = writeln!(out, "Request id: {request}");
     }
-    let _ = writeln!(out, "{NOTE}");
+    let _ = writeln!(out, "{}", note(body));
     out
 }
 
@@ -540,10 +577,24 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Step 2 was not run"));
-        assert!(summary["note"]
-            .as_str()
-            .unwrap()
-            .contains("cannot be invoked or applied"));
+        // The note names only the later step that ran: step 2 never did.
+        assert_eq!(
+            summary["note"],
+            "A chained preview: step 1 ran on the simulated state the steps before it left, \
+             not on the wallet's real state. Nothing was signed, sent, recorded or applied, \
+             and a chain cannot be invoked or applied."
+        );
+        // A chain stopped at its first step says no later step ran.
+        let first = json!({ "pass": false, "steps": [
+            { "index": 0, "kind": "call", "status": "failed", "error": { "code": "x" } },
+            { "index": 1, "kind": "call", "status": "notRun" },
+        ] });
+        let note = note(&first);
+        assert!(
+            note.starts_with("A chained preview: no step after the first ran."),
+            "{note}"
+        );
+        assert!(!note.contains("simulated state"), "{note}");
     }
 
     #[test]
@@ -630,7 +681,8 @@ mod tests {
     #[test]
     fn a_pass_needs_an_answer_for_every_step() {
         let sent = [deposit(), borrow()];
-        let step = |index: u64, status: &str| json!({ "index": index, "status": status });
+        let step =
+            |index: u64, status: &str| json!({ "index": index, "kind": "call", "status": status });
         for (answer, problem) in [
             (json!({}), "`pass`"),
             (json!({ "pass": true }), "`steps`"),
@@ -658,6 +710,21 @@ mod tests {
             (
                 json!({ "pass": false, "steps": [step(0, "passed"), 7] }),
                 "not an object",
+            ),
+            // Rows with a status alone: nothing is filled in from the request.
+            (
+                json!({ "pass": true, "steps": [{ "status": "passed" }, { "status": "passed" }] }),
+                "step 0 has no `index`",
+            ),
+            (
+                json!({ "pass": true, "steps": [
+                    { "index": 0, "status": "passed" }, { "index": 1, "status": "passed" }] }),
+                "step 0 is not reported as the `call` step sent",
+            ),
+            (
+                json!({ "pass": true, "steps": [
+                    step(0, "passed"), { "index": 1, "kind": "invoke", "status": "passed" }] }),
+                "step 1 is not reported as the `call` step sent",
             ),
         ] {
             let error = check_answer(&answer, &sent).unwrap_err();

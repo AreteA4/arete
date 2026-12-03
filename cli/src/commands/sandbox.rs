@@ -277,8 +277,9 @@ impl PreviewArgs {
             .iter()
             .enumerate()
             .map(|(index, step)| {
-                parse_step(step)
-                    .map_err(|error| anyhow::anyhow!("--step {index} (`{step}`): {error:#}"))
+                // The index and what is wrong, never the step's text: it can
+                // hold an input or arguments read from a file or stdin.
+                parse_step(step).map_err(|error| anyhow::anyhow!("--step {index}: {error:#}"))
             })
             .collect::<Result<Vec<_>>>()
             .map(Some)
@@ -298,9 +299,9 @@ fn chain_file(value: &str) -> Result<Vec<ChainStep>> {
         Value::Object(mut object) => {
             // Only the steps: a chain is previewed and nothing else, so no
             // other key (an `apply`, say) is ever dropped silently.
-            if let Some(other) = object.keys().find(|key| *key != "steps") {
+            if object.keys().any(|key| key != "steps") {
                 anyhow::bail!(
-                    "--chain takes only `steps`, not `{other}`: a chain is previewed, never invoked or applied"
+                    "--chain takes only `steps`, and no other key: a chain is previewed, never invoked or applied"
                 );
             }
             match object.remove("steps") {
@@ -308,21 +309,55 @@ fn chain_file(value: &str) -> Result<Vec<ChainStep>> {
                 _ => anyhow::bail!("--chain takes `{{\"steps\": [...]}}` or an array of steps"),
             }
         }
-        other => {
-            anyhow::bail!("--chain takes `{{\"steps\": [...]}}` or an array of steps, not {other}")
-        }
+        other => anyhow::bail!(
+            "--chain takes `{{\"steps\": [...]}}` or an array of steps, not {}",
+            json_kind(&other)
+        ),
     };
     steps
         .into_iter()
         .enumerate()
         .map(|(index, step)| {
-            serde_json::from_value::<ChainStep>(step).map_err(|error| {
+            // Where it went wrong, not the parser's message: that can quote
+            // the values in the step.
+            let problem = step_shape_problem(&step);
+            serde_json::from_value::<ChainStep>(step).map_err(|_| {
                 anyhow::anyhow!(
-                    "--chain step {index}: each step is {{\"call\": {{...}}}} or {{\"invoke\": {{...}}}} ({error})"
+                    "--chain step {index}: {problem}; each step is {{\"call\": {{...}}}} or {{\"invoke\": {{...}}}}"
                 )
             })
         })
         .collect()
+}
+
+/// What is wrong with a steps-file step, without any value in it.
+fn step_shape_problem(step: &Value) -> String {
+    let Value::Object(object) = step else {
+        return format!("it is {}, not an object", json_kind(step));
+    };
+    match object.len() {
+        0 => return "it names no action".to_string(),
+        1 => {}
+        _ => return "it has more than one key".to_string(),
+    }
+    match object.iter().next() {
+        Some((key, args)) if key == "call" || key == "invoke" => {
+            format!("its `{key}` args are {}, not an object", json_kind(args))
+        }
+        _ => "it is neither a call nor an invoke step (a withdraw has no chained form)".to_string(),
+    }
+}
+
+/// A JSON value's kind, for an error that must not quote the value.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// Whether a `--step` reads its JSON from stdin.
@@ -365,7 +400,8 @@ fn parse_step(step: &str) -> Result<ChainStep> {
             }
             Value::Object(args) => args,
             other => anyhow::bail!(
-                "an invoke step takes a JSON object (`{{\"instructions\": [...]}}`) or an array of instructions, not {other}"
+                "an invoke step takes a JSON object (`{{\"instructions\": [...]}}`) or an array of instructions, not {}",
+                json_kind(&other)
             ),
         };
         return Ok(ChainStep::Invoke(args));
@@ -3082,7 +3118,7 @@ mod tests {
             ("call:KLend", "call:PROGRAM/FUNCTION=INPUT"),
             ("call:/f", "call:PROGRAM/FUNCTION=INPUT"),
             ("call:P/f={", "not valid JSON"),
-            ("invoke:5", "not 5"),
+            ("invoke:5", "not a number"),
         ] {
             let error = parse_step(step).unwrap_err().to_string();
             assert!(error.contains(words), "{step}: {error}");

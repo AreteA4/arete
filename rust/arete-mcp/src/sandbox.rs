@@ -4165,6 +4165,9 @@ pub(crate) mod tests {
             json!({ "pass": true, "steps": [] }),
             json!({ "pass": true, "steps": [
                 { "index": 0, "status": "passed" }, { "index": 1, "status": "notRun" }] }),
+            // Status-only rows: their index and kind are never taken from
+            // the request.
+            json!({ "pass": true, "steps": [{ "status": "passed" }, { "status": "passed" }] }),
         ] {
             let (base, _seen) = stub(vec![(
                 "POST",
