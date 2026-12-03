@@ -203,6 +203,25 @@ A preview warns of the same refusal before you run the action; see
 | `sandbox-session-invalid`, `sandbox-session-revoked`, `sandbox-session-expired` | The sandbox token stopped working and couldn't be renewed; access may have been revoked                                                          |
 | `sandbox-unauthorized`, `sandbox-forbidden`, `sandbox-not-found`                | Authentication failed, access is refused, or the sandbox doesn't exist                                                                           |
 
+## Chained preview
+
+A [chained preview](/sandboxes/actions/#chained-preview) can be refused as a
+whole, or stop at one step: the step's `error` is then the refusal a single
+preview of it would answer, with its own `code`, and the steps after it are
+not run.
+
+| Code                                      | Meaning                                                                                                                                                           |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sandbox-preview-chain-invalid`           | 400. Not 1 to 8 steps, or a step that isn't `{ call }` or `{ invoke }`                                                                                            |
+| `sandbox-preview-chain-timeout`           | Retryable. The chain ran out of its time (about 40 s): 503 before step 0, else the running step fails with it and the earlier steps are reported                  |
+| `sandbox-preview-chain-busy`              | 503, retryable. Too many chains are running; nothing was charged                                                                                                  |
+| `sandbox-preview-chain-state-too-large`   | The simulated state went over 256 accounts or 16 MiB: send fewer or smaller steps                                                                                 |
+| `sandbox-preview-chain-guard-unsupported` | 422. The sandbox's guard pipeline can't plan a later step on simulated state; preview the steps one at a time                                                     |
+| `sandbox-preview-chain-state-unsupported` | A step would change a program, ProgramData, loader-owned or sysvar account, which a chain can't carry forward                                                     |
+| `sandbox-preview-chain-cleanup-pending`   | Retryable. A step's simulated state couldn't be confirmed cleaned up, so the chain stopped                                                                        |
+| `sandbox-intent-invalid`                  | With `reason: sandbox-preview-chain-fill-unsupported`: Arete can't fill an account an earlier step creates in the same transaction; give that account in the step |
+| `sandbox-rate-limited`                    | 429. Each step counts as one preview; the steps don't all fit in what the minute has left, and nothing was charged                                                |
+
 ## Infrastructure
 
 These say nothing about the request itself.

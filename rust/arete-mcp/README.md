@@ -1124,6 +1124,29 @@ resolves, the call is refused before any token is minted, with
   no `stages`. An error before the API checks the call
   (`sandbox-api-unreachable`, no sandbox chosen) has none of these fields;
   its `code` and `hint` say what went wrong.
+- `sandbox_preview({ steps })` — a chained preview, in place of `action`
+  and `args` (never both): 1 to 8 dependent steps in order, each
+  `{ call: <call args> }` or `{ invoke: <invoke args> }` (no withdraw), sent
+  in one request to `POST /actions/chain/preview`. Step 0 runs on the
+  sandbox's chain state and each later step on the simulated state the
+  steps before it left (a deposit, then a borrow against it). Returns the
+  API's `pass`, `failedStep`, `steps` (each `index`, `kind`, `status`:
+  `passed` | `warned` | `failed` | `notRun`, `requestId`
+  `<requestId>:<index>`, `state`: `chain` | `simulated`, the single-preview
+  answer as `preview`, `simulatedWrites`, and `httpStatus` and `error` for
+  a failed step), `simulatedAccounts` and `simulatedBytes`, plus `summary`:
+  each step's `function`, `status`, `state` and `basis`, `stoppedAt` (the
+  failed or warned step, with its refusal's `code`, `error`, `retryable`
+  and `hint`), `notRun` with `notRunNote`, and `note`. The first step that
+  does not pass stops the chain. Each step counts as one preview against
+  the rate limit (charged all at once after admission; nothing is charged
+  on `sandbox-rate-limited`). Chain refusals: `sandbox-preview-chain-invalid`,
+  `-timeout`, `-busy`, `-state-too-large`, `-guard-unsupported`,
+  `-state-unsupported`, `-cleanup-pending`, and `sandbox-intent-invalid`
+  with `reason: sandbox-preview-chain-fill-unsupported`. Nothing is signed,
+  sent, recorded or applied, and a chain cannot be invoked or applied:
+  there is no chained `sandbox_invoke`. `a4 sandbox preview --chain <file>`
+  or repeated `--step` is the CLI form.
 - `sandbox_invoke({ action, args, idempotencyKey? })` — runs one action.
   This is the only tool that moves funds; there are no per-action tools.
   Returns the action id, status, signature, `outflowLamports` (everything

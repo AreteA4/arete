@@ -52,6 +52,11 @@ or the refusal. `sandbox_invoke` runs every step.
 Because both run the same checks, an agent can find out whether an action
 passes, and what it costs, before committing to it.
 
+A [chained preview](/sandboxes/actions/#chained-preview) runs those checks
+for up to 8 dependent steps in one request, each step after the first on the
+simulated state the earlier ones left. It is a preview only: nothing from it
+is signed, recorded or applied, and there is no way to invoke a chain.
+
 ## Exactly once
 
 Every `sandbox_invoke` carries an idempotency key, the agent's own or a

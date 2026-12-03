@@ -173,6 +173,7 @@ side: registry installs (`403 command-group-required`) to an account without
 | `a4 sandbox accounts <program> <type> --field <field>=<address>`              | Find a program's accounts by the addresses they hold (alpha)      |
 | `a4 sandbox rules validate <file>`                                            | Check a Rules v3 file locally                                     |
 | `a4 sandbox preview\|invoke --call\|--invoke\|--withdraw ...`                 | Dry-run, then run, one sandbox action (alpha)                     |
+| `a4 sandbox preview --chain <file>\|--step <step> ...`                        | Dry-run a chain of dependent steps on simulated state (alpha)     |
 | `a4 sandbox action <id>\|--idempotency-key <key>`                             | Look one sandbox action up (alpha)                                |
 | `a4 protocol squads proposer\|status [target]`                                | Bring your own Squads multisig: the proposer and its status       |
 | `a4 status`                                                                   | Show project overview                                             |
@@ -1674,6 +1675,9 @@ a4 sandbox rules validate rules.json              # check a Rules v3 file (`-`: 
 a4 sandbox preview --call <program> <function> --input @input.json   # dry-run a function
 a4 sandbox preview --invoke @instructions.json    # dry-run named instructions
 a4 sandbox preview --withdraw 50000000            # dry-run a withdraw (lamports)
+a4 sandbox preview --chain steps.json             # dry-run dependent steps, each on the state the last left
+a4 sandbox preview --step call:<program>/transactions.obligation.deposit=@deposit.json \
+  --step call:<program>/transactions.obligation.borrow=@borrow.json   # the same, step by step
 a4 sandbox invoke --call <program> <function> --input @input.json    # run it
 a4 sandbox invoke --withdraw 50000000 --idempotency-key <key>         # run, with your own key
 a4 sandbox action --idempotency-key <key>         # look a run up (after a timeout)
@@ -1703,6 +1707,8 @@ and lists them; with none granted, `sandbox-none-granted`.
 | `--input <json>`                               | `--call`: the function's input as JSON, `@file`, or `-` for stdin                               |
 | `--invoke <json>`                              | `preview`, `invoke`: named instructions (`{"instructions":[...]}` or the array), `@file` or `-` |
 | `--withdraw <lamports>`                        | `preview`, `invoke`: SOL to the owner's withdraw address                                        |
+| `--chain <file>`                               | `preview`: a chain of 1 to 8 steps, `{"steps":[...]}` or the array; `@file`, `-` or inline JSON |
+| `--step <step>`                                | `preview`, repeatable: one chain step, `call:<program>/<fn>=<input>` or `invoke:<json>`         |
 | `--transaction-format`                         | `preview`, `invoke`: `v1` (default) or `v0`                                                     |
 | `--compute-unit-limit`, `--compute-unit-price` | `--call`, `--invoke`: the compute budget (price in micro-lamports)                              |
 | `--idempotency-key <k>`                        | `invoke`: your key for the run (else generated); `action`: look a run up by it                  |
@@ -1759,6 +1765,85 @@ refusal. The same request under the same
 key never runs twice and returns the original result (`replayed: true`), so
 after a timeout retry with the same key, never a new one, or look the run
 up with `a4 sandbox action --idempotency-key <key>`.
+
+#### Chained preview
+
+`preview --chain <file>` or repeated `--step` previews an ordered list of
+dependent steps in one request, such as a deposit and then a borrow, repay
+and withdraw of the same position, without spending anything. Step 0 runs on
+the sandbox's chain state; each later step runs on the simulated state the
+steps before it left, not on the wallet's real state. `--chain` and `--step`
+replace `--call`, `--invoke` and `--withdraw` (they can't be combined with
+them, with each other, or with the transaction format and compute budget
+flags, which go in each step's args).
+
+A steps file is `{"steps": [...]}` (or the array alone), 1 to 8 steps, each
+`{"call": {...}}` or `{"invoke": {...}}` with the args a single `--call` or
+`--invoke` preview sends. A withdraw has no chained form.
+
+```json
+{
+  "steps": [
+    { "call": { "program": "<program>", "function": "transactions.obligation.deposit",
+                "input": { "reserve": "<reserve>", "amount": { "ui": "1" } } } },
+    { "call": { "program": "<program>", "function": "transactions.obligation.borrow",
+                "input": { "reserve": "<reserve>", "amount": { "ui": "0.1" } } } }
+  ]
+}
+```
+
+`--step call:<program>/<function>=<input>` gives the same call step on the
+command line (`<input>` is JSON, `@file` or `-`; leave out `=<input>` for a
+function without input), and `--step invoke:<json>` an invoke step
+(`{"instructions":[...]}` or the array, `@file` or `-`). Steps run in the
+order given; only one step can read stdin.
+
+`preview` prints one row per step (index, kind, function, status `passed`,
+`warned`, `failed` or `not run`, its `state`, and what it ran on: the
+sandbox's current chain state for step 0, simulated state from steps
+`0..n-1` after that), then the failed step's `code`, error, rule, request id
+(`<requestId>:<index>`) and hint. The first step that doesn't pass, a
+warned one included, stops the chain, and the output says which later steps
+were not run. It exits 0 when the chain passes and 1 when a step fails or
+the chain returns `pass: false`. A refusal of the whole chain exits as any
+refusal above: 77 for the rules, the guard or the grant, 75 for a rate
+limit, 1 otherwise. `--json` prints the API's answer as is: `pass`,
+`failedStep`, `steps` (each with `index`, `kind`, `status`, `requestId`,
+`state`, the single-preview answer as `preview`, `simulatedWrites`, and
+for a failed step `httpStatus` and `error`), `simulatedAccounts` and
+`simulatedBytes`.
+
+Limits and refusals:
+
+- 1 to 8 steps, else `sandbox-preview-chain-invalid`.
+- About 40 s for the whole chain. Out of time before step 0:
+  `sandbox-preview-chain-timeout` (retryable); later, the running step fails
+  with that code and the earlier steps are still reported.
+- Simulated state is capped at 256 accounts and 16 MiB:
+  `sandbox-preview-chain-state-too-large`.
+- Too many chains at once: `sandbox-preview-chain-busy` (retryable; nothing
+  is charged).
+- Each step counts as one preview against the sandbox's rate limit, charged
+  for every step at once only after the chain is admitted. When the steps
+  don't all fit in what the minute has left: `sandbox-rate-limited` (exit
+  75), and nothing is charged.
+- A sandbox whose guard pipeline can't plan a later step on simulated state
+  refuses the chain with `sandbox-preview-chain-guard-unsupported`; preview
+  the steps one at a time there.
+- A step that needs Arete to fill an account an earlier step creates in the
+  same transaction can fail `sandbox-intent-invalid` with reason
+  `sandbox-preview-chain-fill-unsupported`: give that account in the step.
+- A step that would change a program, ProgramData, loader-owned or sysvar
+  account stops the chain with `sandbox-preview-chain-state-unsupported`.
+- `sandbox-preview-chain-cleanup-pending` (retryable) stops the chain when
+  a step's simulated state could not be confirmed cleaned up.
+- A program's spend window applies to the whole chain: two steps that each
+  fit but together go over it don't both pass. Nothing is reserved for a
+  chain.
+
+Nothing from a chain is signed, sent, recorded or applied, and a chain can't
+be invoked or applied: `invoke` takes one action, which it checks again on
+the wallet's real state.
 
 A refused action prints its `code`, the `rule` that refused it, its
 `requestId` and, for a call the API checked, the `stages` it passed and the

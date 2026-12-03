@@ -123,7 +123,7 @@ either changes.
 | `sandbox_reads`         | Read-only: the programs the sandbox can read, exactly the programs its rules enable           |
 | `sandbox_derive`        | An address: a PDA (computed locally) or an associated token account                           |
 | `sandbox_find_accounts` | Read-only: a program's accounts (a pool, pair, reserve) by the addresses they hold            |
-| `sandbox_preview`       | A dry run: `pass` and what the wallet would lose, or the refusal                              |
+| `sandbox_preview`       | A dry run of one action, or of a chain of `steps`: `pass` and what the wallet would lose      |
 | `sandbox_invoke`        | Runs one action: the only tool that moves funds                                               |
 | `sandbox_action`        | One action's status, by id or idempotency key                                                 |
 | `sandbox_history`       | Read-only: past actions, newest first, decoded                                                |
@@ -146,7 +146,7 @@ read tools `program_read_account`, `read_view` and `connect` also take
 | `a4 sandbox rules show`            | The rules, as the agent sees them                         |
 | `a4 sandbox reads`                 | The programs the sandbox can read                         |
 | `a4 sandbox rules validate <file>` | Check a Rules v3 file locally                             |
-| `a4 sandbox preview ...`           | A dry run of one action, as `sandbox_preview`             |
+| `a4 sandbox preview ...`           | A dry run of one action or a chain, as `sandbox_preview`  |
 | `a4 sandbox invoke ...`            | Runs one action, as `sandbox_invoke`                      |
 | `a4 sandbox action <id>`           | One action's status, as `sandbox_action`                  |
 
@@ -165,6 +165,23 @@ a4 sandbox preview --invoke @instructions.json   # {"instructions":[...]} or the
 a4 sandbox preview --withdraw 50000000           # lamports
 a4 sandbox invoke  --call <program> <function> --input @input.json --idempotency-key <key>
 ```
+
+To check a sequence that depends on itself, such as a deposit then a borrow
+against it, preview it as a chain: each step after the first runs on the
+simulated state the earlier ones left, in one request, with nothing signed,
+recorded or applied. The MCP tool takes `steps` in place of `action` and
+`args`; the CLI takes `--chain` or repeated `--step`:
+
+```bash
+a4 sandbox preview --chain steps.json   # {"steps":[{"call":{...}},{"invoke":{...}}]}
+a4 sandbox preview --step call:<program>/transactions.obligation.deposit=@deposit.json \
+                   --step call:<program>/transactions.obligation.borrow=@borrow.json
+```
+
+A chain can't be invoked or applied. Run each action on its own with
+`invoke`, which checks it again on the wallet's real state. See
+[Chained preview](/cli/commands/#chained-preview) for the limits and
+refusals.
 
 Preview until it passes, then run `invoke` with the same flags. After a
 timeout, rerun `invoke` with the same `--idempotency-key` (it returns the

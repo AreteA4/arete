@@ -31,6 +31,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod chain;
 pub mod ledger;
 pub mod rules;
 pub mod selection;
@@ -528,6 +529,36 @@ fn hint_for(
         }
         "sandbox-derive-invalid" => {
             "Fix programId or the seeds: each seed is {kind, value} (or {kind: \"bytes\", hex}), at most 15 seeds of at most 32 bytes each."
+        }
+        "sandbox-intent-invalid"
+            if details.get("reason").and_then(Value::as_str)
+                == Some("sandbox-preview-chain-fill-unsupported") =>
+        {
+            "Arete cannot fill this step's accounts from an account an earlier step creates in the same transaction. Give those accounts explicitly in the step (an `invoke` instruction's `accounts`), or end the chain before this step."
+        }
+        "sandbox-preview-chain-invalid" => {
+            "A chained preview takes 1 to 8 steps, each `{ \"call\": {...} }` or `{ \"invoke\": {...} }` with the args a single sandbox_preview of that action takes. Fix the steps and send the chain again; a withdraw has no chained form."
+        }
+        "sandbox-preview-chain-timeout" => {
+            "The chain ran out of time (about 40 s for all its steps); nothing was signed, recorded or applied. Retry the same chain in a few seconds (retryAfterSeconds when present), or send fewer steps. Steps reported before the one that timed out did run."
+        }
+        "sandbox-preview-chain-busy" => {
+            "Too many chained previews are running right now; nothing was charged, signed or recorded. Retry the same chain after retryAfterSeconds."
+        }
+        "sandbox-preview-chain-state-too-large" => {
+            "The simulated state the steps build up went over the chain's cap (256 accounts, 16 MiB). Send fewer or smaller steps, or preview the later steps on their own."
+        }
+        "sandbox-preview-chain-guard-unsupported" => {
+            "This sandbox's guard pipeline cannot plan a step on simulated state, so only the first step of a chain can run. Preview the steps one at a time with sandbox_preview."
+        }
+        "sandbox-preview-chain-state-unsupported" => {
+            "This step would change a program, ProgramData, loader-owned or sysvar account, which a chain cannot carry to later steps. Preview this step on its own with sandbox_preview."
+        }
+        "sandbox-preview-chain-cleanup-pending" => {
+            "The previous step's simulated state could not be confirmed cleaned up, so the chain stopped; nothing was signed, recorded or applied. Retry the same chain in a few seconds (retryAfterSeconds when present)."
+        }
+        "sandbox-rate-limited" if details.contains_key(chain::STEPS_FIELD) => {
+            "Too many previews this minute: each step of a chain counts as one preview, and a chain is charged only when all its steps fit, so nothing was charged. Wait for retryAfterSeconds, or send fewer steps."
         }
         "sandbox-intent-invalid" | "sandbox-intent-foreign-signer" => {
             "Fix the instruction: names, args and accounts must match sandbox_rules; the sandbox wallet is the only signer. A `program` name that matches no program, or several, comes back with `candidates` (`programId` and `names`): use one of those programIds. Accounts with a `fill` in sandbox_rules can be left out; `missingAccounts` lists the ones still needed, and `accountGuidance` says per account how to find it (its `lookup`) or what Arete fills it from once another is given (`waitingOn`): give the accounts to find first."
@@ -1781,6 +1812,27 @@ impl SandboxClient {
         .await
     }
 
+    /// Dry-run `steps` in order, each later step on the simulated state the
+    /// earlier ones left: one request, nothing signed, recorded or applied.
+    /// The answer is the API's (see [`chain`]); a refusal of the whole
+    /// request carries [`chain::STEPS_FIELD`], the number of steps sent.
+    /// There is no invoke counterpart: a chain is never applied.
+    pub async fn preview_chain(&self, steps: &[chain::ChainStep]) -> Result<Value, SandboxRefusal> {
+        self.call(
+            reqwest::Method::POST,
+            chain::PATH,
+            Some(chain::body(steps)),
+            None,
+        )
+        .await
+        .map_err(|mut refusal| {
+            if let Some(object) = refusal.body.as_object_mut() {
+                object.insert(chain::STEPS_FIELD.into(), json!(steps.len()));
+            }
+            refusal
+        })
+    }
+
     /// Run `action` with `args` under `idempotency_key`.
     pub async fn invoke(
         &self,
@@ -2131,11 +2183,56 @@ pub struct SandboxPreviewArgs {
     /// ARETE_SANDBOX_ID, else the only sandbox granted (`sandbox_list`).
     #[serde(default)]
     pub sandbox: Option<String>,
-    /// The action, as for `sandbox_invoke`.
-    pub action: SandboxActionName,
-    /// The same arguments `sandbox_invoke` takes for it.
+    /// A single preview: the action, as for `sandbox_invoke`. Give either
+    /// `action` (with `args`) or `steps`, not both.
+    #[serde(default)]
+    pub action: Option<SandboxActionName>,
+    /// A single preview: the same arguments `sandbox_invoke` takes for
+    /// `action`.
     #[serde(default)]
     pub args: Option<Value>,
+    /// A chained preview instead of a single one: 1 to 8 dependent steps in
+    /// order, each `{ "call": <call args> }` or `{ "invoke": <invoke args> }`
+    /// (the args a single preview of that action takes; a withdraw has no
+    /// chained form). Step 0 runs on the sandbox's chain state and each
+    /// later step on the simulated state the steps before it left, such as
+    /// a deposit then a borrow against it. The first step that does not
+    /// pass stops the chain. Nothing is signed, recorded or applied, and a
+    /// chain cannot be invoked or applied: run each action with
+    /// `sandbox_invoke`, which checks it again on the wallet's real state.
+    #[serde(default)]
+    pub steps: Option<Vec<chain::ChainStep>>,
+}
+
+/// What a `sandbox_preview` call asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreviewRequest {
+    /// One action and its args.
+    Single(SandboxActionName, Value),
+    /// A chain of dependent steps.
+    Chain(Vec<chain::ChainStep>),
+}
+
+impl SandboxPreviewArgs {
+    /// A single preview or a chain, never both and never neither.
+    pub fn request(self) -> Result<PreviewRequest, String> {
+        match (self.action, self.steps) {
+            (Some(_), Some(_)) => Err(
+                "give either `action` (with `args`) for a single preview or `steps` for a chained preview, not both"
+                    .into(),
+            ),
+            (None, Some(_)) if self.args.is_some() => Err(
+                "`args` belongs to a single preview's `action`; in a chain each step carries its own args"
+                    .into(),
+            ),
+            (None, Some(steps)) => Ok(PreviewRequest::Chain(steps)),
+            (Some(action), None) => Ok(PreviewRequest::Single(action, action_args(self.args)?)),
+            (None, None) => Err(
+                "give `action` (with `args`) for a single preview, or `steps` for a chained preview"
+                    .into(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3885,6 +3982,193 @@ pub(crate) mod tests {
         assert_eq!(body_of(&seen[3]), withdraw);
     }
 
+    fn chain_steps() -> Vec<chain::ChainStep> {
+        serde_json::from_value(json!([
+            { "call": { "program": "KLend", "function": "transactions.obligation.deposit",
+                        "input": { "reserve": "R", "amount": { "ui": "1" } } } },
+            { "invoke": { "instructions": [{ "program": "KLend", "instruction": "borrowObligationLiquidity" }],
+                          "transactionFormat": "v0" } },
+        ]))
+        .unwrap()
+    }
+
+    /// A chain is one dry run at its own route: the steps verbatim, no
+    /// idempotency key, and nothing at an invoke route.
+    #[tokio::test]
+    async fn a_chain_is_one_dry_run_at_its_own_route() {
+        let answer = json!({
+            "pass": true, "requestId": "req-1", "simulatedAccounts": 3, "simulatedBytes": 900,
+            "steps": [
+                { "index": 0, "kind": "call", "status": "passed", "state": "chain", "requestId": "req-1:0" },
+                { "index": 1, "kind": "invoke", "status": "passed", "state": "simulated", "requestId": "req-1:1" },
+            ],
+        });
+        let (base, seen) = stub(vec![(
+            "POST",
+            "/api/sandbox/v1/actions/chain/preview",
+            200,
+            answer.clone(),
+        )]);
+        let body = client(&base).preview_chain(&chain_steps()).await.unwrap();
+        assert_eq!(body, answer);
+        let seen = requests(&seen);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].starts_with("POST /api/sandbox/v1/actions/chain/preview "));
+        assert!(!seen[1].to_ascii_lowercase().contains("idempotency-key"));
+        assert_eq!(
+            body_of(&seen[1]),
+            json!({ "steps": [
+                { "call": { "program": "KLend", "function": "transactions.obligation.deposit",
+                            "input": { "reserve": "R", "amount": { "ui": "1" } } } },
+                { "invoke": { "instructions": [{ "program": "KLend", "instruction": "borrowObligationLiquidity" }],
+                              "transactionFormat": "v0" } },
+            ] })
+        );
+        assert_eq!(
+            CallKind::of(&reqwest::Method::POST, chain::PATH),
+            CallKind::Preview
+        );
+    }
+
+    /// The chain's own refusals keep their code and get a hint that says
+    /// what to do; a rate limit says each step counts and nothing was
+    /// charged.
+    #[tokio::test]
+    async fn chain_refusals_keep_their_code_and_say_what_to_do() {
+        for (status, code, retryable, words) in [
+            (400, "sandbox-preview-chain-invalid", false, "1 to 8 steps"),
+            (
+                503,
+                "sandbox-preview-chain-timeout",
+                true,
+                "ran out of time",
+            ),
+            (
+                503,
+                "sandbox-preview-chain-busy",
+                true,
+                "nothing was charged",
+            ),
+            (
+                422,
+                "sandbox-preview-chain-state-too-large",
+                false,
+                "256 accounts",
+            ),
+            (
+                422,
+                "sandbox-preview-chain-guard-unsupported",
+                false,
+                "one at a time",
+            ),
+            (
+                422,
+                "sandbox-preview-chain-state-unsupported",
+                false,
+                "sysvar",
+            ),
+            (
+                503,
+                "sandbox-preview-chain-cleanup-pending",
+                true,
+                "Retry the same chain",
+            ),
+            (
+                429,
+                "sandbox-rate-limited",
+                true,
+                "each step of a chain counts",
+            ),
+        ] {
+            let (base, _seen) = stub(vec![(
+                "POST",
+                "/api/sandbox/v1/actions/chain/preview",
+                status,
+                json!({ "code": code, "error": "refused", "requestId": "req-3" }),
+            )]);
+            let refusal = client(&base)
+                .preview_chain(&chain_steps())
+                .await
+                .unwrap_err();
+            let shown = refusal.to_json();
+            assert_eq!(shown["code"], code);
+            assert_eq!(shown["status"], status);
+            assert_eq!(shown["retryable"], retryable, "{code}");
+            assert_eq!(shown[chain::STEPS_FIELD], 2, "{code}");
+            assert!(
+                shown["hint"].as_str().unwrap().contains(words),
+                "{code}: {shown}"
+            );
+        }
+        // A single preview's rate limit keeps its own hint.
+        let single = SandboxRefusal {
+            status: 429,
+            body: json!({ "code": "sandbox-rate-limited" }),
+            kind: CallKind::Preview,
+        };
+        assert!(!single.to_json()["hint"].as_str().unwrap().contains("chain"));
+        // A later step Arete cannot fill from an account an earlier one
+        // creates.
+        let fill = SandboxRefusal {
+            status: 400,
+            body: json!({ "code": "sandbox-intent-invalid",
+                          "reason": "sandbox-preview-chain-fill-unsupported" }),
+            kind: CallKind::Preview,
+        };
+        assert!(fill.to_json()["hint"]
+            .as_str()
+            .unwrap()
+            .contains("earlier step creates"));
+    }
+
+    #[test]
+    fn a_preview_is_a_single_action_or_a_chain_never_both() {
+        let parse = |value: Value| {
+            serde_json::from_value::<SandboxPreviewArgs>(value)
+                .unwrap()
+                .request()
+        };
+        assert_eq!(
+            parse(json!({ "action": "withdraw", "args": { "lamports": "5" } })).unwrap(),
+            PreviewRequest::Single(SandboxActionName::Withdraw, json!({ "lamports": "5" }))
+        );
+        assert_eq!(
+            parse(json!({ "steps": [
+                { "call": { "program": "KLend", "function": "transactions.obligation.deposit",
+                            "input": { "reserve": "R", "amount": { "ui": "1" } } } },
+                { "invoke": { "instructions": [{ "program": "KLend", "instruction": "borrowObligationLiquidity" }],
+                              "transactionFormat": "v0" } },
+            ] }))
+            .unwrap(),
+            PreviewRequest::Chain(chain_steps())
+        );
+        for (value, words) in [
+            (
+                json!({ "action": "call", "steps": [{ "call": {} }] }),
+                "not both",
+            ),
+            (
+                json!({ "args": {}, "steps": [{ "call": {} }] }),
+                "each step",
+            ),
+            (json!({}), "give `action`"),
+        ] {
+            let error = parse(value.clone()).unwrap_err();
+            assert!(error.contains(words), "{value}: {error}");
+        }
+        // A step is a call or an invoke: never a withdraw, an apply or an
+        // invoke of the chain.
+        for step in [
+            json!({ "withdraw": { "lamports": "1" } }),
+            json!({ "apply": true }),
+        ] {
+            assert!(serde_json::from_value::<SandboxPreviewArgs>(
+                json!({ "steps": [step.clone()] })
+            )
+            .is_err());
+        }
+    }
+
     /// Whether the grant covers an action is the API's decision, never a
     /// local one: the request is sent, and the API's refusal reaches the
     /// agent with its status and requestId, as any other refusal does.
@@ -4399,7 +4683,7 @@ pub(crate) mod tests {
         for action in ["invoke", "call", "withdraw"] {
             let args: SandboxPreviewArgs =
                 serde_json::from_value(json!({ "action": action })).unwrap();
-            assert_eq!(args.action.as_str(), action);
+            assert_eq!(args.action.unwrap().as_str(), action);
         }
     }
 

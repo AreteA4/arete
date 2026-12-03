@@ -423,7 +423,7 @@ returned.
 | `sandbox_rules`         |                                                                                  | allowed programs, instructions, `functions` (for `call`), limits, allowlist                    |
 | `sandbox_derive`        | `kind` (`ata`, `pda`), `mint?`, `owner?`, `programId?`, `seeds?`                 | an address: a PDA computed locally, an ATA under the mint's token program                      |
 | `sandbox_find_accounts` | `program`, `type`, `fields` (1 to 4 `{ field: address }`), `anyOrder?`, `limit?` | read-only: a program's accounts of that type holding those addresses, with decoded fields      |
-| `sandbox_preview`       | `action`, `args`                                                                 | a dry run: `pass` and what the wallet would lose, or the refusal                               |
+| `sandbox_preview`       | `action`, `args`; or `steps` (1 to 8 `{ call }` / `{ invoke }`) for a chain      | a dry run: `pass` and what the wallet would lose, or the refusal; a chain reports each step    |
 | `sandbox_invoke`        | `action` (`call`, `invoke`, `withdraw`), `args`, `idempotencyKey?`               | runs one action: the only tool that moves funds; the same key returns the original result      |
 | `sandbox_action`        | `actionId` or `idempotencyKey`                                                   | one action's status, `outflowLamports` (fee included) and `guardPipeline`                      |
 | `sandbox_history`       | `cursor?`, `limit?`, `status?`, `program?`, `mint?`, `since?`, `includeRaw?`     | read-only: past actions, newest first, with decoded instructions and balance changes           |
@@ -476,6 +476,61 @@ got and `guardPipeline`; an error before those checks, such as
 `sandbox-api-unreachable`, has none of these; its `code` and `hint` say
 what went wrong.
 See [Preview results](/sandboxes/actions/#preview-results).
+
+#### Chained preview
+
+`sandbox_preview` with `steps` in place of `action` and `args` previews an
+ordered list of dependent steps in one request: 1 to 8 steps, each
+`{ "call": <call args> }` or `{ "invoke": <invoke args> }`, the args a single
+preview of that action takes (a withdraw has no chained form). Step 0 runs on
+the sandbox's chain state; each later step runs on the simulated state the
+steps before it left, so a borrow can be checked against a deposit that
+hasn't happened. A call is a single preview or a chain, never both.
+
+```json
+{
+  "steps": [
+    { "call": { "program": "<program>", "function": "transactions.obligation.deposit",
+                "input": { "reserve": "<reserve>", "amount": { "ui": "1" } } } },
+    { "call": { "program": "<program>", "function": "transactions.obligation.borrow",
+                "input": { "reserve": "<reserve>", "amount": { "ui": "0.1" } } } }
+  ]
+}
+```
+
+The result is the API's answer: `pass`, `failedStep` (the failed step's
+index), `steps` (each with `index`, `kind`, `status` (`passed`, `warned`,
+`failed` or `notRun`), `requestId` (`<requestId>:<index>`), `state` (`chain`
+or `simulated`), `preview` (what a single preview of the step answers),
+`simulatedWrites`, and for a failed step `httpStatus` and `error`, the refusal
+a single preview would answer), `simulatedAccounts`, `simulatedBytes` and
+`requestId`. The tool adds `summary`: each step's `index`, `kind`,
+`function`, `status`, `state` and `basis` (what it ran on), `stoppedAt` (the
+step that stopped the chain, with its refusal's `code`, `error`, `retryable`
+and `hint`), `notRun` with `notRunNote`, and `note`. The first step that
+doesn't pass, a warned one included, stops the chain, and the steps after it
+are `notRun`.
+
+Each step counts as one preview against the sandbox's rate limit, charged
+for all steps at once after the chain is admitted; when they don't all fit
+in what the minute has left, `sandbox-rate-limited` charges nothing. The
+chain shares one budget of about 40 s, and a program's spend window applies
+to the chain as a whole. Its own refusals: `sandbox-preview-chain-invalid`,
+`sandbox-preview-chain-timeout` (retryable), `sandbox-preview-chain-busy`
+(retryable, nothing charged), `sandbox-preview-chain-state-too-large` (over
+256 accounts or 16 MiB of simulated state),
+`sandbox-preview-chain-guard-unsupported` (the sandbox's guard pipeline
+can't plan a later step), `sandbox-preview-chain-state-unsupported` (a step
+would change a program, ProgramData, loader-owned or sysvar account),
+`sandbox-preview-chain-cleanup-pending` (retryable), and
+`sandbox-intent-invalid` with `reason: sandbox-preview-chain-fill-unsupported`
+(give the account an earlier step creates). See
+[Chained preview](/cli/commands/#chained-preview) for the full list.
+
+Nothing from a chain is signed, sent, recorded or applied, and a chain can't
+be invoked or applied: there is no chained `sandbox_invoke`. Run each action
+on its own with `sandbox_invoke`, which checks it again on the wallet's real
+state.
 
 ### Reading through a sandbox
 
