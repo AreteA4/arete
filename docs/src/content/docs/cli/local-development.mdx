@@ -254,7 +254,9 @@ A Rust program context built by hand (`ProgramBuilder::new()` with
 `.with_environment(EnvironmentOption::dev())?` on it, or pass the option you
 resolved; `.environment()` reports the mode. In dev mode its program reads go
 to the dev environment and never to production, and stack queries fail with
-`devenv-surface-unavailable`.
+`devenv-surface-unavailable`. A token source set with `.with_token_source`
+is not used for program reads in dev mode; the environment authenticates
+them.
 
 `a4 stream`, `a4 protocol actions`, `a4 protocol squads` and the MCP protocol
 tools follow `ARETE_ENVIRONMENT` too: `dev` acts on the `a4 dev` session as

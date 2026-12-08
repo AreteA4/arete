@@ -177,6 +177,40 @@ let position = client
 Use the generated reader method rather than the placeholder above. Program
 Read is independent of the live view endpoint.
 
+### Authenticate hosted reads with your own token source
+
+A `ProgramBuilder` can take its read tokens from a `BearerTokenSource` you
+supply. Every account transport it builds for a hosted program read binding
+then asks that source for its `Authorization: Bearer` token, with the `read`
+scope and a `ReadAuthTarget` naming the binding (`target_kind`
+`"program-read-binding"`, `target_id`, `program_release_hash`):
+
+```rust
+use std::sync::Arc;
+use arete_sdk::{BearerTokenSource, ProgramBuilder};
+
+// MyReadTokens is your BearerTokenSource implementation.
+let source: Arc<dyn BearerTokenSource> = Arc::new(MyReadTokens::new());
+let builder = ProgramBuilder::new().with_token_source(source);
+```
+
+With a source set, the SDK mints no session from the binding's session
+endpoint. An error from the source fails the read; there is no fallback to a
+minted session or to an unauthenticated request. A source that returns
+`Ok(None)` sends the read without a token. After a 401 with a refreshable
+error code, the transport calls `invalidate` and asks the source once more
+with `force_refresh` set.
+
+Without a source, hosted reads authenticate as before. Local HTTP reads, stack
+queries and program reads in a dev environment never use the source.
+
+Tokens go to the endpoint of each binding you build a transport for, and the
+target the source sees does not include that endpoint. Use a source only with
+descriptors you trust, such as those in the generated program crates you
+depend on, and have it return an error for any binding or release it is not
+meant to serve. The SDK sends the token as a sensitive header, so it is
+redacted from the request's debug output.
+
 ## Generic chain reads
 
 ```rust

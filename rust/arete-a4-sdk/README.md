@@ -199,6 +199,14 @@ Generated programs also expose release-addressed HTTP account readers:
 let board = a4.programs.ore.board_accounts()?.fetch(&board_address).await?;
 ```
 
+To authenticate hosted program reads with your own tokens, set a
+`BearerTokenSource` on the `ProgramBuilder` with
+`ProgramBuilder::with_token_source`. Each hosted-binding account transport
+then asks the source for its bearer token instead of minting a session, and a
+source error fails the read with no fallback. Local HTTP reads, stack queries
+and program reads in a dev environment do not use it. See the method's
+rustdoc for where tokens are sent and how to scope them to one binding.
+
 ## Execution
 
 Wire a wallet and send transactions or prepared operations:
